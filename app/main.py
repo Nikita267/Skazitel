@@ -750,6 +750,9 @@ async def put_lore(game_id: str, req: LoreReq) -> list[dict[str, Any]]:
             "keywords": _lore_keywords(title, extra),
             "content": str(e.get("content", "")).strip()[:1200],
             "enabled": bool(e.get("enabled", True)),
+            "pinned": bool(e.get("pinned", False)),
+            # портрет авто-НПС переживает правку лорбука (иначе картинки осиротеют)
+            "portrait": str(e.get("portrait") or "")[:200],
         })
     game["lore"] = [e for e in clean if e["title"] and e["content"]]
     storage.save(game)

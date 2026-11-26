@@ -40,5 +40,31 @@ check("лимит ключей", len(_lore_keywords("аbc def ghi jkl mno pqr st
 check("пустой ввод", _lore_keywords("", ["", "  "]), [])
 check("без дублей", len(_lore_keywords("Лариса", ["Лариса", "лариса"])), len(set(_lore_keywords("Лариса", ["Лариса", "лариса"]))))
 
+# --- match_lore: пришпиленные записи («всегда в контексте») ---
+from app.gm import match_lore  # noqa: E402
+
+LORE = [
+    {"title": "Лариса", "keywords": ["лариса"], "content": "инженер", "enabled": True},
+    {"title": "Барон Верн", "keywords": ["верн"], "content": "правитель", "enabled": True, "pinned": True},
+    {"title": "Амулет", "keywords": ["амулет"], "content": "артефакт", "enabled": True},
+    {"title": "Гильдия", "keywords": ["гильдия"], "content": "воров", "enabled": True, "pinned": True},
+]
+check("match_lore: старые записи без поля pinned работают как раньше",
+      match_lore([LORE[0]], "лариса здесь"), [LORE[0]])
+check("match_lore: без совпадений остаются только pinned",
+      [e["title"] for e in match_lore(LORE, "герой идёт по лесу")], ["Барон Верн", "Гильдия"])
+check("match_lore: pinned первыми, затем совпавшие по ключам",
+      [e["title"] for e in match_lore(LORE, "Лариса открыла дверь")], ["Барон Верн", "Гильдия", "Лариса"])
+check("match_lore: pinned не съедают лимит подобранных",
+      [e["title"] for e in match_lore(LORE, "Лариса и амулет", limit=1)],
+      ["Барон Верн", "Гильдия", "Лариса"])
+check("match_lore: выключенная pinned-запись не попадает",
+      match_lore([{"title": "X", "keywords": [], "content": "y", "enabled": False, "pinned": True}], "текст"), [])
+check("match_lore: обычный лимит на подобранные соблюдается",
+      len(match_lore([
+          *[{"title": f"т{i}", "keywords": [f"кл{i}"], "content": "x", "enabled": True} for i in range(12)],
+          {"title": "пин", "keywords": [], "content": "y", "enabled": True, "pinned": True},
+      ], " ".join(f"кл{i}" for i in range(12)))), 9)
+
 print("\nПРОВАЛОВ: %d" % fails if fails else "\nВсе проверки пройдены")
 sys.exit(1 if fails else 0)

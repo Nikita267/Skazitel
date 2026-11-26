@@ -273,6 +273,20 @@ try:
     finally:
         main_mod.translate_scene, images.generate = saved_tr, saved_gen
 
+    # ---------- T9. лорбук: пришпиленные записи ----------
+    print("T9 PUT /lore: pinned")
+    storage.save(game)
+    r = client.put(f"/api/games/{gid}/lore", json={"lore": [
+        {"title": "Король мёртв", "keywords": ["король"], "content": "трон пуст", "pinned": True,
+         "portrait": "npc_123456_abc123.png"},
+        {"title": "Таверна", "keywords": ["таверна"], "content": "место встреч"}]})
+    j = r.json()
+    check("PUT /lore сохраняет pinned", [e.get("pinned") for e in j] == [True, False], str(j)[:160])
+    check("PUT /lore не стирает портрет НПС", j[0].get("portrait") == "npc_123456_abc123.png", str(j[0])[:160])
+    g = client.get(f"/api/games/{gid}").json()
+    check("GET игры отдаёт pinned в лоре", g["lore"][0].get("pinned") is True, str(g.get("lore"))[:160])
+    check("GET игры: обе записи на месте", len(g["lore"]) == 2)
+
     print(f"\nИтог: ok={passed} FAIL={failed}")
 finally:
     restore_cfg()

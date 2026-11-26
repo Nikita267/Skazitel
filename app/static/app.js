@@ -998,6 +998,8 @@ const ui = {
       el.className = "loree" + (e.enabled ? "" : " off");
       el.innerHTML = `
         <div class="head"><b title="${this.esc(e.title)}">${this.esc(e.title)}</b>
+          ${e.pinned ? `<span class="pinmark" title="Всегда в контексте">${ic("pin", 11)}</span>` : ""}
+          <button type="button" title="${e.pinned ? "Убрать из постоянного контекста" : "Держать всегда в контексте"}" aria-label="${e.pinned ? "Открепить запись" : "Прикрепить запись к контексту"}" data-onclick="pinLore" data-arg="${i}">${ic("pin", 14)}</button>
           <button type="button" title="${e.enabled ? "Выключить" : "Включить"}" aria-label="${e.enabled ? "Выключить запись" : "Включить запись"}" data-onclick="toggleLore" data-arg="${i}">${ic(e.enabled ? "eye" : "eyeOff", 14)}</button>
           <button type="button" class="danger" title="Удалить" aria-label="Удалить запись" data-onclick="delLore" data-arg="${i}">${ic("trash", 14)}</button>
         </div>
@@ -1022,7 +1024,7 @@ const ui = {
     if (!title || !content) { this.toast("Нужны название и факты", "err"); return; }
     this._rememberScroll();
     try {
-      const lore = [...(this.game.lore || []), { title, keywords: keys.length ? keys : [title.toLowerCase()], content, enabled: true }];
+      const lore = [...(this.game.lore || []), { title, keywords: keys.length ? keys : [title.toLowerCase()], content, enabled: true, pinned: $("#lore-pinned").checked }];
       this.game.lore = await api.req("PUT", `/api/games/${this.game.id}/lore`, { lore });
       $("#lore-form").reset();
       $("#lore-form").hidden = true;
@@ -1033,6 +1035,7 @@ const ui = {
   },
 
   async toggleLore(i) {
+    i = +i;  // data-arg приходит строкой из делегирования
     this._rememberScroll();
     try {
       const lore = (this.game.lore || []).map((x, j) => (j === i ? { ...x, enabled: !x.enabled } : x));
@@ -1043,7 +1046,18 @@ const ui = {
     } catch (e) { this.toast(e.message, "err"); }
   },
 
+  async pinLore(i) {
+    i = +i;  // data-arg приходит строкой из делегирования
+    // «всегда в контексте»: запись попадает в промпт мастера без совпадения ключей
+    try {
+      const lore = (this.game.lore || []).map((x, j) => (j === i ? { ...x, pinned: !x.pinned } : x));
+      this.game.lore = await api.req("PUT", `/api/games/${this.game.id}/lore`, { lore });
+      this.renderLore();
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
   async delLore(i) {
+    i = +i;  // data-arg приходит строкой из делегирования
     const entry = this.game.lore[i];
     const ok = await this.dialog({ title: "Удалить запись?", text: entry.title, ok: "Удалить", danger: true });
     if (!ok) return;

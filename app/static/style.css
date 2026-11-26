@@ -399,6 +399,7 @@ input[type=number] { -moz-appearance: textfield; }
 .loree .head b { color: var(--gold); font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .loree .head button { width: 22px; height: 20px; padding: 0; background: none; border: none; color: var(--muted); }
 .loree .head button:hover { color: var(--gold); }
+.loree .pinmark { display: inline-flex; color: var(--gold); }
 .loree .kw { color: var(--muted); font-size: 11.3px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .loree .lc { margin-top: 3px; line-height: 1.42; }
 .loree .npcface { width: 100%; margin-top: 7px; border-radius: 6px; border: 1px solid var(--border); display: block; cursor: zoom-in; }

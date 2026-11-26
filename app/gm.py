@@ -223,18 +223,23 @@ async def summarize_chunk(prev_chronicle: str, chunk: str) -> str:
 
 
 def match_lore(lore: list[dict], recent_text: str, limit: int = 8) -> list[dict]:
-    """Отобрать записи знаний мира, чьи ключевые слова встречаются в недавнем тексте."""
+    """Отобрать записи знаний мира для промпта мастера.
+
+    Пришпиленные (pinned) записи попадают в контекст всегда — независимо от
+    ключевых слов; лимит limit действует только на подобранные по ключам.
+    """
     low = recent_text.lower()
-    out = []
-    for e in lore or []:
-        if not e.get("enabled", True):
+    entries = [e for e in lore or [] if e.get("enabled", True)]
+    out = [e for e in entries if e.get("pinned")]
+    matched = 0
+    for e in entries:
+        if matched >= limit or e.get("pinned"):
             continue
         for kw in e.get("keywords", []):
             if kw and kw.lower() in low:
                 out.append(e)
+                matched += 1
                 break
-        if len(out) >= limit:
-            break
     return out
 
 
