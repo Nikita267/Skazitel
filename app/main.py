@@ -9,7 +9,7 @@ import httpx
 import random
 from typing import Any, AsyncIterator
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -57,6 +57,14 @@ class ImageReq(BaseModel):
 
 class DiceReq(BaseModel):
     expr: str = "1d20"
+
+
+class HeroReq(BaseModel):
+    character: dict[str, Any]      # лист героя из текущей партии
+
+
+class CardReq(BaseModel):
+    card: dict[str, Any]           # импортируемая карточка мира (JSON)
 
 
 class SettingsReq(BaseModel):
@@ -1001,6 +1009,109 @@ async def serve_image(game_id: str, fname: str) -> FileResponse:
     if not path.is_file():
         raise HTTPException(404)
     return FileResponse(path)
+
+
+# ---------- библиотека героев ----------
+@app.get("/api/heroes")
+async def heroes_list() -> list[dict[str, Any]]:
+    """Листы героев для новых партий (saves/heroes/)."""
+    return storage.list_heroes()
+
+
+@app.post("/api/heroes")
+async def heroes_add(req: HeroReq) -> dict[str, Any]:
+    if not req.character.get("name"):
+        raise HTTPException(400, "у героя должно быть имя")
+    return storage.save_hero(req.character)
+
+
+@app.delete("/api/heroes/{hero_id}")
+async def heroes_delete(hero_id: str) -> dict[str, bool]:
+    if not storage.delete_hero(hero_id):
+        raise HTTPException(404, "герой не найден")
+    return {"ok": True}
+
+
+# ---------- карточки мира: импорт/экспорт JSON ----------
+def _clean_card_lore(lore: Any) -> list[dict[str, Any]]:
+    """Нормализовать лор карточки; мусор пропускает, а не падает.
+
+    Понимает и распространённый формат лорбука: {"entries": {...}} — берёт значения.
+    """
+    if isinstance(lore, dict) and isinstance(lore.get("entries"), (list, dict)):
+        entries = lore["entries"]
+        lore = list(entries.values()) if isinstance(entries, dict) else entries
+    if not isinstance(lore, list):
+        return []
+    clean = []
+    for e in lore[:50]:
+        if not isinstance(e, dict):
+            continue
+        title = str(e.get("title") or "").strip()[:80]
+        kw = e.get("keywords")
+        if not isinstance(kw, list):
+            kw = [kw] if isinstance(kw, str) and kw.strip() else []
+        extra = [str(k).strip() for k in kw if str(k).strip()][:8]
+        content = str(e.get("content") or "").strip()[:1200]
+        if title and content:
+            clean.append({
+                "title": title,
+                "keywords": _lore_keywords(title, extra),
+                "content": content,
+                "enabled": bool(e.get("enabled", True)),
+                "pinned": bool(e.get("pinned", False)),
+            })
+    return clean
+
+
+@app.post("/api/import/card")
+async def import_card(req: CardReq) -> dict[str, Any]:
+    """Создать партию из карточки мира (JSON: title, description, mode?, lore?)."""
+    card = req.card
+    title = str(card.get("title") or "").strip()[:60]
+    desc = str(card.get("description") or "").strip()[:2000]
+    if not title or len(desc) < 10:
+        raise HTTPException(400, "карточке нужны title и описание мира (от 10 символов)")
+    lore_in = card.get("lore")
+    st_worldbook = isinstance(lore_in, dict) and isinstance(lore_in.get("entries"), (list, dict))
+    if not st_worldbook and lore_in is not None and not isinstance(lore_in, list):
+        raise HTTPException(400, "lore должен быть списком записей {title, content, keywords?} "
+                                 "или лорбуком во внешнем формате с полем entries")
+    mode = card.get("mode") if card.get("mode") in ("classic", "novel", "hardcore") else "classic"
+    game = storage.new_game(title, "custom", desc, mode)
+    game["setting"]["name"] = title  # имя мира — из заголовка карточки, а не «Свой мир»
+    game["lore"] = _clean_card_lore(card.get("lore"))
+    storage.save(game)
+    return game
+
+
+@app.get("/api/games/{game_id}/export/card")
+async def export_card(game_id: str) -> Response:
+    """Карточка мира партии (title/description/lore) для обмена и импорта."""
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    card = {
+        "format": "skazitel-card-1",
+        "title": game["setting"].get("name", game["title"]),
+        "description": game["setting"].get("description", ""),
+        "mode": game.get("mode", "classic"),
+        "lore": _clean_card_lore(game.get("lore")),
+    }
+    from fastapi.responses import JSONResponse
+    fname = _safe_filename(card["title"])
+    try:
+        fname.encode("latin-1")  # HTTP-заголовки — только latin-1
+        cd = f'attachment; filename="card-{fname}.json"'
+    except UnicodeEncodeError:
+        from urllib.parse import quote
+        cd = f"attachment; filename=card.json; filename*=UTF-8''card-{quote(fname)}.json"
+    return JSONResponse(card, headers={"Content-Disposition": cd})
+
+
+def _safe_filename(name: str) -> str:
+    import re
+    return re.sub(r'[<>:"/\\|?*\s]+', "-", name).strip("-")[:40] or "world"
 
 
 app.mount("/", StaticFiles(directory="app/static", html=True), name="static")

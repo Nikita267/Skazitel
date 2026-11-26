@@ -308,10 +308,85 @@ const ui = {
     $("#char-manual").hidden = true;
     $("#btn-gen-char").disabled = false;
     $("#btn-gen-char").innerHTML = ic("sparkles") + "Создать с помощью ИИ";
+    this.renderHeroes();
     nextFrame(() => $("#char-answers").focus());
   },
 
+  // ---------- библиотека героев (листы для новых партий) ----------
+  async renderHeroes() {
+    const wrap = $("#hero-lib"), box = $("#hero-list");
+    try { this._heroes = await api.req("GET", "/api/heroes"); }
+    catch (e) { this._heroes = []; }
+    wrap.hidden = !this._heroes.length;
+    box.innerHTML = "";
+    for (const h of this._heroes.slice(0, 12)) {
+      const c = h.character || {};
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "hero-card";
+      b.innerHTML = `<span class="hc-main"><b>${this.esc(c.name || "Герой")}</b>` +
+        `<span class="hc-sub">${this.esc([c.race, c["class"]].filter(Boolean).join(" · "))}</span></span>` +
+        `<span class="hc-del" title="Убрать из библиотеки" role="button" tabindex="-1">${ic("trash", 13)}</span>`;
+      b.onclick = () => this.useHero(h.id);
+      b.querySelector(".hc-del").addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this.deleteHero(h.id);
+      });
+      box.appendChild(b);
+    }
+  },
+
+  async useHero(id) {
+    const h = (this._heroes || []).find((x) => x.id === id);
+    if (!h || !h.character || this.busy) return;
+    try {
+      const char = await api.req("POST", `/api/games/${this.pendingGameId}/character`, { character: h.character });
+      this.renderCharPreview(char);
+      this.game = await api.req("GET", `/api/games/${this.pendingGameId}`);
+      this.pendingGameIsNew = false;
+      this._charTimer = setTimeout(() => this.startGame(), 900);
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  async deleteHero(id) {
+    const ok = await this.dialog({ title: "Убрать героя из библиотеки?", ok: "Убрать", danger: true });
+    if (!ok) return;
+    try { await api.req("DELETE", `/api/heroes/${id}`); this.renderHeroes(); }
+    catch (e) { this.toast(e.message, "err"); }
+  },
+
+  async saveHero() {
+    const c = this.game?.character;
+    if (!c || !c.name) { this.toast("Сначала создайте героя", "info"); return; }
+    try {
+      await api.req("POST", "/api/heroes", { character: c });
+      this.toast("Герой сохранён в библиотеку", "ok");
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  // ---------- карточки мира: импорт/экспорт JSON ----------
+  async importCard() {
+    const text = await this.dialog({ title: "Импорт карточки мира",
+      text: "Вставьте JSON карточки — экспорт из другой партии Сказителя",
+      ok: "Импортировать", input: { placeholder: '{ "title": "…", "description": "…" }' } });
+    if (!text || !text.trim()) return;
+    let card;
+    try { card = JSON.parse(text); }
+    catch (e) { this.toast("Это не JSON: " + e.message, "err"); return; }
+    let game;
+    try { game = await api.req("POST", "/api/import/card", { card }); }
+    catch (e) { this.toast(e.message, "err"); return; }
+    LS.set("sf_last_game", game.id);
+    this.pendingGameId = game.id;
+    this.pendingGameIsNew = true;
+    this.openCharScreen(game);
+  },
+
+  exportCard() { window.open(`/api/games/${this.game.id}/export/card`, "_blank"); },
+
   async cancelChar() {
+    // отменяем отложенный автозапуск партии (превью героя ещё не сменилось экраном)
+    clearTimeout(this._charTimer);
     // новая партия без героя не должна оставаться сиротой в меню
     if (this.pendingGameIsNew && this.pendingGameId) {
       try { await api.req("DELETE", `/api/games/${this.pendingGameId}`); } catch (e) { /* уже удалена */ }
@@ -339,7 +414,7 @@ const ui = {
       this.renderCharPreview(char);
       this.game = await api.req("GET", `/api/games/${this.pendingGameId}`);
       this.pendingGameIsNew = false;
-      setTimeout(() => this.startGame(), 1100);
+      this._charTimer = setTimeout(() => this.startGame(), 1100);
     } catch (e) {
       this.toast(e.message, "err");
       btn.disabled = false;
@@ -370,7 +445,7 @@ const ui = {
       this.renderCharPreview(saved);
       this.game = await api.req("GET", `/api/games/${this.pendingGameId}`);
       this.pendingGameIsNew = false;
-      setTimeout(() => this.startGame(), 700);
+      this._charTimer = setTimeout(() => this.startGame(), 700);
     } catch (e) { this.toast(e.message, "err"); }
   },
 
@@ -410,6 +485,7 @@ const ui = {
   },
 
   startGame() {
+    if (!this.game) return;  // партию отменили (кнопка «Назад» во время превью героя)
     this.show("game");
     const mode = this.game.mode || "classic";
     const meta = MODE_META[mode] || MODE_META.classic;

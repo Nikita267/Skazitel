@@ -357,6 +357,15 @@ input[type=number] { -moz-appearance: textfield; }
 .choices-tools button:hover { color: var(--gold); border-color: var(--gold-dim); }
 .choices-tools button::before { display: none; }
 
+/* библиотека героев на экране создания персонажа */
+.hero-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; margin-top: 8px; }
+.hero-card { display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left; padding: 10px 12px; background: var(--panel2); }
+.hero-card .hc-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.hero-card .hc-main b { color: var(--gold); font-weight: 600; }
+.hero-card .hc-sub { color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hero-card .hc-del { color: var(--muted); flex: none; cursor: pointer; }
+.hero-card .hc-del:hover { color: #c66; }
+
 /* ---------- ввод ---------- */
 .notebar { padding: 2px 20px 0; border-top: 1px solid var(--border); background: rgba(13,15,20,.92); }
 .note-mark { font-size: 11px; color: var(--gold); border: 1px solid var(--gold-dim); border-radius: 9px; padding: 0 7px; margin-left: 6px; }

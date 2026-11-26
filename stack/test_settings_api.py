@@ -287,6 +287,105 @@ try:
     check("GET игры отдаёт pinned в лоре", g["lore"][0].get("pinned") is True, str(g.get("lore"))[:160])
     check("GET игры: обе записи на месте", len(g["lore"]) == 2)
 
+    # ---------- T10. автобэкапы сейвов ----------
+    print("T10 автобэкапы сейвов")
+    import app.storage as storage_mod
+    g1 = dict(game); g1["title"] = "версия-1"; storage.save(g1)
+    g2 = dict(game); g2["title"] = "версия-2"; storage.save(g2)
+    bdir = SAVES / gid / "backups"
+    files = sorted(bdir.glob("save_*.json"))
+    check("бэкап прошлой версии появляется", len(files) >= 1, str(list(bdir.iterdir()))[:200])
+    backed = json.loads(files[-1].read_text(encoding="utf-8")) if files else {}
+    check("в бэкапе — прошлая версия партии", backed.get("title"), "версия-1")
+    old_keep = storage_mod.BACKUP_KEEP
+    storage_mod.BACKUP_KEEP = 2
+    for i in range(3, 8):
+        gN = dict(game); gN["title"] = f"версия-{i}"; storage.save(gN)
+    n = len(list(bdir.glob("save_*.json")))
+    check("хранится не больше BACKUP_KEEP копий", 1 <= n <= 2, f"копий: {n}")
+    storage_mod.BACKUP_KEEP = old_keep
+    check("текущий файл — последняя версия",
+          json.loads((SAVES / f"{gid}.json").read_text(encoding="utf-8"))["title"], "версия-7")
+
+    # ---------- T11. библиотека героев ----------
+    print("T11 библиотека героев")
+    hero_sheet = {"name": "Лэн", "race": "эльф", "class": "следопыт",
+                  "appearance": "тёмные волосы", "stats": {"str": 10, "dex": 16, "con": 12,
+                                                           "int": 12, "wis": 14, "cha": 10},
+                  "inventory": ["лук"], "abilities": ["стрельба"]}
+    r = client.post("/api/heroes", json={"character": hero_sheet})
+    j = r.json()
+    check("сохранение героя в библиотеку", r.status_code == 200 and len(j.get("id", "")) == 12, str(j)[:160])
+    hid = j.get("id", "")
+    r = client.get("/api/heroes")
+    lst = r.json()
+    check("список героев отдаёт лист", any(h.get("id") == hid and h.get("character", {}).get("name") == "Лэн"
+                                           for h in lst), str(lst)[:200])
+    r = client.post("/api/heroes", json={"character": {}})
+    check("пустой лист героя отклонён", r.status_code == 400, f"got {r.status_code}")
+    r = client.delete(f"/api/heroes/{hid}")
+    check("удаление героя", r.json().get("ok") is True, r.text[:120])
+    check("после удаления списка пуст",
+          [h for h in client.get("/api/heroes").json() if h["id"] == hid] == [])
+
+    # ---------- T12. импорт/экспорт карточки мира ----------
+    print("T12 импорт и экспорт карточки")
+    r = client.post("/api/import/card", json={"card": {
+        "title": "Аркхейм", "description": "Город на скале над морем туманов, где светят маяки",
+        "mode": "novel",
+        "lore": [{"title": "Аркхейм", "content": "город на скале", "pinned": True},
+                 {"title": "Маяки", "keywords": ["маяк"], "content": "не гаснут никогда"}]}})
+    j = r.json()
+    check("карточка -> новая партия", r.status_code == 200 and j.get("setting", {}).get("name") == "Аркхейм"
+          and j.get("mode") == "novel", str(j)[:200])
+    cid = j.get("id", "")
+    g = client.get(f"/api/games/{cid}").json()
+    check("лор из карточки в партии (2 записи, pinned сохранён)",
+          len(g.get("lore", [])) == 2 and g["lore"][0].get("pinned") is True, str(g.get("lore"))[:200])
+    r = client.get(f"/api/games/{cid}/export/card")
+    card = r.json()
+    check("экспорт карточки: title/description/lore",
+          card.get("title") == "Аркхейм" and "скале" in card.get("description", "")
+          and len(card.get("lore", [])) == 2, str(card)[:200])
+    r = client.post("/api/import/card", json={"card": {"title": "x", "description": "мало"}})
+    check("карточка без описания -> 400", r.status_code == 400, f"got {r.status_code}")
+
+    # кривые карточки: 400 с объяснением, а не 500
+    for bad, why in [
+        ({"title": "М", "description": "нормальное описание мира", "lore": "заметки"}, "lore-строка"),
+        ({"title": "М", "description": "нормальное описание мира", "lore": {"a": 1}}, "lore-словарь"),
+        ({"title": "М", "description": "нормальное описание мира", "lore": 5}, "lore-число"),
+        ({"title": None, "description": "нормальное описание мира"}, "title=null"),
+    ]:
+        r = client.post("/api/import/card", json={"card": bad})
+        check(f"кривая карточка ({why}) -> 400 с пояснением",
+              r.status_code == 400 and ("lore" in r.json().get("detail", "") or
+                                        "title" in r.json().get("detail", "")),
+              f"got {r.status_code}: {r.text[:100]}")
+    # список строк — валидная форма: мусор пропускается, партия создаётся без лора
+    r = client.post("/api/import/card", json={"card": {"title": "М", "description": "нормальное описание мира",
+                                                       "lore": ["факт", "ещё"]}})
+    check("список строк -> 200, мусор лора пропущен",
+          r.status_code == 200 and r.json().get("lore") == [], r.text[:120])
+    # keywords=null и мусорная запись не роняют импорт
+    r = client.post("/api/import/card", json={"card": {"title": "Мир", "description": "описание мира тут",
+        "lore": [{"title": "а", "content": "б", "keywords": None}, "мусор", {"nope": 1}]}})
+    check("keywords=null и мусор в списке -> импорт жив, взяты валидные",
+          r.status_code == 200 and len(r.json().get("lore", [])) == 1, r.text[:150])
+    # лорбук внешнего формата: {"entries": {...}}
+    r = client.post("/api/import/card", json={"card": {"title": "Эльдория", "description": "описание мира тут",
+        "lore": {"entries": {"0": {"title": "Эльдория", "content": "королевство"},
+                             "1": {"title": "Тень", "content": "гильдия"}}}}})
+    j = r.json()
+    check("ST-ворлдбук entries -> записи импортированы",
+          r.status_code == 200 and len(j.get("lore", [])) == 2, str(j.get("lore"))[:150])
+    # испорченный сейв не роняет экспорт карточки
+    broken = dict(game); broken["lore"] = "испорчено"
+    storage.save(broken)
+    r = client.get(f"/api/games/{gid}/export/card")
+    check("экспорт карточки переживает испорченный lore в сейве",
+          r.status_code == 200 and r.json().get("lore") == [], r.text[:120])
+
     print(f"\nИтог: ok={passed} FAIL={failed}")
 finally:
     restore_cfg()

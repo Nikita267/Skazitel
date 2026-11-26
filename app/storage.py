@@ -1,6 +1,7 @@
 """Сейвы: одна партия — один JSON в saves/."""
 from __future__ import annotations
 
+import json
 import shutil
 import uuid
 from datetime import datetime
@@ -8,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from .config import config
+
+BACKUP_KEEP = 10  # сколько прошлых версий партии держим в saves/<id>/backups/
 
 
 def _path(game_id: str) -> Path:
@@ -36,10 +39,33 @@ def new_game(title: str, setting_key: str, custom_desc: str = "", mode: str = "c
     }
 
 
+def _backup(game_id: str) -> None:
+    """Сохранить текущую версию файла партии перед перезаписью (по кругу, BACKUP_KEEP штук).
+
+    Защищает от испорченной записи и неудачных откатов: прошлая версия всегда
+    лежит в saves/<id>/backups/, восстановление — скопировать файл поверх
+    saves/<id>.json.
+    """
+    p = _path(game_id)
+    if not p.exists():
+        return
+    try:
+        bdir = config.saves_dir / game_id / "backups"
+        bdir.mkdir(parents=True, exist_ok=True)
+        name = f"save_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}.json"
+        shutil.copy2(p, bdir / name)
+        olds = sorted(bdir.glob("save_*.json"), key=lambda x: x.name)
+        for old in olds[:-BACKUP_KEEP] if BACKUP_KEEP > 0 else olds:
+            old.unlink(missing_ok=True)
+    except Exception:
+        pass  # сбой бэкапа не должен ломать само сохранение
+
+
 def save(game: dict[str, Any]) -> None:
     game["updated_at"] = datetime.now().isoformat(timespec="seconds")
+    _backup(game["id"])
     _path(game["id"]).write_text(
-        __import__("json").dumps(game, ensure_ascii=False, indent=1), encoding="utf-8"
+        json.dumps(game, ensure_ascii=False, indent=1), encoding="utf-8"
     )
 
 
@@ -47,7 +73,7 @@ def load(game_id: str) -> dict[str, Any] | None:
     p = _path(game_id)
     if not p.exists():
         return None
-    return __import__("json").loads(p.read_text(encoding="utf-8"))
+    return json.loads(p.read_text(encoding="utf-8"))
 
 
 def _safe_id(game_id: str) -> bool:
@@ -87,3 +113,42 @@ def list_games() -> list[dict[str, Any]]:
         except Exception:
             continue
     return games
+
+
+# ---------- библиотека героев (аналог персон ST): листы для новых партий ----------
+
+def _heroes_dir() -> Path:
+    return config.saves_dir / "heroes"
+
+
+def save_hero(character: dict[str, Any]) -> dict[str, Any]:
+    """Положить лист героя в библиотеку saves/heroes/, вернуть запись целиком."""
+    _heroes_dir().mkdir(parents=True, exist_ok=True)
+    hero = {"id": uuid.uuid4().hex[:12],
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "character": character}
+    (_heroes_dir() / f"{hero['id']}.json").write_text(
+        json.dumps(hero, ensure_ascii=False, indent=1), encoding="utf-8")
+    return hero
+
+
+def list_heroes() -> list[dict[str, Any]]:
+    heroes = []
+    for p in sorted(_heroes_dir().glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+        try:
+            h = json.loads(p.read_text(encoding="utf-8"))
+            if h.get("id") and h.get("character"):
+                heroes.append(h)
+        except Exception:
+            continue
+    return heroes
+
+
+def delete_hero(hero_id: str) -> bool:
+    if not _safe_id(hero_id):
+        return False
+    p = _heroes_dir() / f"{hero_id}.json"
+    if not p.exists():
+        return False
+    p.unlink()
+    return True

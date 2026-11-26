@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
-<link rel="stylesheet" href="style.css?v=32">
+<link rel="stylesheet" href="style.css?v=33">
 </head>
 <body>
 
@@ -17,6 +17,7 @@
     <div id="game-list" class="game-list"></div>
     <div class="menu-actions">
       <button class="primary" data-onclick="showSetup"><span data-ic="sword"></span>Новая партия</button>
+      <button data-onclick="importCard"><span data-ic="book"></span>Импорт карточки</button>
       <button data-onclick="openSettings"><span data-ic="gear"></span>Настройки</button>
     </div>
   </div>
@@ -74,6 +75,11 @@
         <button class="primary" id="btn-gen-char" data-onclick="generateCharacter"><span data-ic="sparkles"></span>Создать с помощью ИИ</button>
         <button id="btn-toggle-manual" data-onclick="toggleManual"><span data-ic="pencil"></span>Заполнить вручную</button>
       </div>
+    </div>
+
+    <div id="hero-lib" hidden>
+      <h3 class="section-title">Библиотека героев</h3>
+      <div id="hero-list" class="hero-list"></div>
     </div>
 
     <form id="char-manual" class="char-manual" hidden autocomplete="off">
@@ -203,6 +209,8 @@
         <div class="sidebtns">
           <button data-onclick="hintChoices"><span data-ic="bulb"></span>Подсказать действия</button>
           <button data-onclick="exportStory"><span data-ic="fileDown"></span>Экспорт истории (.md)</button>
+          <button data-onclick="saveHero"><span data-ic="user"></span>Герой в библиотеку</button>
+          <button data-onclick="exportCard"><span data-ic="book"></span>Экспорт карточки мира</button>
         </div>
       </section>
     </aside>
@@ -354,7 +362,7 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="icons.js?v=32"></script>
-<script src="app.js?v=32"></script>
+<script src="icons.js?v=33"></script>
+<script src="app.js?v=33"></script>
 </body>
 </html>
