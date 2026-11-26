@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import uuid
 from datetime import datetime
@@ -64,9 +65,11 @@ def _backup(game_id: str) -> None:
 def save(game: dict[str, Any]) -> None:
     game["updated_at"] = datetime.now().isoformat(timespec="seconds")
     _backup(game["id"])
-    _path(game["id"]).write_text(
-        json.dumps(game, ensure_ascii=False, indent=1), encoding="utf-8"
-    )
+    # атомарно: временный файл + os.replace — обрыв записи не портит сейв
+    p = _path(game["id"])
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(game, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, p)
 
 
 def load(game_id: str) -> dict[str, Any] | None:

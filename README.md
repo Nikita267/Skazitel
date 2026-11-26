@@ -90,7 +90,8 @@ KoboldCpp (порт 5001) — один процесс на оба движка
 CUDA-видеокарта NVIDIA
 ```
 
-Зависимости приложения: `fastapi`, `uvicorn`, `httpx`. Ничего тяжёлого
+Зависимости приложения: `fastapi`, `uvicorn`, `httpx`. Точные проверенные версии —
+в `requirements.lock` (`pip install -r requirements.lock`). Ничего тяжёлого
 (torch/diffusers) не требуется — рендеринг делают модели KoboldCpp.
 
 ## Запуск
@@ -221,7 +222,8 @@ Skazitel/
 
 ## Тесты
 
-Запускаются без GPU и без запущенного KoboldCpp:
+Запускаются без GPU и без запущенного KoboldCpp. Всё разом:
+`python stack/run_tests.py` (или двойной клик `stackun_tests.bat`, ~12 с):
 
 | Команда | Что проверяет |
 |---|---|

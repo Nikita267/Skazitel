@@ -1,0 +1,62 @@
+# -*- coding: utf-8 -*-
+"""Прогнать все тесты разом. Запуск: python stack/run_tests.py (или stack/run_tests.bat).
+
+Самопроверка мета-теста (test_static_selfcheck) портит и восстанавливает
+файлы статики — поэтому он всегда идёт последним.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+COMMANDS = [
+    ("целостность UI", ["node", "stack/test_static.js"]),
+    ("разметка мастера", ["node", "stack/test_rich.js"]),
+    ("ключевые слова лора", [sys.executable, "stack/test_lore.py"]),
+    ("цепочка провайдеров", [sys.executable, "stack/test_providers.py"]),
+    ("цепочка художника", [sys.executable, "stack/test_images_chain.py"]),
+    ("эндпоинты настроек", [sys.executable, "stack/test_settings_api.py"]),
+    ("самопроверка тестов (портит и чинит статику)", ["node", "stack/test_static_selfcheck.js"]),
+]
+
+
+def main() -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    results = []
+    print("Сказитель — прогон всех тестов\n" + "=" * 46)
+    for name, cmd in COMMANDS:
+        t0 = time.time()
+        try:
+            r = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=300)
+            ok, out = r.returncode == 0, (r.stdout or "") + (r.stderr or "")
+        except FileNotFoundError:
+            ok, out = False, f"не найден исполняемый файл: {cmd[0]}"
+        except subprocess.TimeoutExpired:
+            ok, out = False, "превышено время (300 с)"
+        dt = time.time() - t0
+        results.append((name, ok, dt))
+        print(f"  {'ok  ' if ok else 'FAIL'}  {name}  ·  {dt:.1f} с")
+        if not ok:
+            tail = "\n".join(out.strip().splitlines()[-12:])
+            print("        " + tail.replace("\n", "\n        "))
+    failed = [r for r in results if not r[1]]
+    print("=" * 46)
+    if failed:
+        print(f"ПРОВАЛЕНО: {len(failed)} из {len(results)} — {', '.join(f[0] for f in failed)}")
+        return 1
+    print(f"Все проверки пройдены: {len(results)} наборов за {sum(r[2] for r in results):.0f} с")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

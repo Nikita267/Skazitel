@@ -386,6 +386,51 @@ try:
     check("экспорт карточки переживает испорченный lore в сейве",
           r.status_code == 200 and r.json().get("lore") == [], r.text[:120])
 
+    # ---------- T13. атомарная запись и гонка портрета НПС ----------
+    print("T13 атомарность сейвов и гонка портрета")
+    import asyncio as _aio
+    gA = dict(game); gA["title"] = "атомно"; storage.save(gA)
+    leftovers = [str(p) for p in SAVES.rglob("*.tmp")]
+    check("временных файлов после записи не остаётся", leftovers == [], str(leftovers))
+    check("сейв после записи читается", (storage.load(gid) or {}).get("title"), "атомно")
+
+    # гонка: за время рисования портрета партия изменилась —
+    # задача должна вписать только портрет в СВЕЖУЮ копию, не воскрешая старую
+    def make_portrait_case(mutate_during_gen, expect):
+        gP = dict(game)
+        gP["messages"] = []
+        gP["lore"] = [{"title": "Фугаку", "keywords": ["фугаку"], "content": "существо", "enabled": True}]
+        storage.save(gP)
+
+        async def slow_translate(text):
+            fresh = storage.load(gid)
+            mutate_during_gen(fresh)      # параллельный ход пока портрет рисуется
+            storage.save(fresh)
+            return "en"
+
+        async def fake_gen(g, p, mode="scene"):
+            return {"file": "npc_000000_x.png", "prompt": p, "mode": mode, "origin": "local", "ts": ""}
+
+        saved_tr, saved_gen = main_mod.translate_scene, images.generate
+        main_mod.translate_scene, images.generate = slow_translate, fake_gen
+        try:
+            _aio.run(main_mod._npc_portrait(gid, "Фугаку"))
+        finally:
+            main_mod.translate_scene, images.generate = saved_tr, saved_gen
+        after = storage.load(gid) or {}
+        return expect(after)
+
+    ok_case = make_portrait_case(
+        lambda f: f["messages"].append({"role": "user", "content": "параллельный ход", "ts": ""}),
+        lambda a: len(a.get("messages", [])) == 1
+                  and (a.get("lore") or [{}])[0].get("portrait") == "npc_000000_x.png")
+    check("портрет вписан в свежий сейв, параллельный ход не потерян", ok_case, "")
+
+    gone_case = make_portrait_case(
+        lambda f: f.update(lore=[]),
+        lambda a: a.get("lore", []) == [])
+    check("запись, удалённая за время генерации, не воскрешается", gone_case, "")
+
     print(f"\nИтог: ok={passed} FAIL={failed}")
 finally:
     restore_cfg()

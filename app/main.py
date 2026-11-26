@@ -461,8 +461,16 @@ async def _npc_portrait(game_id: str, npc_name: str) -> None:
             f"character portrait, {npc_name}: {entry.get('content', '')}")
         meta = await images.generate(game_id, f"fantasy portrait of a character, {prompt}",
                                      mode="npc")
-        entry["portrait"] = meta["file"]
-        storage.save(game)
+        # генерация шла долго: сейв мог измениться параллельным ходом —
+        # перечитываем и вписываем ТОЛЬКО портрет, не затирая чужие изменения
+        fresh = storage.load(game_id)
+        if not fresh:
+            return
+        target = next((e for e in fresh.get("lore", []) if e["title"] == npc_name), None)
+        if not target or target.get("portrait"):
+            return
+        target["portrait"] = meta["file"]
+        storage.save(fresh)
     except Exception:
         pass  # портрет — не критично
 

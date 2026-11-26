@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -83,7 +84,9 @@ def load_config() -> Config:
 
 def save_config(cfg: Config) -> None:
     data = {k: (str(v) if isinstance(v, Path) else v) for k, v in asdict(cfg).items()}
-    CONFIG_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, CONFIG_PATH)  # атомарная замена, как у сейвов
 
 
 config = load_config()
