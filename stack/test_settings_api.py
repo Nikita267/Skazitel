@@ -5,6 +5,7 @@
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -867,15 +868,46 @@ try:
               (pk2["style"], pk2["encoder"], pk2["gpul"], pk2["steps"]) == ("pony", None, 26, 25),
               str(pk2)[:160])
         args = md.build_args(pk)
-        check("командная строка: модель/художник/vae/энкодер/порт",
+        check("командная строка: абсолютные пути модели/художника/vae/энкодера и порт",
               (args[args.index("--model") + 1], args[args.index("--sdmodel") + 1],
                args[args.index("--sdvae") + 1], args[args.index("--sdllm") + 1],
                args[args.index("--port") + 1])
-              == ("qwen3-30b-a3b-q4_k_m.gguf", "z-image-Q8_0.gguf",
-                  "z_image_vae.safetensors", "qwen3-4b-instruct-2507-q4_k_m.gguf", "5001"),
-              str(args)[:200])
+              == (str((mdir / "qwen3-30b-a3b-q4_k_m.gguf").resolve()),
+                  str((mdir / "z-image-Q8_0.gguf").resolve()),
+                  str((mdir / "z_image_vae.safetensors").resolve()),
+                  str((mdir / "qwen3-4b-instruct-2507-q4_k_m.gguf").resolve()), "5001"),
+              str(args)[:260])
         check("пони получает --sdvaeauto вместо файла",
               "--sdvaeauto" in md.build_args(pk2), "")
+
+        # ярлыки Windows на модели в другом месте
+        elsewhere = Path(tempfile.mkdtemp(prefix="sk_models_elsewhere_"))
+        try:
+            (elsewhere / "qwen-image-2.1-turbo-Q4_K_S.gguf").write_bytes(b"\0" * 700)
+            (elsewhere / "qwen_image_2.1_vae_bf16.safetensors").write_bytes(b"\0" * 100)
+            (elsewhere / "Qwen3VL-8B-Instruct-Q4_K_M.gguf").write_bytes(b"\0" * 800)
+            made = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "$s=(New-Object -ComObject WScript.Shell).CreateShortcut("
+                 f"'{mdir}\\qwen-image-2.1-turbo-Q4_K_S.gguf.lnk');"
+                 f"$s.TargetPath='{elsewhere}\\qwen-image-2.1-turbo-Q4_K_S.gguf';$s.Save()"],
+                capture_output=True, timeout=30).returncode == 0
+            check("ярлык на модель создан (PowerShell доступен)", made is True, "")
+            if made:
+                scan3 = md.scan_models(mdir)
+                link = next((g for g in scan3["ggufs"]
+                             if g["name"] == "qwen-image-2.1-turbo-Q4_K_S.gguf"), None)
+                check("ярлык распознан: размер цели и абсолютный путь",
+                      (link is not None, link and link["size_gb"] == md._gb(700),
+                       link and str(Path(link["target"])) == str((elsewhere / "qwen-image-2.1-turbo-Q4_K_S.gguf").resolve()))
+                      == (True, True, True), str(link)[:160])
+            # битый ярлык (не .lnk формат) не ломает скан и отсеивается
+            (mdir / "broken-model.gguf.lnk").write_text("not a shortcut")
+            scan4 = md.scan_models(mdir)
+            check("битый ярлык пропускается",
+                  any(g["name"] == "broken-model.gguf" for g in scan4["ggufs"]) is False, "")
+        finally:
+            shutil.rmtree(elsewhere, ignore_errors=True)
 
         # эндпоинт: доступные файлы + выбор + рассинхрон стиля
         pick_file = mdir / "models_pick.json"
