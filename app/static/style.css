@@ -525,6 +525,38 @@ h3 .qbtn { margin-left: 6px; }
 }
 .compcard .cc-btns { display: flex; gap: 2px; }
 
+/* ---------- мультиплеер: вход по приглашению, состав, ожидание ---------- */
+.join-box { margin: auto; width: min(560px, 92vw); padding: 26px 4px 30px; }
+.join-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 16px 18px; margin: 14px 0 18px; text-align: left;
+}
+.join-card .jt { color: var(--gold); font-family: var(--serif); font-size: 20px; }
+.join-card .jm { color: var(--muted); font-size: 13px; margin-top: 6px; display: flex; align-items: center; gap: 6px; }
+.join-box .btn-row { margin-top: 14px; }
+.mproster { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
+.mprow {
+  display: flex; align-items: center; gap: 9px; padding: 7px 9px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm);
+}
+.mprow.me { border-color: var(--gold-dim); }
+.mprow .mpdot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+.mprow.on .mpdot { background: var(--green); }
+.mprow .mpmain { min-width: 0; flex: 1; }
+.mprow .mpmain b { color: var(--text); font-size: 13px; display: flex; align-items: center; gap: 5px; }
+.mprow .mpsub {
+  display: block; color: var(--muted); font-size: 11.8px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.mprow .mpready { color: var(--muted); flex: none; }
+.mprow .mpready .ic { color: var(--green); }
+.mp-round { color: var(--muted); font-size: 11px; font-family: var(--sans); }
+.mpwait {
+  padding: 5px 14px; font-size: 12.3px; color: var(--muted); font-style: italic;
+  border-top: 1px dashed var(--border);
+}
+.msg.user.pending .body { opacity: .75; border-style: dashed; }
+
 /* ---------- готовые миры (шаблоны) ---------- */
 .card-grid.tpl { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
 .card-grid.tpl .setting-card .icn { width: 24px; height: 24px; margin-bottom: 5px; color: var(--gold-dim); }

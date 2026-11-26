@@ -81,6 +81,21 @@ def load(game_id: str) -> dict[str, Any] | None:
     return json.loads(p.read_text(encoding="utf-8"))
 
 
+def load_by_invite(token: str) -> dict[str, Any] | None:
+    """Партия по токену приглашения к мультиплееру (скан сейвов — их локально немного)."""
+    if not isinstance(token, str) or not token:
+        return None
+    for p in config.saves_dir.glob("*.json"):
+        try:
+            g = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        mp = g.get("mp")
+        if isinstance(mp, dict) and mp.get("invite_token") == token:
+            return g
+    return None
+
+
 def _safe_id(game_id: str) -> bool:
     """Id партии — 12 hex-символов. Защита от '../' и посторонних путей."""
     return isinstance(game_id, str) and len(game_id) == 12 and all(c in "0123456789abcdef" for c in game_id)
@@ -197,22 +212,24 @@ def gather_stats() -> dict[str, int]:
     for p in config.saves_dir.glob("*.json"):
         try:
             g = json.loads(p.read_text(encoding="utf-8"))
+            # служебные файлы (achievements.json) и структурно битые сейвы пропускаем
+            if not isinstance(g, dict) or not isinstance(g.get("id"), str):
+                continue
+            stats["games"] += 1
+            if g.get("status") == "finished":
+                stats["finished"] += 1
+            msgs = g.get("messages") or []
+            # ход = действие игрока (ответ мастера — часть того же хода)
+            stats["turns"] += sum(1 for m in msgs if isinstance(m, dict) and m.get("role") == "user")
+            stats["rolls"] += sum(1 for m in msgs if isinstance(m, dict) and m.get("roll"))
+            char = g.get("character") or {}
+            stats["level"] = max(stats["level"], int(char.get("level") or 1))
+            stats["quests_done"] += sum(1 for q in g.get("quests") or []
+                                         if isinstance(q, dict) and q.get("status") == "done")
+            stats["lore"] += len(g.get("lore") or [])
+            stats["images"] += len(g.get("images") or [])
         except Exception:
             continue
-        # служебные файлы (achievements.json) без id партии пропускаем
-        if not isinstance(g.get("id"), str):
-            continue
-        stats["games"] += 1
-        if g.get("status") == "finished":
-            stats["finished"] += 1
-        msgs = g.get("messages") or []
-        stats["turns"] += sum(1 for m in msgs if m.get("role") in ("user", "assistant"))
-        stats["rolls"] += sum(1 for m in msgs if m.get("roll"))
-        char = g.get("character") or {}
-        stats["level"] = max(stats["level"], int(char.get("level") or 1))
-        stats["quests_done"] += sum(1 for q in g.get("quests") or [] if q.get("status") == "done")
-        stats["lore"] += len(g.get("lore") or [])
-        stats["images"] += len(g.get("images") or [])
     try:
         stats["heroes"] = len(list_heroes())
     except Exception:

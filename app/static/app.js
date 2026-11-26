@@ -105,6 +105,17 @@ const ui = {
   busy: false,
   drawing: false,
   pendingGameId: null,
+  mp: null,              // мои креды в мультиплеере {player_id, secret, name}
+  pendingMp: null,       // {game_id, secret} — гость создаёт героя
+  _joinToken: "",
+  _joinInfo: null,
+  _charGuest: false,
+  _mpAbort: null,
+  _mpReconn: null,
+  _mpBody: null,
+  _mpText: "",
+  _mpRoster: null,
+  _mpNarrating: false,
   autoImage: LS.get("sf_autoimg", "0") === "1",
   tts: LS.get("sf_tts", "0") === "1",
   autoScroll: LS.get("sf_autoscroll", "1") !== "0",
@@ -116,6 +127,12 @@ const ui = {
     $(".screen.active").scrollTop = 0;
   },
   async showMenu() {
+    // гость не гуляет по хозяйскому меню: у него только своя партия
+    if (this.game?.mp && this.mp && !this._mpSelf()?.is_host) {
+      this.toast("Гости не выходят в меню — покиньте партию кнопкой в панели «Игроки»", "info");
+      return;
+    }
+    this._mpStop();
     this.game = null;
     LS.del("sf_last_game");   // осознанный уход в меню: после F5 показываем меню, а не партию
     this.show("menu");
@@ -276,7 +293,405 @@ const ui = {
   },
 
   _achvToasts(list) {
-    for (const a of list || []) this.toast(`Достижение: «${a.title}» — ${a.desc}`, "ok");
+    const items = (list || []).filter(Boolean);
+    if (!items.length) return;
+    // несколько вех за раз — одним тостом, иначе каждый затирает предыдущий
+    if (items.length === 1) {
+      this.toast(`Достижение: «${items[0].title}» — ${items[0].desc}`, "ok");
+    } else {
+      this.toast(`Достижения (${items.length}): ` + items.map((a) => `«${a.title}»`).join(", "), "ok");
+    }
+  },
+
+  // ================= мультиплеер: раунды и приглашения =================
+  async showJoin(token) {
+    this._joinToken = token;
+    this.show("join");
+    $("#join-name").value = "";
+    try { this._joinInfo = await api.req("GET", `/api/mp/join/${token}`); }
+    catch (e) { this._joinInfo = null; }
+    const box = $("#join-info");
+    if (!this._joinInfo) {
+      box.innerHTML = "";
+      $("#join-sub").textContent = "Приглашение недействительно или устарело.";
+      $("#btn-join").disabled = true;
+      return;
+    }
+    $("#join-sub").textContent = "Вас позвали в партию — займите место и создайте героя";
+    const meta = MODE_META[this._joinInfo.mode] || MODE_META.classic;
+    box.innerHTML = `<div class="jt">${this.esc(this._joinInfo.title)}</div>
+      <div class="jm">${ic(meta.icon, 14)} ${this.esc(this._joinInfo.setting)} <span class="badge">${meta.name}</span></div>
+      <div class="jm">${ic("users", 14)} игроков: ${this._joinInfo.players} из ${this._joinInfo.max_players}</div>`;
+    $("#btn-join").disabled = false;
+  },
+
+  async doJoin() {
+    if (!this._joinToken || !this._joinInfo || this.busy) return;
+    this.setBusy(true);
+    try {
+      const r = await api.req("POST", `/api/mp/join/${this._joinToken}`,
+        { name: $("#join-name").value.trim() });
+      LS.set(`sf_mp_${r.game_id}`, JSON.stringify(r.player));
+      this.mp = r.player;
+      this.pendingMp = { game_id: r.game_id, secret: r.player.secret };
+      const game = await api.req("GET", `/api/games/${r.game_id}`);
+      LS.set("sf_last_game", r.game_id);
+      this.openCharScreen(game, true);
+    } catch (e) { this.toast(e.message, "err"); }
+    this.setBusy(false);
+  },
+
+  async inviteFriend() {
+    if (!this.game || this.game.mp || this.busy) return;
+    this.setBusy(true);
+    try {
+      const r = await api.req("POST", `/api/games/${this.game.id}/mp/enable`);
+      this.game = await api.req("GET", `/api/games/${this.game.id}`);
+      LS.set(`sf_mp_${this.game.id}`, JSON.stringify(r.player));
+      this.mp = r.player;
+      this._mpSetup();
+      this.toast("Мультиплеер включён — вы ведущий", "ok");
+      this._showInvite(r.urls);
+    } catch (e) { this.toast(e.message, "err"); }
+    this.setBusy(false);
+  },
+
+  _showInvite(urls) {
+    const text = `Отправьте друзьям ссылку:\n\n${urls[0]}\n\nЕсли друг за этим же компьютером:\n\n${urls[1]}\n\nДруг открывает ссылку в браузере, занимает место и создаёт героя. Ходите раундами: каждый пишет действие, мастер рассказывает одну сцену на всех. Чтобы друзья из сети видели сервер, запустите его через start_game_lan.bat.`;
+    this.dialog({ title: "Приглашение в партию", text, ok: "Понятно" });
+  },
+
+  async showInviteLink() {
+    if (!this.game?.mp) return;
+    // ссылку строит сервер: в браузере хоста может быть открыт 127.0.0.1,
+    // который друзьям из сети не подходит
+    let urls = null;
+    if (this.mp) {
+      try {
+        const st = await api.req("GET", `/api/games/${this.game.id}/mp/state?secret=${encodeURIComponent(this.mp.secret)}`);
+        if (st.urls?.length) urls = st.urls;
+      } catch (e) { /* покажем запасной вариант ниже */ }
+    }
+    if (!urls) {
+      urls = [`${location.protocol}//${location.host}/join/${this.game.mp.invite_token}`];
+    }
+    this._showInvite(urls);
+  },
+
+  _mpCredsFor(id) {
+    try { return JSON.parse(LS.get(`sf_mp_${id}`, "null")); }
+    catch (e) { return null; }
+  },
+
+  _mpSelf() {
+    if (!this.game?.mp || !this.mp) return null;
+    return (this.game.mp.players || []).find((p) => p.player_id === this.mp.player_id) || null;
+  },
+
+  _mpIsGuest() {
+    const me = this._mpSelf();
+    return !!(this.game?.mp && this.mp && me && !me.is_host);
+  },
+
+  _mpSetup() {
+    const sec = $("#mp-sec");
+    this._mpStop();
+    this.mp = this.mp || this._mpCredsFor(this.game.id);
+    if (!this.game.mp) {
+      sec.hidden = true;
+      $("#btn-invite").hidden = false;
+      $("#mp-wait").hidden = true;
+      $("#btn-finish").hidden = false;
+      $("#btn-regen").hidden = false;
+      $("#btn-cont").hidden = false;
+      $("#btn-menu").hidden = false;
+      return;
+    }
+    // мультиплеер: одиночные инструменты хода и приглашение меняют смысл
+    $("#btn-invite").hidden = true;
+    sec.hidden = false;
+    const isHost = this._mpSelf()?.is_host || !this.mp;
+    $("#btn-mp-start").hidden = !isHost;
+    $("#btn-mp-leave").hidden = isHost;
+    $("#btn-mp-invite").hidden = !isHost;
+    $("#btn-finish").hidden = !isHost;
+    $("#btn-regen").hidden = true;
+    $("#btn-cont").hidden = true;
+    $("#btn-menu").hidden = !!this._mpIsGuest();
+    this._mpRoster = null;
+    this._mpRenderRoster();
+    this._mpWait();
+    this._mpConnect();
+  },
+
+  _rosterFromGame() {
+    const mp = this.game.mp || {};
+    const pendingIds = new Set((mp.pending || []).map((a) => a.player_id));
+    return (mp.players || []).map((p) => ({
+      player_id: p.player_id, name: p.name || "", is_host: !!p.is_host,
+      hero: (p.hero || (p.is_host ? this.game.character : null) || {}).name || "",
+      ready: pendingIds.has(p.player_id), connected: null,
+    }));
+  },
+
+  _mpRenderRoster() {
+    if (!this.game?.mp) return;
+    const roster = this._mpRoster || this._rosterFromGame();
+    this._mpRoster = roster;
+    const meId = this.mp?.player_id;
+    const box = $("#mp-roster");
+    box.innerHTML = "";
+    for (const p of roster) {
+      const row = document.createElement("div");
+      row.className = "mprow";
+      if (p.player_id === meId) row.classList.add("me");
+      if (p.connected !== null) row.classList.toggle("on", !!p.connected);
+      row.innerHTML = `<span class="mpdot"></span>
+        <span class="mpmain"><b>${this.esc(p.name)}${p.is_host ? ` ${ic("crown", 11)}` : ""}</b>
+          <span class="mpsub">${p.hero ? this.esc(p.hero) : "герой не создан"}</span></span>
+        <span class="mpready">${p.ready ? ic("check", 13) : ic("clock", 13)}</span>`;
+      box.appendChild(row);
+    }
+    const r = (this.game.mp.round) || 0;
+    $("#mp-round").textContent = r ? `· раунд ${r}` : "";
+  },
+
+  _mpWait() {
+    const el = $("#mp-wait");
+    if (!this.game?.mp) { el.hidden = true; return; }
+    if (!this.mp) {
+      // мультиплеер включён, но мы не в составе (у хоста стёрлись креды и т.п.)
+      el.textContent = "вы не в составе партии — попросите ведущего прислать ссылку-приглашение заново";
+      el.hidden = false;
+      return;
+    }
+    const roster = this._mpRoster || this._rosterFromGame();
+    const waiting = roster.filter((p) => p.hero && !p.ready).map((p) => p.name);
+    const iAmReady = roster.find((p) => p.player_id === this.mp.player_id)?.ready;
+    let text;
+    if (this._mpNarrating) text = "мастер рассказывает сцену…";
+    else if (iAmReady) text = waiting.length ? `вы готовы — ждём: ${waiting.join(", ")}` : "раунд готов, рассказ вот-вот начнётся";
+    else text = waiting.length ? `ещё готовятся: ${waiting.join(", ")}` : "напишите ваше действие на этот раунд";
+    el.textContent = text;
+    el.hidden = false;
+  },
+
+  async _mpConnect() {
+    if (!this.game?.mp || !this.mp) return;
+    const gid = this.game.id;
+    const ctrl = new AbortController();
+    this._mpAbort = ctrl;
+    this._mpBody = null;
+    this._mpText = "";
+    try {
+      const resp = await fetch(`/api/games/${gid}/mp/events?secret=${encodeURIComponent(this.mp.secret)}`,
+        { signal: ctrl.signal });
+      if (resp.status === 403 || resp.status === 404) {
+        // место потеряно (партия удалена/нас вывели) — реконнект бессмыслен
+        this.toast("Ваше место в партии недействительно — войдите по ссылке приглашения ещё раз", "err");
+        return;
+      }
+      if (!resp.ok || !resp.body) throw new Error("нет живого потока партии");
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf("\n\n")) >= 0) {
+          const raw = buf.slice(0, i);
+          buf = buf.slice(i + 2);
+          let event = "message", data = "";
+          for (const line of raw.split("\n")) {
+            if (line.startsWith("event: ")) event = line.slice(7).trim();
+            else if (line.startsWith("data: ")) data += line.slice(6);
+          }
+          if (!data) continue;
+          let p;
+          try { p = JSON.parse(data); } catch (e) { continue; }
+          this._mpEvent(event, p);
+        }
+      }
+    } catch (e) {
+      if (e?.name === "AbortError") return;
+    }
+    // поток оборвался сам — вернёмся, пока партия ещё открыта
+    if (!ctrl.signal.aborted && this.game?.id === gid && this.game.mp) {
+      this._mpReconn = setTimeout(() => this._mpConnect(), 2000);
+    }
+  },
+
+  _mpStop() {
+    if (this._mpAbort) { this._mpAbort.abort(); this._mpAbort = null; }
+    clearTimeout(this._mpReconn);
+    this._mpReconn = null;
+    this._mpBody = null;
+    this._mpText = "";
+    this._mpNarrating = false;
+  },
+
+  _mpEvent(event, p) {
+    const chat = $("#chat");
+    if (event === "hello" || event === "roster") {
+      if (p.roster) { this._mpRoster = p.roster; this._mpRenderRoster(); }
+      if (p.round !== undefined && p.round) $("#mp-round").textContent = `· раунд ${p.round}`;
+      this._mpWait();
+    } else if (event === "phase") {
+      if (p.phase === "narrate") {
+        this._mpNarrating = true;
+        if (!this._mpBody) {
+          const el = document.createElement("div");
+          el.className = "msg ai";
+          el.innerHTML = `<div class="who"><span>Мастер</span></div><div class="body"></div>`;
+          this._mpBody = $(".body", el);
+          this._mpBody.innerHTML = `<span class="typing">Мастер ведёт рассказ</span>`;
+          chat.appendChild(el);
+          this._mpText = "";
+          this.scrollChat("smooth");
+        }
+      }
+      this._mpWait();
+    } else if (event === "token") {
+      this._mpText += p.text;
+      if (this._mpBody) { this._mpBody.textContent = this._mpText; this.scrollChat(); }
+    } else if (event === "roll") {
+      this.showDiceWidget(p);
+      const rm = document.createElement("div");
+      rm.className = "msg rollmsg";
+      rm.innerHTML = `<div class="who"><span>Кубики</span></div><div class="body"></div>`;
+      $(".body", rm).textContent = `Проверка: ${p.stat}, сложность ${p.dc} — d20: ${p.die} ${p.mod >= 0 ? "+" : ""}${p.mod} = ${p.total}, ${p.success ? "успех" : "провал"}`;
+      chat.appendChild(rm);
+      this.scrollChat();
+    } else if (event === "companion") {
+      const cm = document.createElement("div");
+      cm.className = "msg comp";
+      cm.innerHTML = `<div class="who"><span>${this.esc(p.name)}</span></div><div class="body"></div>`;
+      $(".body", cm).textContent = p.action;
+      chat.appendChild(cm);
+      this.scrollChat();
+    } else if (event === "state") {
+      if (p.character) this.game.character = p.character;
+      if (p.quests) this.game.quests = p.quests;
+      if (p.xp !== undefined) this.game.xp = p.xp;
+      if (p.lore) this.game.lore = p.lore;
+      this.updateCtx(p.ctx);
+      this.renderSheet();
+      this.renderLore();
+    } else if (event === "levelup") {
+      this._leveled = p.level;
+    } else if (event === "death") {
+      this._death = p.name;
+    } else if (event === "choices") {
+      this._pendingChoices = p.choices;
+    } else if (event === "achievement") {
+      this._achvQueue = this._achvQueue || [];
+      this._achvQueue.push(p);
+    } else if (event === "done") {
+      this._mpNarrating = false;
+      this._mpFinish();
+    } else if (event === "error") {
+      this.toast(p.detail, "err");
+      // рассказ сорвался: уводим «мастер рассказывает…», возвращаем ввод
+      if (this._mpBody) this._mpBody.innerHTML = `<span class="muted">ответ не получен — попробуйте ещё раз</span>`;
+      this._mpNarrating = false;
+      this._mpBody = null;
+      this._mpText = "";
+      this._mpWait();
+      this.setBusy(false);
+    }
+  },
+
+  async _mpFinish() {
+    // прямой вызов после развязки + событие done из потока: второй раз игнорируем
+    if (this._mpDoneAt && Date.now() - this._mpDoneAt < 1500) return;
+    this._mpDoneAt = Date.now();
+    if (!this.game?.mp) return;
+    const gid = this.game.id;
+    this._mpBody = null;
+    this._mpText = "";
+    try { this.game = await api.req("GET", `/api/games/${gid}`); }
+    catch (e) { /* оставим как есть */ }
+    if (!this.game || this.game.id !== gid || !this.game.mp) return;  // за время запроса вышли/сменили игру
+    this.rebuildChat();
+    if (this._death) { this.toast(`${this._death} пал. История окончена.`, "err"); this._death = null; }
+    if (this._leveled) { this.toast(`Новый уровень: ${this._leveled}! Очко характеристики — в листе героя`, "ok"); this._leveled = null; }
+    this._achvToasts(this._achvQueue || []);
+    this._achvQueue = [];
+    this.renderChoices(this._pendingChoices || []);
+    this._pendingChoices = null;
+    this.renderChronicle();
+    this._mpRoster = null;
+    this._mpRenderRoster();
+    this._mpWait();
+    this.setBusy(false);
+    this.pinToBottom();
+    this.updateVN();
+    if (this.autoImage) this.genImage("scene", null, true);
+  },
+
+  async mpSubmitAction(text) {
+    if (!this.mp || this.busy) return;
+    const box = $("#action");
+    const action = (text !== undefined ? text : box.value).trim();
+    if (!action) { box.focus(); return; }
+    box.value = "";
+    fitAction();
+    this.setBusy(true);
+    // своё действие видно сразу — эфемерный блок до развязки раунда
+    const chat = $("#chat");
+    const el = document.createElement("div");
+    el.className = "msg user pending";
+    el.innerHTML = `<div class="who"><span>${this.esc(this._mpSelf()?.name || "Вы")}</span></div><div class="body"></div>`;
+    $(".body", el).textContent = action;
+    chat.appendChild(el);
+    this.scrollChat("smooth");
+    try {
+      const r = await api.req("POST", `/api/games/${this.game.id}/mp/action`,
+        { secret: this.mp.secret, action });
+      if (!r.ok && r.detail) { this.toast(r.detail, "err"); el.remove(); this.setBusy(false); return; }
+      if (r.resolved) await this._mpFinish();
+      else {
+        this.setBusy(false);
+        this._mpRoster = null;
+        this._mpRenderRoster();
+        this._mpWait();
+      }
+    } catch (e) {
+      // 409 «мастер рассказывает»: текст не теряем — вернём в поле ввода
+      el.remove();
+      box.value = action;
+      fitAction();
+      this.toast(e.message, "err");
+      this.setBusy(false);
+    }
+  },
+
+  async mpStart() {
+    if (this.busy || !this.mp || !this.game?.mp) return;
+    this.setBusy(true);
+    try {
+      const r = await api.req("POST", `/api/games/${this.game.id}/mp/start`, { secret: this.mp.secret });
+      if (!r.ok && r.detail) this.toast(r.detail, "err");
+      if (r.ok && r.resolved) await this._mpFinish();
+      else this.setBusy(false);
+    } catch (e) { this.toast(e.message, "err"); this.setBusy(false); }
+  },
+
+  async mpLeave() {
+    if (!this.mp || !this.game) return;
+    const ok = await this.dialog({ title: "Покинуть партию?", ok: "Покинуть", danger: true,
+      text: "Ваш герой и сид исчезнут из состава; история партии останется." });
+    if (!ok) return;
+    try { await api.req("POST", `/api/games/${this.game.id}/mp/leave`, { secret: this.mp.secret }); }
+    catch (e) { /* уже нет нас там */ }
+    LS.del(`sf_mp_${this.game.id}`);
+    this.mp = null;
+    this._mpStop();
+    this.game = null;
+    LS.del("sf_last_game");
+    location.href = "/";
   },
 
   async deleteGame(g) {
@@ -354,6 +769,7 @@ const ui = {
         this.selectedMode = t.mode;
         $$(".setting-card", grid).forEach((c) => c.setAttribute("aria-checked", "false"));
         el.setAttribute("aria-checked", "true");
+        $("#custom-desc-row").hidden = true;   // свой мир больше не участвует
         this.renderModes();
       };
       el.onclick = pick;
@@ -395,15 +811,19 @@ const ui = {
     this.openCharScreen(game);
   },
 
-  openCharScreen(game) {
+  openCharScreen(game, guest = false) {
     this.show("char");
-    $("#char-title").textContent = `Герой — ${game.setting.name}`;
+    this._charGuest = guest;
+    $("#char-title").textContent = guest
+      ? `Ваш герой — ${game.setting.name}`
+      : `Герой — ${game.setting.name}`;
     $("#char-preview").innerHTML = "";
     $("#char-answers").value = "";
     $("#char-manual").hidden = true;
     $("#btn-gen-char").disabled = false;
     $("#btn-gen-char").innerHTML = ic("sparkles") + "Создать с помощью ИИ";
     this.renderHeroes();
+    if (guest) $("#hero-lib").hidden = true;  // библиотека — хозяйская
     nextFrame(() => $("#char-answers").focus());
   },
 
@@ -412,7 +832,8 @@ const ui = {
     const wrap = $("#hero-lib"), box = $("#hero-list");
     try { this._heroes = await api.req("GET", "/api/heroes"); }
     catch (e) { this._heroes = []; }
-    wrap.hidden = !this._heroes.length;
+    // библиотека — хозяйская: гостю не показываем даже если она непуста
+    wrap.hidden = !this._heroes.length || !!this._charGuest;
     box.innerHTML = "";
     for (const h of this._heroes.slice(0, 12)) {
       const c = h.character || {};
@@ -435,6 +856,15 @@ const ui = {
     const h = (this._heroes || []).find((x) => x.id === id);
     if (!h || !h.character || this.busy) return;
     try {
+      if (this.pendingMp) {
+        const gid = this.pendingMp.game_id;
+        const char = await api.req("POST", `/api/games/${gid}/mp/character`,
+          { secret: this.pendingMp.secret, character: h.character });
+        this.pendingMp = null;
+        this.renderCharPreview(char);
+        this._charTimer = setTimeout(() => this.openGame(gid), 900);
+        return;
+      }
       const char = await api.req("POST", `/api/games/${this.pendingGameId}/character`, { character: h.character });
       this.renderCharPreview(char);
       this.game = await api.req("GET", `/api/games/${this.pendingGameId}`);
@@ -454,8 +884,9 @@ const ui = {
     const c = this.game?.character;
     if (!c || !c.name) { this.toast("Сначала создайте героя", "info"); return; }
     try {
-      await api.req("POST", "/api/heroes", { character: c });
+      const r = await api.req("POST", "/api/heroes", { character: c });
       this.toast("Герой сохранён в библиотеку", "ok");
+      this._achvToasts(r.achievements);
     } catch (e) { this.toast(e.message, "err"); }
   },
 
@@ -514,11 +945,15 @@ const ui = {
       const text = `Мешок находок по мотивам мира «${this.game.setting.name}»:\n\n${lines.join("\n")}\n\nЗолото в тайнике: ${loot.gold} (прибавьте кнопкой «+» у золота)`;
       const ok = await this.dialog({ title: "Генератор находок", text, ok: "Всё в инвентарь" });
       if (ok) {
+        const before = (this.game.character?.inventory || []).length;
         const items = [...(this.game.character?.inventory || []), ...loot.items.map((i) => i.name)];
         const r = await api.req("PUT", `/api/games/${this.game.id}/inventory`, { items });
         this.game.character.inventory = r.items;
         this.renderSheet();
-        this.toast("Находки в инвентаре — решайте, что оставить", "ok");
+        const added = r.items.length - before;
+        this.toast(added < loot.items.length
+          ? `В инвентарь влезло ${added} из ${loot.items.length} — лимит 30 предметов`
+          : "Находки в инвентаре — решайте, что оставить", "ok");
       }
     } catch (e) { this.toast(e.message, "err"); }
     finally { this.setBusy(false); }
@@ -527,12 +962,30 @@ const ui = {
   async cancelChar() {
     // отменяем отложенный автозапуск партии (превью героя ещё не сменилось экраном)
     clearTimeout(this._charTimer);
+    // гость передумал: освобождаем место и возвращаемся к приглашению
+    if (this._charGuest && this.mp) {
+      const gid = this.pendingMp?.game_id;
+      this.pendingMp = null;
+      if (gid) {
+        try { await api.req("POST", `/api/games/${gid}/mp/leave`, { secret: this.mp.secret }); }
+        catch (e) { /* seat уже свободен */ }
+        LS.del(`sf_mp_${gid}`);
+        LS.del("sf_last_game");
+      }
+      this.mp = null;
+      this._charGuest = false;
+      if (this._joinToken) { await this.showJoin(this._joinToken); return; }
+      // токен не сохранился (F5 и переходы): хозяйское меню гостю не показываем
+      location.href = "/";
+      return;
+    }
     // новая партия без героя не должна оставаться сиротой в меню
     if (this.pendingGameIsNew && this.pendingGameId) {
       try { await api.req("DELETE", `/api/games/${this.pendingGameId}`); } catch (e) { /* уже удалена */ }
     }
     this.pendingGameIsNew = false;
     this.pendingGameId = null;
+    this._charGuest = false;
     await this.showMenu();
   },
 
@@ -550,7 +1003,18 @@ const ui = {
     btn.disabled = true;
     btn.innerHTML = ic("clock", 16) + "Мастер придумывает…";
     try {
-      const char = await api.req("POST", `/api/games/${this.pendingGameId}/character`, { answers });
+      const char = this.pendingMp
+        ? await api.req("POST", `/api/games/${this.pendingMp.game_id}/mp/character`,
+            { secret: this.pendingMp.secret, answers })
+        : await api.req("POST", `/api/games/${this.pendingGameId}/character`, { answers });
+      if (this.pendingMp) {
+        const gid = this.pendingMp.game_id;
+        this.pendingMp = null;
+        this.renderCharPreview(char);
+        // герой гостя живёт в его сиде — сразу открываем партию
+        this._charTimer = setTimeout(() => this.openGame(gid), 1100);
+        return;
+      }
       this.renderCharPreview(char);
       this.game = await api.req("GET", `/api/games/${this.pendingGameId}`);
       this.pendingGameIsNew = false;
@@ -581,6 +1045,15 @@ const ui = {
     };
     if (!char.race || !char.class) { this.toast("Укажите хотя бы расу и класс героя", "err"); return; }
     try {
+      if (this.pendingMp) {
+        const gid = this.pendingMp.game_id;
+        const saved = await api.req("POST", `/api/games/${gid}/mp/character`,
+          { secret: this.pendingMp.secret, character: char });
+        this.pendingMp = null;
+        this.renderCharPreview(saved);
+        this._charTimer = setTimeout(() => this.openGame(gid), 700);
+        return;
+      }
       const saved = await api.req("POST", `/api/games/${this.pendingGameId}/character`, { character: char });
       this.renderCharPreview(saved);
       this.game = await api.req("GET", `/api/games/${this.pendingGameId}`);
@@ -612,12 +1085,22 @@ const ui = {
     try { game = await api.req("GET", `/api/games/${id}`); }
     catch (e) { this.toast(e.message, "err"); return; }
     LS.set("sf_last_game", id);        // запомнить партию — F5 вернёт в неё
+    this.mp = this._mpCredsFor(id);    // мои мультиплеер-креды, если есть
     if (!game.character) {
       // партия создана, но герой не сделан — возвращаемся к его созданию
       this.pendingGameId = id;
       this.pendingGameIsNew = false;
       this.openCharScreen(game);
       return;
+    }
+    // гость без героя возвращается к его созданию (например, после F5)
+    if (game.mp && this.mp) {
+      const self = (game.mp.players || []).find((p) => p.player_id === this.mp.player_id);
+      if (self && !self.is_host && !self.hero) {
+        this.pendingMp = { game_id: id, secret: this.mp.secret };
+        this.openCharScreen(game, true);
+        return;
+      }
     }
     this.game = game;
     this.pendingGameId = null;
@@ -642,6 +1125,7 @@ const ui = {
     this.updateCtx(this.game.ctx);
     this.renderTTS();
     this._syncFinishBtn();
+    this._mpSetup();
     this.setBusy(false);
     $("#action").value = "";
     fitAction();
@@ -673,7 +1157,7 @@ const ui = {
     $("#btn-cont").disabled = on || !this._canContinue();
     $("#vn-cont").disabled = on || !this._canContinue();
     $("#vn-send").disabled = on;
-    $$(".choices button, .sidebtns button, .dice-tools button, .vn-input button, .qbtn, .statup").forEach((b) => { b.disabled = on; });
+    $$(".choices button, .sidebtns button, .dice-tools button, .vn-input button, .qbtn, .statup, .charpanel .mini").forEach((b) => { b.disabled = on; });
   },
 
   _canContinue() {
@@ -712,7 +1196,7 @@ const ui = {
     el.className = "msg " + (isIntro ? "system" : m.role === "user" ? "user" : m.role === "assistant" ? "ai" : m.role === "companion" ? "comp" : "rollmsg");
     el.dataset.idx = idx;
     const who = isIntro ? "Сказитель"
-      : m.role === "user" ? "Вы"
+      : m.role === "user" ? (m.who || (this.game?.mp ? (this.game.character?.name || "Вы") : "Вы"))
       : m.role === "assistant" ? "Мастер"
       : m.role === "companion" ? (m.name || this.game?.companion?.name || "Спутник")
       : "Кубики";
@@ -723,7 +1207,7 @@ const ui = {
         <button type="button" title="Удалить" aria-label="Удалить" data-onclick="delMsg" data-arg="${idx}">${ic("trash", 14)}</button>
         <button type="button" title="Откатить историю сюда — всё после будет удалено" aria-label="Откатить историю" data-onclick="rewindTo" data-arg="${idx}">${ic("rewind", 14)}</button>
       </div>`;
-    el.innerHTML = `<div class="who"><span>${who}</span>${tools}</div><div class="body"></div>`;
+    el.innerHTML = `<div class="who"><span>${this.esc(who)}</span>${tools}</div><div class="body"></div>`;
     const body = $(".body", el);
     if (!isIntro && m.role === "assistant") {
       this.renderRich(body, m.content);
@@ -952,7 +1436,10 @@ const ui = {
 
   // ---------- лист героя ----------
   renderSheet() {
-    const c = this.game.character;
+    const isGuest = this._mpIsGuest();
+    const mine = this._mpSelf();
+    // гость видит свой лист (он живёт в его сиде), ведущий — лист партии
+    const c = (isGuest && mine?.hero) ? mine.hero : this.game.character;
     const novel = (this.game.mode || "classic") === "novel";
     const mod = (v) => (v >= 10 ? "+" : "") + Math.floor((v - 10) / 2);
     const portrait = (this.game.images || []).find((i) => i.mode === "portrait");
@@ -972,7 +1459,7 @@ const ui = {
     const lvl = Math.max(1, parseInt(c.level || li.level, 10) || 1);
     const pts = parseInt(c.stat_points || 0, 10) || 0;
     const xpPct = Math.max(0, Math.min(100, Math.round(100 * li.cur / li.need)));
-    const stepper = (kind) => `
+    const stepper = (kind) => isGuest ? "" : `
       <span class="stepper">
         <button type="button" title="Убавить" aria-label="Убавить" data-onclick="patchSheet" data-arg="${kind}:-1">−</button>
         <button type="button" title="Прибавить" aria-label="Прибавить" data-onclick="patchSheet" data-arg="${kind}:1">+</button>
@@ -1015,9 +1502,9 @@ const ui = {
         <div class="xpline" title="Опыт до следующего уровня"><i style="width:${xpPct}%"></i></div>
         <div class="xpnum">${li.cur} / ${li.need} опыта до уровня ${lvl + 1}</div>
       </div>
-      ${Object.entries(c.stats).map(([k, v]) => `<div class="statline"><span>${STAT_RU[k]}</span><b>${v} <span class="muted">(${mod(v)})</span></b>${pts && v < 20 ? `<button type="button" class="statup" title="Повысить за очко уровня" aria-label="Повысить ${STAT_RU[k]}" data-onclick="spendStat" data-arg="${k}">+</button>` : ""}</div>`).join("")}
-      ${pts ? `<div class="xpnum">свободных очков характеристик: ${pts}</div>` : ""}
-      <h3>${ic("bag", 15)}Инвентарь <button type="button" class="qbtn" title="Редактировать инвентарь" aria-label="Редактировать инвентарь" data-onclick="editInventory">${ic("pencil", 12)}</button></h3><div class="listplain">${inv || `<div class="none">пусто</div>`}</div>`}
+      ${Object.entries(c.stats).map(([k, v]) => `<div class="statline"><span>${STAT_RU[k]}</span><b>${v} <span class="muted">(${mod(v)})</span></b>${pts && v < 20 && !isGuest ? `<button type="button" class="statup" title="Повысить за очко уровня" aria-label="Повысить ${STAT_RU[k]}" data-onclick="spendStat" data-arg="${k}">+</button>` : ""}</div>`).join("")}
+      ${pts && !isGuest ? `<div class="xpnum">свободных очков характеристик: ${pts}</div>` : ""}
+      <h3>${ic("bag", 15)}Инвентарь ${isGuest ? "" : `<button type="button" class="qbtn" title="Редактировать инвентарь" aria-label="Редактировать инвентарь" data-onclick="editInventory">${ic("pencil", 12)}</button>`}</h3><div class="listplain">${inv || `<div class="none">пусто</div>`}</div>`}
       <h3>${ic("users", 15)}Герои истории</h3>
       <div class="cast">${npcList || `<div class="none">${novel ? "пока никого не встретили" : "НПС появятся в истории сами"}</div>`}</div>
       ${novel ? "" : `<h3>${ic("star", 15)}Способности</h3><div class="listplain">${abil || `<div class="none">нет</div>`}</div>`}
@@ -1164,6 +1651,7 @@ const ui = {
     const box = $("#action");
     const action = (text !== undefined ? text : box.value).trim();
     if (!action) { box.focus(); return; }
+    if (this.game.mp && this.mp) { this.mpSubmitAction(action); return; }
     box.value = "";
     await this.runTurn(`/api/games/${this.game.id}/turn`, { action }, action);
   },
@@ -1615,7 +2103,9 @@ const ui = {
     cont.type = "button";
     cont.textContent = "Продолжить ответ";
     cont.onclick = () => { box.remove(); this.continueTurn(); };
-    tools.append(own, cont);
+    // в мультиплеере продолжение недоступно (эндпоинт закрыт) — не показываем мёртвую кнопку
+    tools.append(own);
+    if (!this.game?.mp) tools.append(cont);
     box.appendChild(tools);
     chat.appendChild(box);
     this.scrollChat("jump");
@@ -1668,6 +2158,8 @@ const ui = {
     if (!silent) this.toast("Рисую иллюстрацию…", "info");
     try {
       const meta = await api.req("POST", `/api/games/${this.game.id}/image`, { mode, prompt: promptText || "" });
+      this._achvToasts(meta.achievements);
+      delete meta.achievements;   // служебное поле не должно попадать в галерею
       this.game.images = [...(this.game.images || []), meta];
       this.renderGallery();
       if (mode === "portrait") this.renderSheet();
@@ -2007,6 +2499,8 @@ document.addEventListener("keydown", (e) => {
   if (!$("#lightbox").hidden) { ui.closeLightbox(); return; }
   if (!$("#vn-overlay").hidden) { ui.closeVN(); return; }
   if (!$("#settings-modal").hidden) { ui.closeSettings(); return; }
+  if (!$("#achv-modal").hidden) { ui.closeAchv(); return; }
+  if (!$("#comp-modal").hidden) { ui.closeComp(); return; }
 });
 
 // клики по именам НПС в тексте — показать карточку знания (тот же путь, что и в «Героях истории»)
@@ -2019,9 +2513,15 @@ $("#chat").addEventListener("click", (e) => {
 renderStaticIcons();
 $(".logo").innerHTML = ic("scroll", 58);
 
-// При загрузке возвращаемся в последнюю открытую партию (F5 не выбрасывает в меню).
-// Партия могла быть удалена с другого устройства/вкладки — тогда тихо показываем меню.
+// При загрузке: ссылка-приглашение ведёт на экран входа; иначе возвращаемся
+// в последнюю открытую партию (F5 не выбрасывает в меню); иначе — меню.
 (async () => {
+  const m = location.pathname.match(/^\/join\/([\w-]+)\/?$/);
+  if (m) {
+    history.replaceState(null, "", "/");   // F5 у гостя — не зацикливать вход
+    await ui.showJoin(m[1]);
+    return;
+  }
   const lastId = LS.get("sf_last_game", null);
   if (lastId) {
     try {

@@ -111,7 +111,7 @@ report("в разметке нет дублей id", (() => {
   // а для шаблонных — проверяем, что при подстановке реальных значений id существует
   const diagBad = ["server", "llm", "sd"].filter((k) => !htmlIds.has("diag-" + k));
   report("id, собираемые из шаблона (#diag-…), существуют", diagBad.map((k) => "#diag-" + k));
-  const screenBad = ["menu", "setup", "char", "game"].filter((s) => !htmlIds.has("screen-" + s));
+  const screenBad = ["menu", "setup", "char", "game", "join"].filter((s) => !htmlIds.has("screen-" + s));
   report("id экранов (screen-…) существуют", screenBad.map((s) => "screen-" + s));
   report("фрагменты-префиксы учтены и не являются забытыми id (инфо)", fragments.filter((f) => !["diag-", "screen-"].includes(f)));
 }

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
-<link rel="stylesheet" href="style.css?v=36">
+<link rel="stylesheet" href="style.css?v=37">
 </head>
 <body>
 
@@ -27,6 +27,23 @@
       <button data-onclick="importCard"><span data-ic="book"></span>Импорт карточки</button>
       <button data-onclick="openSettings"><span data-ic="gear"></span>Настройки</button>
     </div>
+  </div>
+</section>
+
+<!-- ===== ВХОД ПО ПРИГЛАШЕНИЮ (гость) ===== -->
+<section id="screen-join" class="screen">
+  <div class="join-box">
+    <header class="screen-head">
+      <h2>Вход в партию</h2>
+      <p class="muted" id="join-sub">Смотрим приглашение…</p>
+    </header>
+    <div id="join-info" class="join-card"></div>
+    <label class="field"><span>Как вас зовут в партии</span>
+      <input id="join-name" maxlength="30" placeholder="Имя, под которым вас узнают игроки"></label>
+    <div class="btn-row">
+      <button id="btn-join" class="primary" data-onclick="doJoin"><span data-ic="userPlus"></span>Занять место</button>
+    </div>
+    <div class="notehint">дальше — создание героя, как у ведущего; ходите раундами вместе</div>
   </div>
 </section>
 
@@ -125,7 +142,7 @@
 <!-- ===== ИГРА ===== -->
 <section id="screen-game" class="screen">
   <header class="topbar">
-    <button class="icon-btn" data-onclick="showMenu" title="В меню"><span data-ic="back"></span></button>
+    <button class="icon-btn" id="btn-menu" data-onclick="showMenu" title="В меню"><span data-ic="back"></span></button>
     <div class="title" id="g-title"></div>
     <div class="modebadge" id="g-mode"></div>
     <div class="topbar-spacer"></div>
@@ -149,6 +166,7 @@
           <div class="notehint">влияет на каждый ход · сохраняется автоматически</div>
         </div>
       </div>
+      <div class="mpwait" id="mp-wait" hidden></div>
       <div class="inputrow">
         <textarea id="action" rows="2" placeholder="Что делает ваш герой?  (Enter — отправить, Shift+Enter — новая строка)"></textarea>
         <div class="input-actions">
@@ -162,6 +180,16 @@
     </div>
 
     <aside class="sidepanel">
+      <section class="side-sec" id="mp-sec" hidden>
+        <h3><span data-ic="users"></span>Игроки <span id="mp-round" class="mp-round"></span></h3>
+        <div id="mp-roster" class="mproster"></div>
+        <div class="sidebtns">
+          <button id="btn-mp-invite" class="mini" data-onclick="showInviteLink"><span data-ic="link"></span>Ссылка-приглашение</button>
+          <button id="btn-mp-start" data-onclick="mpStart"><span data-ic="play"></span>Начать раунд</button>
+          <button id="btn-mp-leave" data-onclick="mpLeave"><span data-ic="back"></span>Покинуть партию</button>
+        </div>
+      </section>
+
       <section class="side-sec">
         <h3><span data-ic="image"></span>Иллюстрации</h3>
         <div class="sidebtns">
@@ -223,6 +251,7 @@
           <button data-onclick="saveHero"><span data-ic="user"></span>Герой в библиотеку</button>
           <button data-onclick="exportCard"><span data-ic="book"></span>Экспорт карточки мира</button>
           <button id="btn-finish" data-onclick="toggleFinish"><span data-ic="flag"></span>Завершить партию</button>
+          <button id="btn-invite" data-onclick="inviteFriend"><span data-ic="link"></span>Позвать друга</button>
         </div>
       </section>
     </aside>
@@ -406,7 +435,7 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="icons.js?v=36"></script>
-<script src="app.js?v=36"></script>
+<script src="icons.js?v=37"></script>
+<script src="app.js?v=37"></script>
 </body>
 </html>

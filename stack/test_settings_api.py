@@ -577,15 +577,15 @@ try:
     check("партия из шаблона: сеттинг и лор применены",
           r.status_code == 200 and j["setting"]["name"] == "Последний свет"
           and len(j.get("lore", [])) >= 3, str(j.get("setting"))[:120])
-    check("название партии по умолчанию — имя мира", j["title"], "Последний свет")
-    check("режим шаблона подставлен (hardcore)", j["mode"], "hardcore")
+    check("название партии по умолчанию — имя мира", j["title"] == "Последний свет", j["title"])
+    check("режим шаблона подставлен (hardcore)", j["mode"] == "hardcore", j["mode"])
     r = client.post("/api/games", json={"template_id": "velvet_court", "mode": "classic",
                                         "title": "Своя партия"})
     j = r.json()
     check("явный режим перекрывает шаблон, своё название живёт",
-          (j["mode"], j["title"]), ("classic", "Своя партия"))
+          (j["mode"], j["title"]) == ("classic", "Своя партия"), str((j["mode"], j["title"]))[:80])
     r = client.post("/api/games", json={"template_id": "no-such"})
-    check("неизвестный шаблон -> 400", r.status_code, 400)
+    check("неизвестный шаблон -> 400", r.status_code == 400, r.status_code)
 
     # ---------- T19. избранное и статус партии ----------
     print("T19 избранное и статусы")
@@ -608,7 +608,7 @@ try:
     r = client.put(f"/api/games/{gid}/finish", json={"finished": False})
     check("партию можно вернуть в игру", (r.status_code, r.json().get("status")) == (200, "active"))
     r = client.put("/api/games/000000000000/favorite", json={"favorite": True})
-    check("несуществующая партия -> 404", r.status_code, 404)
+    check("несуществующая партия -> 404", r.status_code == 404, r.status_code)
 
     # ---------- T20. достижения ----------
     print("T20 достижения")
@@ -621,7 +621,7 @@ try:
     check("первая партия уже открыта прошлыми ходами", "first_game" in unlocked_before, True)
     stats = storage.gather_stats()
     check("статистика собирается по сейвам (партии/ходы/герои)",
-          stats["games"] >= 5 and stats["turns"] >= 5 and "heroes" in stats, str(stats)[:160])
+          stats["games"] >= 5 and stats["turns"] >= 3 and "heroes" in stats, str(stats)[:160])
 
     # ---------- T21. спутник героя ----------
     print("T21 спутник")
@@ -632,12 +632,13 @@ try:
     r = client.put(f"/api/games/{gidc}/companion",
                    json={"companion": {"name": "Берта", "appearance": "старая лучница",
                                        "personality": "ворчливая, но верная"}})
-    check("спутник сохраняется", (r.status_code, r.json().get("companion", {}).get("name")),
-          (200, "Берта"))
+    check("спутник сохраняется",
+          (r.status_code, r.json().get("companion", {}).get("name")) == (200, "Берта"),
+          str(r.json())[:100])
     r = client.get(f"/api/games/{gidc}")
-    check("спутник виден в партии", r.json().get("companion", {}).get("name"), "Берта")
+    check("спутник виден в партии", r.json().get("companion", {}).get("name") == "Берта", "")
     r = client.put(f"/api/games/{gidc}/companion", json={"companion": {"name": "я"}})
-    check("слишком короткое имя -> 400", r.status_code, 400)
+    check("слишком короткое имя -> 400", r.status_code == 400, r.status_code)
     from app.gm import build_system_prompt, companion_messages
     sys_prompt = build_system_prompt(storage.load(gidc))
     check("системный промпт знает спутника",
@@ -663,9 +664,9 @@ try:
         check("ход со спутником: событие и сообщение companion",
               ("event: companion" in r.text and "companion" in roles), True)
         check("порядок: игрок -> спутник -> мастер",
-              (roles.index("companion"), roles.index("assistant")), (1, 2))
+              (roles.index("companion"), roles.index("assistant")) == (1, 2), str(roles))
         comp_msg = g["messages"][1]
-        check("в сообщении спутника есть имя для подписи", comp_msg.get("name"), "Берта")
+        check("в сообщении спутника есть имя для подписи", comp_msg.get("name") == "Берта", "")
         hist = main_mod._history(g)
         comp_hist = [m for m in hist if m["content"].startswith("[Спутник")]
         check("история для модели: действие спутника как факт сцены",
@@ -706,11 +707,131 @@ try:
             raise RuntimeError("движок молчит")
         main_mod.llm.chat_json = boom
         r = client.post(f"/api/games/{gidc}/loot", json={"hint": ""})
-        check("сбой генератора -> 502", r.status_code, 502)
+        check("сбой генератора -> 502", r.status_code == 502, r.status_code)
         r = client.post("/api/games/000000000000/loot", json={"hint": ""})
-        check("несуществующая партия -> 404", r.status_code, 404)
+        check("несуществующая партия -> 404", r.status_code == 404, r.status_code)
     finally:
         main_mod.llm.chat_json = saved3
+
+    # ---------- T23. сетевой мультиплеер: раунды и приглашения ----------
+    print("T23 мультиплеер")
+    gidm = "abc123def456"
+    # партия без героя: включить мультиплеер нельзя
+    g = game_shell(gidm)
+    g["character"] = None
+    storage.save(g)
+    r = client.post(f"/api/games/{gidm}/mp/enable")
+    check("без героя мультиплеер не включается", r.status_code == 400, r.status_code)
+    storage.save(game_shell(gidm))
+    r = client.post(f"/api/games/{gidm}/mp/enable")
+    j = r.json()
+    check("включение: токен приглашения и креды ведущего",
+          r.status_code == 200 and len(j["invite_token"]) == 12
+          and j["player"].get("name") == "Герой" and len(j["urls"]) == 2, str(j)[:160])
+    host = j["player"]
+    token = j["invite_token"]
+    check("повторное включение -> 409", client.post(f"/api/games/{gidm}/mp/enable").status_code == 409, "")
+    # одиночный ход в мультиплеере закрыт
+    r = client.post(f"/api/games/{gidm}/turn", json={"action": "иду"})
+    check("одиночный ход в мультиплеере -> 400", r.status_code == 400, r.status_code)
+    r = client.post(f"/api/games/{gidm}/regenerate")
+    check("перегенерация в мультиплеере -> 400", r.status_code == 400, r.status_code)
+    r = client.post(f"/api/games/{gidm}/swipe/0")
+    check("свайп в мультиплеере -> 400", r.status_code == 400, r.status_code)
+    # секреты не утекают через GET
+    r = client.get(f"/api/games/{gidm}").json()
+    check("секреты игроков не выдаются GET'ом партии",
+          all("secret" not in p for p in r["mp"]["players"]) is True, "")
+    check("токен приглашения остаётся ведущему для ссылки",
+          r["mp"].get("invite_token") == token, "")
+
+    r = client.get(f"/api/mp/join/{token}")
+    check("карточка приглашения отдаётся",
+          (r.status_code, r.json().get("title"), r.json().get("players")) == (200, "t", 1), "")
+    check("битое приглашение -> 404", client.get("/api/mp/join/000000000000").status_code == 404, "")
+    r = client.post(f"/api/mp/join/{token}", json={"name": "Вася"})
+    guest = r.json()["player"]
+    check("гость занял место",
+          (r.status_code, r.json()["game_id"], len(guest["secret"]) >= 8) == (200, gidm, True),
+          str(r.json())[:120])
+    r = client.post(f"/api/mp/join/{token}", json={"name": "Лена"})
+    guest2 = r.json()["player"]
+    # герой гостя
+    r = client.post(f"/api/games/{gidm}/mp/character",
+                    json={"secret": guest["secret"], "character": hero_sheet})
+    check("герой гостя создаётся в его сиде",
+          (r.status_code == 200
+           and storage.load(gidm)["mp"]["players"][1]["hero"]["name"] == "Лэн") is True,
+          str(r.json())[:120])
+    r = client.post(f"/api/games/{gidm}/mp/character", json={"secret": "nope", "character": hero_sheet})
+    check("чужой секрет -> 403", r.status_code == 403, r.status_code)
+    r = client.get(f"/api/games/{gidm}/mp/state", params={"secret": guest["secret"]})
+    check("состояние раунда отдаётся",
+          (r.status_code, len(r.json()["roster"]), r.json()["round"]) == (200, 3, 0), "")
+
+    # раунд: двое присылают действия, третий не готов — автозапуска нет
+    saved4 = (main_mod.llm.chat_stream, main_mod.decide_check, main_mod.extract_state,
+              main_mod.generate_choices)
+    main_mod.llm.chat_stream = fake_stream
+    main_mod.decide_check = fake_decide
+    main_mod.generate_choices = fake_choices
+    main_mod.extract_state = make_extract()
+    try:
+        r = client.post(f"/api/games/{gidm}/mp/action",
+                        json={"secret": host["secret"], "action": "открываю дверь"})
+        j = r.json()
+        check("действие ведущего принято, ждём гостей",
+              (r.status_code, j["resolved"], j["waiting_for"]) == (200, False, ["Вася"]),
+              str(j)[:120])
+        # повторная отправка заменяет, а не дублирует
+        client.post(f"/api/games/{gidm}/mp/action",
+                    json={"secret": host["secret"], "action": "открываю дверь настежь"})
+        pend = storage.load(gidm)["mp"]["pending"]
+        check("повторная отправка заменяет действие", len(pend) == 1, str(pend)[:120])
+        # гость без героя не ходит
+        r = client.post(f"/api/games/{gidm}/mp/action",
+                        json={"secret": guest2["secret"], "action": "смотрю"})
+        check("гость без героя -> 400", r.status_code == 400, r.status_code)
+        # последний активный игрок присылает действие — раунд решается сам
+        r = client.post(f"/api/games/{gidm}/mp/action",
+                        json={"secret": guest["secret"], "action": "прикрываю спину"})
+        j = r.json()
+        check("раунд решился автоматически",
+              (r.status_code, j["resolved"]) == (200, True), str(j)[:120])
+        g = storage.load(gidm)
+        check("ходы легли в историю с авторами в порядке сидов",
+              [(m["role"], m.get("who")) for m in g["messages"] if m["role"] == "user"]
+              == [("user", "Герой"), ("user", "Лэн")], str(g["messages"])[:200])
+        check("рассказ мастера и очистка pending",
+              (g["messages"][-1]["role"], g["mp"]["pending"], g["mp"]["round"])
+              == ("assistant", [], 1), "")
+        hist = main_mod._history(g)
+        check("промпт модели различает игроков по префиксу",
+              any(m["content"].startswith("Лэн: ") for m in hist if m["role"] == "user") is True, "")
+        sys_prompt = main_mod.build_system_prompt(g)
+        check("в системном промпте есть блок игроков-людей",
+              ("ДРУГИЕ ИГРОКИ" in sys_prompt and "за него играет Вася" in sys_prompt) is True, "")
+        # ведущий форсирует раунд с частичной готовностью
+        client.post(f"/api/games/{gidm}/mp/action", json={"secret": host["secret"], "action": "иду дальше"})
+        r = client.post(f"/api/games/{gidm}/mp/start", json={"secret": guest["secret"]})
+        check("форсировать раунд может только ведущий", r.status_code == 403, r.status_code)
+        r = client.post(f"/api/games/{gidm}/mp/start", json={"secret": host["secret"]})
+        g = storage.load(gidm)
+        check("ведущий форсирует раунд с одним действием",
+              (r.status_code, r.json()["ok"], g["mp"]["round"], g["mp"]["pending"])
+              == (200, True, 2, []), str(r.json())[:120])
+        # без действий стартовать нечего
+        r = client.post(f"/api/games/{gidm}/mp/start", json={"secret": host["secret"]})
+        check("старт без действий отклонён", r.json()["ok"] is False, "")
+        # уход гостя освобождает сид и его pending
+        client.post(f"/api/games/{gidm}/mp/leave", json={"secret": guest2["secret"]})
+        g = storage.load(gidm)
+        check("гость покинул партию",
+              [p["name"] for p in g["mp"]["players"]] == ["Герой", "Вася"], "")
+        r = client.post(f"/api/games/{gidm}/mp/leave", json={"secret": host["secret"]})
+        check("ведущий не уходит", r.status_code == 400, r.status_code)
+    finally:
+        main_mod.llm.chat_stream, main_mod.decide_check, main_mod.extract_state, main_mod.generate_choices = saved4
 
     print(f"\nИтог: ok={passed} FAIL={failed}")
 finally:

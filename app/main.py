@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import uuid
 
 import httpx
 import random
@@ -32,7 +33,7 @@ class NewGameReq(BaseModel):
     title: str = ""
     setting_key: str = "dark_fantasy"
     custom_desc: str = ""
-    mode: str = "classic"       # classic | novel | hardcore
+    mode: str = ""              # classic | novel | hardcore; пусто — режим шаблона или classic
     length: str = "normal"      # short | normal | long
     template_id: str = ""       # готовый мир из библиотеки шаблонов
 
@@ -171,7 +172,10 @@ async def create_game(req: NewGameReq) -> dict[str, Any]:
         template = template_by_id(req.template_id)
         if not template:
             raise HTTPException(400, "неизвестный шаблон мира")
-    game = storage.new_game(req.title, req.setting_key, req.custom_desc, req.mode, req.length)
+    # явный режим важнее; не указан — берём из шаблона (или классика)
+    mode = req.mode if req.mode in ("classic", "novel", "hardcore") else (
+        template["mode"] if template else "classic")
+    game = storage.new_game(req.title, req.setting_key, req.custom_desc, mode, req.length)
     if template:
         # готовый мир: сеттинг и лор из шаблона, название партии — по умолчанию имя мира
         game["setting"] = {"name": template["title"], "description": template["description"]}
@@ -206,6 +210,9 @@ async def get_game(game_id: str) -> dict[str, Any]:
         raise HTTPException(404, "партия не найдена")
     if _backfill_lore_keywords(game):
         storage.save(game)  # старые записи получил недостающие ключи — сохраняем один раз
+    # секреты участников не покидают сервер: свой секрет клиент получает один раз при входе
+    for p in (game.get("mp") or {}).get("players", []):
+        p.pop("secret", None)
     game["ctx"] = _ctx_usage(game)
     return game
 
@@ -244,11 +251,14 @@ async def set_character(game_id: str, req: CharacterReq) -> dict[str, Any]:
     if not game:
         raise HTTPException(404, "партия не найдена")
     if req.character:
-        from .gm import STAT_KEYS
-        char = req.character
-        stats = {k: min(18, max(6, int(char.get("stats", {}).get(k, 10)))) for k in STAT_KEYS}
-        max_hp = max(10, min(40, int(char.get("max_hp", 15 + stats["con"]))))
-        char = {**char, "stats": stats, "max_hp": max_hp, "hp": max_hp}
+        try:
+            from .gm import STAT_KEYS
+            char = req.character
+            stats = {k: min(18, max(6, int(char.get("stats", {}).get(k, 10)))) for k in STAT_KEYS}
+            max_hp = max(10, min(40, int(char.get("max_hp", 15 + stats["con"]))))
+            char = {**char, "stats": stats, "max_hp": max_hp, "hp": max_hp}
+        except (TypeError, ValueError, AttributeError):
+            raise HTTPException(400, "некорректный лист героя: характеристики должны быть числами")
     else:
         char = await generate_character(req.answers, game["setting"])
     game["character"] = char
@@ -307,7 +317,9 @@ def _history(game: dict[str, Any], action: str = "") -> list[dict[str, str]]:
     msgs: list[dict[str, str]] = [{"role": "system", "content": system}]
     for m in fresh:
         if m["role"] == "user":
-            msgs.append({"role": "user", "content": m["content"]})
+            # в мультиплеере действие помечено автором — модель различает игроков
+            prefix = f"{m['who']}: " if m.get("who") else ""
+            msgs.append({"role": "user", "content": prefix + m["content"]})
         elif m["role"] == "assistant":
             msgs.append({"role": "assistant", "content": m["content"]})
         elif m["role"] == "companion":
@@ -329,6 +341,8 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
     game = storage.load(game_id)
     if not game:
         raise HTTPException(404, "партия не найдена")
+    if game.get("mp"):
+        raise HTTPException(400, "это многопользовательская партия — ход идёт раундами через /mp/action")
     if not game.get("character"):
         raise HTTPException(400, "сначала создайте персонажа")
     action = req.action.strip()
@@ -396,11 +410,13 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                     game["messages"].append({"role": "companion", "content": act,
                                              "ts": _now(), "name": companion["name"]})
                     yield _sse("companion", {"name": companion["name"], "action": act})
+                    # нарратив строится по той же истории: мастер видит факт сцены
+                    history.append({"role": "user",
+                                    "content": f"[Спутник {companion['name']}]: {act}"})
 
             yield _sse("phase", {"phase": "narrate"})
             narrative_parts: list[str] = []
             budget = LENGTH_TOKENS.get(game.get("length", "normal"), 650)
-            leveled_to = 0
             sampler = game.get("sampler") or {}
             async for chunk in llm.chat_stream(
                     history, max_tokens=budget,
@@ -419,7 +435,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                 new_msg = {"role": "assistant", "content": narrative, "ts": _now()}
 
             # генерация шла долго: влить прямые правки игрока (квесты/инвентарь/
-            # очки/заметка/откат), сделанные во время стрима — ход их не затирает
+            # очки/заметка/спутник/откат), сделанные во время стрима — ход их не затирает
             fresh = storage.load(game_id)
             if fresh:
                 fchar = fresh.get("character") or {}
@@ -429,6 +445,14 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                 game["quests"] = fresh.get("quests") or game["quests"]
                 if fresh.get("authors_note") is not None:
                     game["authors_note"] = fresh["authors_note"]
+                for key in ("companion", "favorite", "status"):
+                    if key in fresh:
+                        game[key] = fresh[key]
+                # правки знаний мира, сделанные во время генерации, не затираем
+                if isinstance(fresh.get("lore"), list):
+                    known = {str(e.get("title", "")).lower() for e in fresh["lore"] if isinstance(e, dict)}
+                    game["lore"] = list(fresh["lore"]) + [e for e in game.get("lore", [])
+                                                         if str(e.get("title", "")).lower() not in known]
                 game["messages"] = (fresh.get("messages") or [])[:base_len] + game["messages"][base_len:]
             game["messages"].append(new_msg)
             # снапшот состояния ДО применения — для отката свайпами/перегенерацией
@@ -437,65 +461,8 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             # извлечение изменений состояния + промпт сцены
             yield _sse("phase", {"phase": "settle"})
             state = await extract_state(narrative)
-            char = game["character"]
-            died = False
-            if mode != "novel":
-                char["hp"] = max(0, min(char["max_hp"], char["hp"] + int(state.get("hp_change", 0))))
-                died = char["hp"] <= 0  # смерть фиксируем ДО хила уровня
-                game["xp"] = game.get("xp", 0) + int(state.get("xp_award", 0))
-                # прокачка: новый уровень даёт +3 к пределу HP и очко характеристики
-                new_level = _level_for_xp(game["xp"])
-                old_level = int(char.get("level") or 1)
-                if new_level > old_level:
-                    gained = new_level - old_level
-                    char["level"] = new_level
-                    char["max_hp"] = min(60, int(char["max_hp"]) + 3 * gained)
-                    if not died:  # хил уровня не маскирует смерть в тот же ход
-                        char["hp"] = min(char["max_hp"], int(char["hp"]) + 3 * gained)
-                    char["stat_points"] = int(char.get("stat_points") or 0) + gained
-                    leveled_to = new_level
-            char["gold"] = max(0, char["gold"] + int(state.get("gold_change", 0)))
-            inv = char.get("inventory", [])
-            for item in state.get("inventory_remove", []):
-                if item in inv:
-                    inv.remove(item)
-            for item in state.get("inventory_add", []):
-                if item not in inv:
-                    inv.append(item)
-            for q in state.get("quest_updates", []):
-                title = str(q.get("title", "")).strip()
-                if not title:
-                    continue
-                found = next((x for x in game["quests"] if x["title"].lower() == title.lower()), None)
-                if found:
-                    found["status"] = q.get("status", found["status"])
-                    found["note"] = q.get("note", found.get("note", ""))
-                else:
-                    game["quests"].append({"title": title, "status": q.get("status", "active"),
-                                           "note": q.get("note", "")})
-
-            # НПС из нарратива -> знания мира (авто-лор)
-            new_npc_titles: list[str] = []
-            hero_name = (game.get("character") or {}).get("name", "").lower()
-            for npc in state.get("npc_updates", []) or []:
-                name = str(npc.get("name", "")).strip()[:60]
-                note = str(npc.get("note", "")).strip()[:300]
-                if not name or name.lower() == hero_name:
-                    continue
-                lore = game.setdefault("lore", [])
-                # модель часто пишет «Имя, роль»: заголовком оставляем только имя,
-                # роль уходит в описание, а ключами становятся и имя, и роль по словам
-                title, role = _split_npc_title(name)
-                if note and role and role.lower() not in note.lower():
-                    note = (role[:1].upper() + role[1:] + ". " + note).strip()[:400]
-                found = next((e for e in lore if e["title"].lower() == title.lower()), None)
-                if found:
-                    if note and len(note) > len(found.get("content", "")):
-                        found["content"] = note
-                    continue
-                lore.append({"title": title, "keywords": _lore_keywords(title, [role] if role else []),
-                             "content": note or role, "enabled": True})
-                new_npc_titles.append(title)
+            died, leveled_to = _apply_state_changes(game, state)
+            new_npc_titles = _apply_npc_lore(game, state)
 
             # индикатор контекста
             ctx = _ctx_usage(game)
@@ -515,7 +482,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             if choices:
                 yield _sse("choices", {"choices": choices})
             if died:
-                yield _sse("death", {"name": char.get("name", "Герой")})
+                yield _sse("death", {"name": game["character"].get("name", "Герой")})
             for d in _check_achievements():
                 yield _sse("achievement", {"id": d["id"], "title": d["title"], "desc": d["desc"]})
             yield _sse("done", {"messages": len(game["messages"])})
@@ -558,6 +525,80 @@ def _rollback_state(game: dict[str, Any], msg: dict[str, Any]) -> None:
     if snap.get("character") is not None:
         game["character"] = snap["character"]
     game["quests"] = snap.get("quests", [])
+
+
+def _apply_state_changes(game: dict[str, Any], state: dict[str, Any]) -> tuple[bool, int]:
+    """Применить изменения состояния из ответа мастера (одиночный ход и раунд мультиплеера).
+
+    Числовой лист ведётся только у главного героя (хозяина партии). Возвращает
+    (герой_умер, новый_уровень_или_0).
+    """
+    mode = game.get("mode", "classic")
+    char = game["character"]
+    died, leveled_to = False, 0
+    if mode != "novel":
+        char["hp"] = max(0, min(char["max_hp"], char["hp"] + int(state.get("hp_change", 0))))
+        died = char["hp"] <= 0  # смерть фиксируем ДО хила уровня
+        game["xp"] = game.get("xp", 0) + int(state.get("xp_award", 0))
+        # прокачка: новый уровень даёт +3 к пределу HP и очко характеристики
+        new_level = _level_for_xp(game["xp"])
+        old_level = int(char.get("level") or 1)
+        if new_level > old_level:
+            gained = new_level - old_level
+            char["level"] = new_level
+            char["max_hp"] = min(60, int(char["max_hp"]) + 3 * gained)
+            if not died:  # хил уровня не маскирует смерть в тот же ход
+                char["hp"] = min(char["max_hp"], int(char["hp"]) + 3 * gained)
+            char["stat_points"] = int(char.get("stat_points") or 0) + gained
+            leveled_to = new_level
+    char["gold"] = max(0, char["gold"] + int(state.get("gold_change", 0)))
+    inv = char.get("inventory", [])
+    for item in state.get("inventory_remove", []):
+        if item in inv:
+            inv.remove(item)
+    for item in state.get("inventory_add", []):
+        if item not in inv:
+            inv.append(item)
+    for q in state.get("quest_updates", []):
+        title = str(q.get("title", "")).strip()
+        if not title:
+            continue
+        found = next((x for x in game["quests"] if x["title"].lower() == title.lower()), None)
+        if found:
+            found["status"] = q.get("status", found["status"])
+            found["note"] = q.get("note", found.get("note", ""))
+        else:
+            game["quests"].append({"title": title, "status": q.get("status", "active"),
+                                   "note": q.get("note", "")})
+    return died, leveled_to
+
+
+def _apply_npc_lore(game: dict[str, Any], state: dict[str, Any]) -> list[str]:
+    """НПС из нарратива -> знания мира (авто-лор). Возвращает новых."""
+    new_npc_titles: list[str] = []
+    hero_name = (game.get("character") or {}).get("name", "").lower()
+    guest_names = {(p.get("hero") or {}).get("name", "").lower()
+                   for p in (game.get("mp") or {}).get("players", [])}
+    for npc in state.get("npc_updates", []) or []:
+        name = str(npc.get("name", "")).strip()[:60]
+        note = str(npc.get("note", "")).strip()[:300]
+        if not name or name.lower() in {hero_name} | guest_names:
+            continue
+        lore = game.setdefault("lore", [])
+        # модель часто пишет «Имя, роль»: заголовком оставляем только имя,
+        # роль уходит в описание, а ключами становятся и имя, и роль по словам
+        title, role = _split_npc_title(name)
+        if note and role and role.lower() not in note.lower():
+            note = (role[:1].upper() + role[1:] + ". " + note).strip()[:400]
+        found = next((e for e in lore if e["title"].lower() == title.lower()), None)
+        if found:
+            if note and len(note) > len(found.get("content", "")):
+                found["content"] = note
+            continue
+        lore.append({"title": title, "keywords": _lore_keywords(title, [role] if role else []),
+                     "content": note or role, "enabled": True})
+        new_npc_titles.append(title)
+    return new_npc_titles
 
 
 def _now() -> str:
@@ -687,6 +728,8 @@ async def regenerate(game_id: str) -> StreamingResponse:
     game = storage.load(game_id)
     if not game:
         raise HTTPException(404, "партия не найдена")
+    if game.get("mp"):
+        raise HTTPException(400, "в многопользовательской партии свайпы и перегенерации отключены")
     if not game["messages"]:
         raise HTTPException(400, "нечего перегенерировать")
     last = game["messages"][-1]
@@ -698,7 +741,9 @@ async def regenerate(game_id: str) -> StreamingResponse:
         _rollback_state(game, dropped)  # снять изменения состояния убираемых ответов
     if not game["messages"]:
         raise HTTPException(400, "нечего перегенерировать")
-    return await turn(game_id, TurnReq(action=game["messages"][-1]["content"]))
+    # ход убираем тоже: turn() добавит его заново — иначе сообщение задвоится
+    action_text = game["messages"].pop()["content"]
+    return await turn(game_id, TurnReq(action=action_text))
 
 
 def _last_user_text(game: dict[str, Any]) -> str:
@@ -712,7 +757,11 @@ def _last_user_text(game: dict[str, Any]) -> str:
 async def swipe(game_id: str, n: int) -> dict[str, Any]:
     """Переключить последний ответ мастера на вариант n (0-based)."""
     game = storage.load(game_id)
-    if not game or not game["messages"]:
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    if game.get("mp"):
+        raise HTTPException(400, "в многопользовательской партии свайпы отключены")
+    if not game["messages"]:
         raise HTTPException(404, "партия не найдена")
     last = game["messages"][-1]
     swipes = last.get("swipes") or []
@@ -762,7 +811,8 @@ async def export_story(game_id: str) -> StreamingResponse:
     ]
     for m in game["messages"]:
         if m["role"] == "user":
-            lines += [f"**▶ {char.get('name', 'Герой')}:** {m['content']}", ""]
+            author = m.get("who") or char.get("name", "Герой")   # в мультиплеере — кто ходил
+            lines += [f"**▶ {author}:** {m['content']}", ""]
         elif m["role"] == "assistant":
             lines += [f"**📖 Мастер:**", "", m["content"], ""]
         elif m["role"] == "companion":
@@ -816,6 +866,8 @@ async def continue_turn(game_id: str) -> StreamingResponse:
     game = storage.load(game_id)
     if not game:
         raise HTTPException(404, "партия не найдена")
+    if game.get("mp"):
+        raise HTTPException(400, "в многопользовательской партии продолжение отключено")
     if not game["messages"] or game["messages"][-1]["role"] != "assistant":
         raise HTTPException(400, "продолжать можно только ответ мастера")
 
@@ -1135,7 +1187,8 @@ async def put_companion(game_id: str, req: CompanionReq) -> dict[str, Any]:
     if not game:
         raise HTTPException(404, "партия не найдена")
     if req.companion is None:
-        game.pop("companion", None)
+        # не pop, а None: удаление переживёт fresh-merge идущего хода
+        game["companion"] = None
     else:
         name = str(req.companion.get("name", "")).strip()[:40]
         if len(name) < 2:
@@ -1147,6 +1200,463 @@ async def put_companion(game_id: str, req: CompanionReq) -> dict[str, Any]:
         }
     storage.save(game)
     return {"companion": game.get("companion")}
+
+
+# ---------- сетевой мультиплеер: раунды, приглашения, вещание ----------
+# Механика StoryForge: хост поднимает партию у себя, друзья заходят по ссылке-
+# приглашению, свободные роли может дополнять спутник (нейро-игрок). Ход —
+# раундами: каждый игрок присылает действие, когда все готовы (или хост жмёт
+# «начать») — мастер рассказывает одну сцену на всех.
+#
+# Модель доверия: сервер локальный, без аккаунтов. Участник = знание секрета
+# приглашения; играть имеет смысл только в доверенной сети или личном туннеле.
+
+MP_MAX_PLAYERS = 5          # ведущий + 4 гостя
+_MP_SUBS: dict[str, dict] = {}    # game_id -> {asyncio.Queue: player_id} (SSE-подписки)
+_MP_LOCKS: dict[str, asyncio.Lock] = {}
+_MP_RUNNING: set[str] = set()     # game_id, на которых прямо сейчас идёт рассказ
+
+
+def _mp_publish(game_id: str, event: str, data: Any) -> None:
+    """Разослать событие всем подписчикам партии (хост и гости)."""
+    for q in list(_MP_SUBS.get(game_id, {})):
+        q.put_nowait((event, data))
+
+
+def _mp_player(mp: dict[str, Any], secret: str) -> dict[str, Any] | None:
+    """Участник по личному секрету (из приглашения выдают один раз)."""
+    if not secret:
+        return None
+    return next((p for p in mp.get("players", []) if p.get("secret") == secret), None)
+
+
+def _mp_active_players(game: dict[str, Any]) -> list[dict[str, Any]]:
+    """Участники, чьи действия ждём в раунде: все, у кого есть герой."""
+    out = []
+    for p in (game.get("mp") or {}).get("players", []):
+        if p.get("is_host"):
+            if game.get("character"):
+                out.append(p)
+        elif p.get("hero"):
+            out.append(p)
+    return out
+
+
+def _mp_waiting_names(game: dict[str, Any]) -> list[str]:
+    pending_ids = {a["player_id"] for a in (game.get("mp") or {}).get("pending", [])}
+    names = []
+    for p in _mp_active_players(game):
+        if p["player_id"] not in pending_ids:
+            names.append(p.get("name") or "игрок")
+    return names
+
+
+def _mp_roster_public(game: dict[str, Any]) -> list[dict[str, Any]]:
+    """Состав партии для интерфейса: без секретов, с готовностью и присутствием."""
+    mp = game.get("mp") or {}
+    pending_ids = {a["player_id"] for a in mp.get("pending", [])}
+    connected = set(_MP_SUBS.get(game.get("id", ""), {}).values())
+    out = []
+    for p in mp.get("players", []):
+        hero = p.get("hero") or (game.get("character") if p.get("is_host") else None) or {}
+        out.append({
+            "player_id": p["player_id"],
+            "name": p.get("name", ""),
+            "is_host": bool(p.get("is_host")),
+            "hero": hero.get("name", ""),
+            "ready": p["player_id"] in pending_ids,
+            "connected": p["player_id"] in connected,
+        })
+    return out
+
+
+def _mp_creds(player: dict[str, Any]) -> dict[str, str]:
+    """Выдача новичку: личный секрет показывается один раз, хранится у клиента."""
+    return {"player_id": player["player_id"], "secret": player["secret"], "name": player.get("name", "")}
+
+
+def _lan_ip() -> str:
+    """IPv4 этого компьютера в локальной сети (для ссылки-приглашения)."""
+    try:
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
+def _mp_invite_urls(token: str) -> list[str]:
+    return [f"http://{_lan_ip()}:{config.port}/join/{token}",
+            f"http://127.0.0.1:{config.port}/join/{token}"]
+
+
+class MpJoinReq(BaseModel):
+    name: str = ""
+
+
+class MpActionReq(BaseModel):
+    secret: str
+    action: str
+
+
+class MpCharacterReq(BaseModel):
+    secret: str
+    character: dict[str, Any] | None = None
+    answers: str = ""
+
+
+class MpSecretReq(BaseModel):
+    secret: str
+
+
+@app.post("/api/games/{game_id}/mp/enable")
+async def mp_enable(game_id: str) -> dict[str, Any]:
+    """Включить мультиплеер в партии. Вызвавший становится ведущим (хостом)."""
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    if game.get("mp"):
+        raise HTTPException(409, "мультиплеер уже включён — ссылка у ведущего")
+    if not game.get("character"):
+        raise HTTPException(400, "сначала создайте героя — ведущий тоже играет")
+    host = {"player_id": uuid.uuid4().hex[:8], "secret": uuid.uuid4().hex[:16],
+            "name": game["character"].get("name", "Ведущий"), "is_host": True,
+            "hero": None, "joined_at": _now()}
+    token = uuid.uuid4().hex[:12]
+    game["mp"] = {"invite_token": token, "players": [host], "round": 0, "pending": []}
+    storage.save(game)
+    return {"invite_token": token, "player": _mp_creds(host), "urls": _mp_invite_urls(token)}
+
+
+@app.get("/api/mp/join/{invite_token}")
+async def mp_join_info(invite_token: str) -> dict[str, Any]:
+    """Карточка партии по ссылке-приглашению (до собственно входа)."""
+    game = storage.load_by_invite(invite_token)
+    if not game:
+        raise HTTPException(404, "приглашение недействительно")
+    mp = game["mp"]
+    return {"game_id": game["id"], "title": game["title"],
+            "setting": game["setting"].get("name", ""), "mode": game.get("mode", "classic"),
+            "players": len(mp.get("players", [])), "max_players": MP_MAX_PLAYERS}
+
+
+@app.post("/api/mp/join/{invite_token}")
+async def mp_join(invite_token: str, req: MpJoinReq) -> dict[str, Any]:
+    """Занять место в партии по приглашению. Возвращает личные креды."""
+    game = storage.load_by_invite(invite_token)
+    if not game:
+        raise HTTPException(404, "приглашение недействительно")
+    mp = game["mp"]
+    if len(mp.get("players", [])) >= MP_MAX_PLAYERS:
+        raise HTTPException(409, "в партии нет свободных мест")
+    name = req.name.strip()[:30] or f"Игрок {len(mp['players']) + 1}"
+    player = {"player_id": uuid.uuid4().hex[:8], "secret": uuid.uuid4().hex[:16],
+              "name": name, "is_host": False, "hero": None, "joined_at": _now()}
+    mp["players"].append(player)
+    storage.save(game)
+    _mp_publish(game["id"], "roster", {"roster": _mp_roster_public(game)})
+    return {"game_id": game["id"], "player": _mp_creds(player)}
+
+
+@app.post("/api/games/{game_id}/mp/character")
+async def mp_character(game_id: str, req: MpCharacterReq) -> dict[str, Any]:
+    """Герой гостя: тот же генератор, что у ведущего, но лист живёт в его сиде."""
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    mp = game.get("mp")
+    if not mp:
+        raise HTTPException(400, "это не многопользовательская партия")
+    player = _mp_player(mp, req.secret)
+    if not player:
+        raise HTTPException(403, "нет такого участника — проверьте приглашение")
+    if req.character:
+        try:
+            from .gm import STAT_KEYS
+            char = req.character
+            stats = {k: min(18, max(6, int(char.get("stats", {}).get(k, 10)))) for k in STAT_KEYS}
+            max_hp = max(10, min(40, int(char.get("max_hp", 15 + stats["con"]))))
+            char = {**char, "stats": stats, "max_hp": max_hp, "hp": max_hp}
+        except (TypeError, ValueError, AttributeError):
+            raise HTTPException(400, "некорректный лист героя: характеристики должны быть числами")
+    else:
+        char = await generate_character(req.answers, game["setting"])
+        # генерация шла долго: перечитываем сейв и меняем ТОЛЬКО героя гостя
+        game = storage.load(game_id) or game
+        mp = game.get("mp") or mp
+        player = _mp_player(mp, req.secret) or player
+    player["hero"] = char
+    storage.save(game)
+    _mp_publish(game["id"], "roster", {"roster": _mp_roster_public(game)})
+    return char
+
+
+@app.get("/api/games/{game_id}/mp/state")
+async def mp_state(game_id: str, secret: str) -> dict[str, Any]:
+    """Состояние раунда для опроса (запасной путь, если SSE недоступен)."""
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    mp = game.get("mp")
+    if not mp:
+        raise HTTPException(400, "это не многопользовательская партия")
+    player = _mp_player(mp, secret)
+    if not player:
+        raise HTTPException(403, "нет такого участника")
+    return {"roster": _mp_roster_public(game), "round": mp.get("round", 0),
+            "narrating": game_id in _MP_RUNNING, "waiting_for": _mp_waiting_names(game),
+            # ссылка строится на стороне сервера: у хоста в браузере может быть 127.0.0.1
+            "urls": _mp_invite_urls(mp.get("invite_token", "")) if player.get("is_host") else []}
+
+
+@app.post("/api/games/{game_id}/mp/action")
+async def mp_action(game_id: str, req: MpActionReq) -> dict[str, Any]:
+    """Действие игрока в текущем раунде. Повторная отправка заменяет прежнее.
+    Когда все активные игроки прислали действия — раунд решается сразу."""
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    mp = game.get("mp")
+    if not mp:
+        raise HTTPException(400, "это не многопользовательская партия")
+    player = _mp_player(mp, req.secret)
+    if not player:
+        raise HTTPException(403, "нет такого участника")
+    if game_id in _MP_RUNNING:
+        raise HTTPException(409, "мастер рассказывает — дождитесь конца сцены")
+    action = req.action.strip()
+    if not action:
+        raise HTTPException(400, "пустое действие")
+    if not player.get("hero") and not player.get("is_host"):
+        raise HTTPException(400, "сначала создайте героя")
+    mp["pending"] = [a for a in mp.get("pending", []) if a["player_id"] != player["player_id"]]
+    mp["pending"].append({"player_id": player["player_id"], "action": action[:1000],
+                          "ts": _now()})
+    storage.save(game)
+    _mp_publish(game_id, "roster", {"roster": _mp_roster_public(game)})
+    waiting = _mp_waiting_names(game)
+    if not waiting:
+        res = await _mp_resolve_round(game_id)
+        return {"ok": bool(res.get("ok")), "resolved": True,
+                "detail": res.get("detail", ""), "waiting_for": []}
+    return {"ok": True, "resolved": False, "waiting_for": waiting}
+
+
+@app.post("/api/games/{game_id}/mp/start")
+async def mp_start(game_id: str, req: MpSecretReq) -> dict[str, Any]:
+    """Ведущий решает раунд, не дожидаясь всех (кто не успел — пропускает ход)."""
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    mp = game.get("mp")
+    if not mp:
+        raise HTTPException(400, "это не многопользовательская партия")
+    player = _mp_player(mp, req.secret)
+    if not player or not player.get("is_host"):
+        raise HTTPException(403, "начать раунд может только ведущий")
+    res = await _mp_resolve_round(game_id)
+    return {"ok": bool(res.get("ok")), "resolved": True, "detail": res.get("detail", "")}
+
+
+@app.post("/api/games/{game_id}/mp/leave")
+async def mp_leave(game_id: str, req: MpSecretReq) -> dict[str, Any]:
+    """Гость покидает партию; его сид и герой исчезают, история остаётся."""
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    mp = game.get("mp")
+    if not mp:
+        raise HTTPException(400, "это не многопользовательская партия")
+    player = _mp_player(mp, req.secret)
+    if not player:
+        raise HTTPException(403, "нет такого участника")
+    if player.get("is_host"):
+        raise HTTPException(400, "ведущий не уходит — мультиплеер можно только выключить с сервером")
+    mp["players"] = [p for p in mp["players"] if p["player_id"] != player["player_id"]]
+    mp["pending"] = [a for a in mp.get("pending", []) if a["player_id"] != player["player_id"]]
+    storage.save(game)
+    _mp_publish(game_id, "roster", {"roster": _mp_roster_public(game)})
+    return {"ok": True}
+
+
+@app.get("/api/games/{game_id}/mp/events")
+async def mp_events(game_id: str, secret: str) -> StreamingResponse:
+    """Живой поток партии для всех участников: раунды, рассказ мастера, состав."""
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    mp = game.get("mp")
+    if not mp:
+        raise HTTPException(400, "это не многопользовательская партия")
+    player = _mp_player(mp, secret)
+    if not player:
+        raise HTTPException(403, "нет такого участника")
+    q: asyncio.Queue = asyncio.Queue()
+    _MP_SUBS.setdefault(game_id, {})[q] = player["player_id"]
+
+    async def stream() -> AsyncIterator[str]:
+        try:
+            cur = storage.load(game_id)
+            yield _sse("hello", {"round": (cur.get("mp") or {}).get("round", 0),
+                                 "roster": _mp_roster_public(cur or game)})
+            while True:
+                try:
+                    event, data = await asyncio.wait_for(q.get(), timeout=15.0)
+                    yield _sse(event, data)
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"  # держим соединение живым
+        finally:
+            _MP_SUBS.get(game_id, {}).pop(q, None)
+            cur = storage.load(game_id)
+            if cur:
+                _mp_publish(game_id, "roster", {"roster": _mp_roster_public(cur)})
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
+    """Решить раунд: действия всех игроков -> одна сцена мастера -> вещание."""
+    lock = _MP_LOCKS.setdefault(game_id, asyncio.Lock())
+    async with lock:
+        if game_id in _MP_RUNNING:
+            return {"ok": False, "detail": "рассказ уже идёт"}
+        game = storage.load(game_id)
+        mp = (game or {}).get("mp") or {}
+        if not game or not mp.get("pending"):
+            return {"ok": False, "detail": "нет собранных действий"}
+        _MP_RUNNING.add(game_id)
+        try:
+            mode = game.get("mode", "classic")
+            base_len = len(game["messages"])  # для влива правок, сделанных во время рассказа
+            _mp_publish(game_id, "phase", {"phase": "memory"})
+            await maybe_summarize(game)
+
+            # действия в порядке сидов (кто раньше занял место — тем раньше ход)
+            by_id = {p["player_id"]: p for p in mp.get("players", [])}
+            order = [pid for pid in by_id if pid in {a["player_id"] for a in mp["pending"]}]
+            combined: list[str] = []
+            for pid in order:
+                act = next(a for a in mp["pending"] if a["player_id"] == pid)
+                p = by_id[pid]
+                who = (p.get("hero") or (game.get("character") if p.get("is_host") else None) or {}).get("name") \
+                    or p.get("name") or "Игрок"
+                game["messages"].append({"role": "user", "content": act["action"],
+                                         "ts": _now(), "who": who})
+                combined.append(f"{who} — {act['action']}")
+            history = _history(game)
+
+            if mode != "novel":
+                # судья один на раунд: действия соседей обычно влияют на один исход
+                _mp_publish(game_id, "phase", {"phase": "judge"})
+                decision = await decide_check(history, " / ".join(combined))
+                if decision.get("needs_check"):
+                    char = game["character"]
+                    stat = decision["stat"]
+                    mod = modifier(char["stats"][stat])
+                    r = _roll_d20(mod)
+                    success = r["total"] >= decision["dc"]
+                    roll_info = {"stat": STAT_RU[stat], "stat_key": stat, "mod": mod,
+                                 "dc": decision["dc"], "die": r["die"], "total": r["total"],
+                                 "success": success, "reason": decision.get("reason", "")}
+                    roll_text = (f"[БРОСОК: {STAT_RU[stat]}, сложность {decision['dc']}. "
+                                 f"На кубике {r['die']} {'+' if mod >= 0 else ''}{mod} = {r['total']} — "
+                                 f"{'УСПЕХ' if success else 'ПРОВАЛ'}]")
+                    game["messages"].append({"role": "system_roll", "content": roll_text,
+                                             "ts": _now(), "roll": roll_info})
+                    _mp_publish(game_id, "roll", roll_info)
+                    history.append({"role": "user", "content": f"Действия раунда: {' / '.join(combined)}\n{roll_text}"})
+
+            companion = game.get("companion")
+            if companion:
+                _mp_publish(game_id, "phase", {"phase": "companion"})
+                recent = "\n".join(m["content"][:400] for m in game["messages"][-4:])
+                act = await companion_action(recent, companion)
+                if act:
+                    game["messages"].append({"role": "companion", "content": act,
+                                             "ts": _now(), "name": companion["name"]})
+                    _mp_publish(game_id, "companion", {"name": companion["name"], "action": act})
+                    history.append({"role": "user",
+                                    "content": f"[Спутник {companion['name']}]: {act}"})
+
+            _mp_publish(game_id, "phase", {"phase": "narrate"})
+            parts: list[str] = []
+            sampler = game.get("sampler") or {}
+            budget = LENGTH_TOKENS.get(game.get("length", "normal"), 650)
+            async for chunk in llm.chat_stream(history, max_tokens=budget,
+                                               temperature=sampler.get("temperature"),
+                                               top_p=sampler.get("top_p")):
+                parts.append(chunk)
+                _mp_publish(game_id, "token", {"text": chunk})
+            narrative = "".join(parts).strip()
+            if not narrative:
+                raise LLMError("мастер не ответил")
+
+            new_msg = {"role": "assistant", "content": narrative, "ts": _now()}
+            # рассказ шёл долго: влить правки, сделанные участниками в это время
+            fresh = storage.load(game_id)
+            if fresh:
+                fchar = fresh.get("character") or {}
+                for key in ("inventory", "stat_points", "level", "max_hp"):
+                    if key in fchar:
+                        game["character"][key] = fchar[key]
+                game["quests"] = fresh.get("quests") or game["quests"]
+                if fresh.get("authors_note") is not None:
+                    game["authors_note"] = fresh["authors_note"]
+                for key in ("companion", "favorite", "status"):
+                    if key in fresh:
+                        game[key] = fresh[key]
+                # состав мог измениться (вход/уход/герой гостя): берём свежий,
+                # но потреблённые действия и номер раунда оставляем свои
+                fresh_mp = fresh.get("mp") or {}
+                if fresh_mp:
+                    mp["players"] = fresh_mp.get("players", mp["players"])
+                    mp["invite_token"] = fresh_mp.get("invite_token", mp.get("invite_token"))
+                # правки знаний мира: правки участников важнее, новых НПС не теряем
+                if isinstance(fresh.get("lore"), list):
+                    known = {str(e.get("title", "")).lower() for e in fresh["lore"] if isinstance(e, dict)}
+                    game["lore"] = list(fresh["lore"]) + [e for e in game.get("lore", [])
+                                                         if str(e.get("title", "")).lower() not in known]
+                game["messages"] = (fresh.get("messages") or [])[:base_len] + game["messages"][base_len:]
+            game["messages"].append(new_msg)
+            new_msg["state_before"] = _state_snapshot(game)
+
+            _mp_publish(game_id, "phase", {"phase": "settle"})
+            state = await extract_state(narrative)
+            died, leveled_to = _apply_state_changes(game, state)
+            new_npc_titles = _apply_npc_lore(game, state)
+            ctx = _ctx_usage(game)
+            choices = (await generate_choices(narrative, mode, game["setting"].get("name", ""))
+                       if mode == "novel" else [])
+            mp["pending"] = []
+            mp["round"] = int(mp.get("round", 0)) + 1
+            storage.save(game)
+            if new_npc_titles and config.auto_npc_portraits:
+                _bg(_npc_portrait(game_id, new_npc_titles[0]))
+            _mp_publish(game_id, "state", _public_state(game, scene_en=state.get("scene_en", ""),
+                                                        ctx=ctx, new_lore=new_npc_titles))
+            if leveled_to:
+                _mp_publish(game_id, "levelup", {"level": leveled_to})
+            if choices:
+                _mp_publish(game_id, "choices", {"choices": choices})
+            if died:
+                _mp_publish(game_id, "death", {"name": game["character"].get("name", "Герой")})
+            for d in _check_achievements():
+                _mp_publish(game_id, "achievement",
+                            {"id": d["id"], "title": d["title"], "desc": d["desc"]})
+            _mp_publish(game_id, "done", {"messages": len(game["messages"])})
+            return {"ok": True}
+        except LLMError as exc:
+            # рассказ не вышел: сообщаем всем, чтобы интерфейс не ждал вечно
+            _mp_publish(game_id, "error", {"detail": str(exc)})
+            return {"ok": False, "detail": str(exc)}
+        except Exception as exc:  # noqa: BLE001
+            _mp_publish(game_id, "error", {"detail": f"непредвиденная ошибка: {exc}"})
+            return {"ok": False, "detail": f"непредвиденная ошибка: {exc}"}
+        finally:
+            _MP_RUNNING.discard(game_id)
 
 
 class ProviderReq(BaseModel):
@@ -1429,6 +1939,12 @@ async def export_card(game_id: str) -> Response:
 def _safe_filename(name: str) -> str:
     import re
     return re.sub(r'[<>:"/\\|?*\s]+', "-", name).strip("-")[:40] or "world"
+
+
+@app.get("/join/{invite_token}")
+async def join_page(invite_token: str) -> FileResponse:
+    """Ссылка-приглашение отдаёт тот же SPA — он сам покажет экран входа."""
+    return FileResponse("app/static/index.html")
 
 
 app.mount("/", StaticFiles(directory="app/static", html=True), name="static")

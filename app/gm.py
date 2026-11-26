@@ -101,6 +101,24 @@ def build_system_prompt(game: dict[str, Any]) -> str:
             f"(1–2 предложения за сцену). Он спорит, помогает, ошибается — но НИКОГДА "
             f"не решает за героя и не ведёт сюжет вместо него.\n"
         )
+    others = [p for p in (game.get("mp") or {}).get("players", [])
+              if not p.get("is_host") and p.get("hero")]
+    if others:
+        lines = []
+        for p in others:
+            h = p["hero"]
+            st = " ".join(f"{STAT_RU[k]} {h.get('stats', {}).get(k, 10)}"
+                          for k in STAT_KEYS)
+            lines.append(f"- {h.get('name')} (за него играет {p.get('name', 'игрок')}): "
+                         f"{h.get('race', '')}, {h.get('class', '')}. "
+                         f"Внешность: {h.get('appearance', '—')}. "
+                         f"Характер: {h.get('personality', '—')}. {st}")
+        sheet += (
+            "\nДРУГИЕ ИГРОКИ (ими управляют люди; НИКОГДА не решай и не пиши за них):\n"
+            + "\n".join(lines) + "\n"
+            "Числовой лист ведётся только у главного героя — состояние остальных игроков "
+            "описывай словами. Действия игроков приходят с именем автора — отыгрывай всех.\n"
+        )
     quests = game.get("quests") or []
     q_text = "\n".join(f"- {q['title']} [{q['status']}]" for q in quests) or "—"
 
