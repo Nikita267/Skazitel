@@ -159,6 +159,19 @@ async def status() -> dict[str, Any]:
     return await llm.health_text("local")
 
 
+@app.get("/api/models-info")
+async def models_info() -> dict[str, Any]:
+    """Какие модели движка найдены и с чем KoboldCpp запущен (автодетект run_kobold.bat)."""
+    from . import models_detect
+    picked = models_detect.load_pick()
+    style = (picked or {}).get("style")
+    return {"picked": picked,
+            "available": models_detect.scan_models(),
+            "current_style": config.image_style,
+            # стиль приложения должен совпадать с художником движка (steps/cfg/промпты)
+            "style_mismatch": bool(picked and style in images.STYLES and style != config.image_style)}
+
+
 @app.get("/api/settings-list")
 async def settings_list() -> dict[str, Any]:
     from .gm import SETTINGS

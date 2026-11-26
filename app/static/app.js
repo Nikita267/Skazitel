@@ -934,6 +934,37 @@ const ui = {
 
   closeAchv() { $("#achv-modal").hidden = true; },
 
+  // ---------- модели движка: что нашёл автодетект run_kobold.bat ----------
+  async _renderModelsInfo() {
+    const line = $("#models-line");
+    if (!line) return;
+    line.textContent = "Модели движка: узнаю…";
+    line.className = "diag-out";
+    let info;
+    try { info = await api.req("GET", "/api/models-info"); }
+    catch (e) { line.textContent = "Модели движка: недоступно (" + e.message + ")"; return; }
+    const pk = info.picked;
+    if (!pk) {
+      const n = (info.available?.ggufs || []).length;
+      line.textContent = n
+        ? `Модели движка: найдено файлов ${n}, но движок ещё не запускался батником с автодетектом (models_pick.json нет)`
+        : "Модели движка: папка stack/models пуста или не найдена";
+      return;
+    }
+    let text = `Мастер: ${pk.text}${pk.text_gb ? ` (${pk.text_gb} ГБ)` : ""}`;
+    text += pk.image
+      ? ` · Художник: ${pk.image}${pk.image_gb ? ` (${pk.image_gb} ГБ)` : ""}${pk.style ? `, стиль ${pk.style}` : ", стиль неизвестен"}`
+      : " · Художник: не найден";
+    line.textContent = text;
+    if (info.style_mismatch) {
+      line.className = "diag-out err";
+      line.title = "Стиль в настройках не совпадает с моделью художника — steps/промпты не подойдут";
+      line.textContent += ` — стиль настроек «${info.current_style}» не совпадает!`;
+    } else {
+      line.title = "";
+    }
+  },
+
   // ---------- генератор находок (идеи предметов от мастера) ----------
   async genLoot() {
     if (this.busy) return;
@@ -2203,6 +2234,7 @@ const ui = {
     const m = $("#settings-modal");
     m.hidden = false;
     ["server", "llm", "sd"].forEach((k) => { const o = $("#diag-" + k); o.textContent = ""; o.className = "diag-out"; });
+    this._renderModelsInfo();
     $("#prov-out").textContent = ""; $("#prov-out").className = "diag-out";
     $("#imgprov-out").textContent = ""; $("#imgprov-out").className = "diag-out";
     $("#diag-preview").hidden = true;

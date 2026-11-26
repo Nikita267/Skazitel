@@ -833,6 +833,74 @@ try:
     finally:
         main_mod.llm.chat_stream, main_mod.decide_check, main_mod.extract_state, main_mod.generate_choices = saved4
 
+    # ---------- T24. автодетект моделей движка ----------
+    print("T24 автодетект моделей")
+    from app import models_detect as md
+    mdir = Path(tempfile.mkdtemp(prefix="sk_models_"))
+    try:
+        def fake(name, size):
+            (mdir / name).write_bytes(b"\0" * size)
+        # размеры условные: мастер крупнее энкодеров, художникам всё равно
+        fake("qwen3-30b-a3b-q4_k_m.gguf", 3000)
+        fake("qwen3-4b-instruct-2507-q4_k_m.gguf", 400)
+        fake("z-image-Q8_0.gguf", 500)
+        fake("pony-diffusion-v6-xl-Q8_0.gguf", 600)
+        fake("Qwen3VL-8B-Instruct-Q4_K_M.gguf", 800)
+        fake("z_image_vae.safetensors", 100)
+        fake("qwen_image_2.1_vae_bf16.safetensors", 100)
+
+        scan = md.scan_models(mdir)
+        check("скан: 5 gguf, из них 2 диффузионных",
+              (len(scan["ggufs"]), sum(1 for g in scan["ggufs"] if g["image"]), len(scan["vaes"]))
+              == (5, 2, 2), str(scan)[:160])
+        pk = md.pick(mdir)
+        check("мастер — крупнейший текстовый GGUF",
+              pk["text"] == "qwen3-30b-a3b-q4_k_m.gguf", str(pk)[:160])
+        check("художник по приоритету семейств — z_image, стиль zimage",
+              (pk["image"], pk["style"]) == ("z-image-Q8_0.gguf", "zimage"), "")
+        check("энкодер и VAE подобраны по семейству",
+              (pk["encoder"], pk["vae"]) == ("qwen3-4b-instruct-2507-q4_k_m.gguf", "z_image_vae.safetensors"), "")
+        check("пресет zimage: gpul/steps как в прежнем батнике",
+              (pk["gpul"], pk["steps"]) == (12, 8), "")
+        pk2 = md.pick(mdir, prefer_image="pony-diffusion-v6-xl-Q8_0.gguf")
+        check("переопределение художника: пони без энкодера, свой пресет",
+              (pk2["style"], pk2["encoder"], pk2["gpul"], pk2["steps"]) == ("pony", None, 26, 25),
+              str(pk2)[:160])
+        args = md.build_args(pk)
+        check("командная строка: модель/художник/vae/энкодер/порт",
+              (args[args.index("--model") + 1], args[args.index("--sdmodel") + 1],
+               args[args.index("--sdvae") + 1], args[args.index("--sdllm") + 1],
+               args[args.index("--port") + 1])
+              == ("qwen3-30b-a3b-q4_k_m.gguf", "z-image-Q8_0.gguf",
+                  "z_image_vae.safetensors", "qwen3-4b-instruct-2507-q4_k_m.gguf", "5001"),
+              str(args)[:200])
+        check("пони получает --sdvaeauto вместо файла",
+              "--sdvaeauto" in md.build_args(pk2), "")
+
+        # эндпоинт: доступные файлы + выбор + рассинхрон стиля
+        pick_file = mdir / "models_pick.json"
+        md.save_pick(pk, pick_file)
+        saved_md = (md.MODELS_DIR, md.PICK_PATH)
+        md.MODELS_DIR = mdir
+        md.PICK_PATH = pick_file
+        try:
+            r = client.get("/api/models-info")
+            j = r.json()
+            check("models-info: выбор и папка отдаются",
+                  (r.status_code, j["picked"]["style"], j["available"]["exists"]) == (200, "zimage", True),
+                  str(j)[:160])
+            cfg.config.image_style = "pony"
+            j = client.get("/api/models-info").json()
+            check("рассинхрон стиля движка и настроек виден в вебе",
+                  j["style_mismatch"] is True and j["current_style"] == "pony", "")
+            cfg.config.image_style = "zimage"
+            j = client.get("/api/models-info").json()
+            check("совпавший стиль не ругается", j["style_mismatch"] is False, "")
+        finally:
+            md.MODELS_DIR, md.PICK_PATH = saved_md
+    finally:
+        shutil.rmtree(mdir, ignore_errors=True)
+
     print(f"\nИтог: ok={passed} FAIL={failed}")
 finally:
     restore_cfg()
