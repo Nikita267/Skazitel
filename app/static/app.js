@@ -1000,6 +1000,7 @@ const ui = {
         <div class="head"><b title="${this.esc(e.title)}">${this.esc(e.title)}</b>
           ${e.pinned ? `<span class="pinmark" title="Всегда в контексте">${ic("pin", 11)}</span>` : ""}
           <button type="button" title="${e.pinned ? "Убрать из постоянного контекста" : "Держать всегда в контексте"}" aria-label="${e.pinned ? "Открепить запись" : "Прикрепить запись к контексту"}" data-onclick="pinLore" data-arg="${i}">${ic("pin", 14)}</button>
+          <button type="button" title="Изменить описание" aria-label="Изменить описание записи" data-onclick="editLore" data-arg="${i}">${ic("pencil", 14)}</button>
           <button type="button" title="${e.enabled ? "Выключить" : "Включить"}" aria-label="${e.enabled ? "Выключить запись" : "Включить запись"}" data-onclick="toggleLore" data-arg="${i}">${ic(e.enabled ? "eye" : "eyeOff", 14)}</button>
           <button type="button" class="danger" title="Удалить" aria-label="Удалить запись" data-onclick="delLore" data-arg="${i}">${ic("trash", 14)}</button>
         </div>
@@ -1043,6 +1044,25 @@ const ui = {
       this.renderLore();
       this.rebuildChat();
       this.scrollChat("keep");
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  async editLore(i) {
+    i = +i;  // data-arg приходит строкой из делегирования
+    const entry = this.game.lore[i];
+    if (!entry) return;
+    const text = await this.dialog({
+      title: "Изменить описание",
+      text: entry.title,
+      ok: "Сохранить",
+      input: { value: entry.content || "", placeholder: "Факты: кто это, отношение к герою…" },
+    });
+    if (text === null || !text.trim()) return;  // отмена или пусто — не трогаем
+    try {
+      const lore = (this.game.lore || []).map((x, j) => (j === i ? { ...x, content: text.trim() } : x));
+      this.game.lore = await api.req("PUT", `/api/games/${this.game.id}/lore`, { lore });
+      this.renderLore();
+      this.toast("Описание обновлено", "ok");
     } catch (e) { this.toast(e.message, "err"); }
   },
 
@@ -1175,6 +1195,23 @@ const ui = {
       b.onclick = () => { box.remove(); this.sendAction(ch); };
       box.appendChild(b);
     }
+    // инструменты управления: свой вариант и продолжение обрезанного ответа
+    const tools = document.createElement("div");
+    tools.className = "choices-tools";
+    const own = document.createElement("button");
+    own.type = "button";
+    own.textContent = "Свой вариант…";
+    own.onclick = async () => {
+      const text = await this.dialog({ title: "Свой вариант", ok: "Отправить",
+        input: { placeholder: "Что делает ваш герой?" } });
+      if (text && text.trim()) { box.remove(); this.sendAction(text.trim()); }
+    };
+    const cont = document.createElement("button");
+    cont.type = "button";
+    cont.textContent = "Продолжить ответ";
+    cont.onclick = () => { box.remove(); this.continueTurn(); };
+    tools.append(own, cont);
+    box.appendChild(tools);
     chat.appendChild(box);
     this.scrollChat("jump");
     if (!$("#vn-overlay").hidden) this.updateVN();
