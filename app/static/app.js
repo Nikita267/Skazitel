@@ -532,7 +532,7 @@ const ui = {
     $("#btn-cont").disabled = on || !this._canContinue();
     $("#vn-cont").disabled = on || !this._canContinue();
     $("#vn-send").disabled = on;
-    $$(".choices button, .sidebtns button, .dice-tools button, .vn-input button").forEach((b) => { b.disabled = on; });
+    $$(".choices button, .sidebtns button, .dice-tools button, .vn-input button, .qbtn, .statup").forEach((b) => { b.disabled = on; });
   },
 
   _canContinue() {
@@ -859,7 +859,7 @@ const ui = {
         <div class="xpline" title="Опыт до следующего уровня"><i style="width:${xpPct}%"></i></div>
         <div class="xpnum">${li.cur} / ${li.need} опыта до уровня ${lvl + 1}</div>
       </div>
-      ${Object.entries(c.stats).map(([k, v]) => `<div class="statline"><span>${STAT_RU[k]}</span><b>${v} <span class="muted">(${mod(v)})</span></b>${pts ? `<button type="button" class="statup" title="Повысить за очко уровня" aria-label="Повысить ${STAT_RU[k]}" data-onclick="spendStat" data-arg="${k}">+</button>` : ""}</div>`).join("")}
+      ${Object.entries(c.stats).map(([k, v]) => `<div class="statline"><span>${STAT_RU[k]}</span><b>${v} <span class="muted">(${mod(v)})</span></b>${pts && v < 20 ? `<button type="button" class="statup" title="Повысить за очко уровня" aria-label="Повысить ${STAT_RU[k]}" data-onclick="spendStat" data-arg="${k}">+</button>` : ""}</div>`).join("")}
       ${pts ? `<div class="xpnum">свободных очков характеристик: ${pts}</div>` : ""}
       <h3>${ic("bag", 15)}Инвентарь <button type="button" class="qbtn" title="Редактировать инвентарь" aria-label="Редактировать инвентарь" data-onclick="editInventory">${ic("pencil", 12)}</button></h3><div class="listplain">${inv || `<div class="none">пусто</div>`}</div>`}
       <h3>${ic("users", 15)}Герои истории</h3>
@@ -1044,9 +1044,8 @@ const ui = {
     // синхронизация с сервером: индексы сообщений, свайпы, подсветка
     try { this.game = await api.req("GET", `/api/games/${this.game.id}`); } catch (e) { /* оставим как есть */ }
     this.rebuildChat();
-    if (narrative && url.endsWith("/turn")) {
-      this.renderChoices(this._pendingChoices || []);
-      this._pendingChoices = null;
+    // смерть/уровень показываем для любого завершённого ответа (в т.ч. свайпов)
+    if (narrative) {
       if (this._death) {
         this.toast(`${this._death} пал. История окончена.`, "err");
         this._death = null;
@@ -1055,6 +1054,10 @@ const ui = {
         this.toast(`Новый уровень: ${this._leveled}! Очко характеристики — в листе героя`, "ok");
         this._leveled = null;
       }
+    }
+    if (narrative && url.endsWith("/turn")) {
+      this.renderChoices(this._pendingChoices || []);
+      this._pendingChoices = null;
       if (this.tts) this.speak(narrative);
     }
     this.renderChronicle();

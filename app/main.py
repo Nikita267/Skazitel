@@ -288,6 +288,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
     action = req.action.strip()
     if not action and not _swipe_mode:
         raise HTTPException(400, "пустое действие")
+    base_len = len(game["messages"])  # для влива правок, сделанных во время генерации
 
     async def stream() -> AsyncIterator[str]:
         try:
@@ -297,8 +298,11 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             await maybe_summarize(game)
 
             if _swipe_mode:
-                # свайп: убираем старый ответ из вида модели, его варианты сохраняем
+                # свайп: убираем старый ответ из вида модели, его варианты сохраняем;
+                # изменения состояния старого варианта откатываем — иначе опыт/урон
+                # будут начислены повторно поверх уже применённых
                 old = game["messages"].pop()
+                _rollback_state(game, old)
                 old_swipes = old.get("swipes") or [old["content"]]
                 history = _history(game)
             else:
@@ -351,29 +355,48 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             if old_swipes is not None:
                 # вернуть сообщение с расширенным списком вариантов
                 swipes = old_swipes + [narrative]
-                game["messages"].append({"role": "assistant", "content": narrative, "ts": _now(),
-                                         "swipes": swipes, "swipe_id": len(swipes) - 1})
+                new_msg = {"role": "assistant", "content": narrative, "ts": _now(),
+                           "swipes": swipes, "swipe_id": len(swipes) - 1}
             else:
-                game["messages"].append({"role": "assistant", "content": narrative, "ts": _now()})
+                new_msg = {"role": "assistant", "content": narrative, "ts": _now()}
+
+            # генерация шла долго: влить прямые правки игрока (квесты/инвентарь/
+            # очки/заметка/откат), сделанные во время стрима — ход их не затирает
+            fresh = storage.load(game_id)
+            if fresh:
+                fchar = fresh.get("character") or {}
+                for key in ("inventory", "stat_points", "level", "max_hp"):
+                    if key in fchar:
+                        game["character"][key] = fchar[key]
+                game["quests"] = fresh.get("quests") or game["quests"]
+                if fresh.get("authors_note") is not None:
+                    game["authors_note"] = fresh["authors_note"]
+                game["messages"] = (fresh.get("messages") or [])[:base_len] + game["messages"][base_len:]
+            game["messages"].append(new_msg)
+            # снапшот состояния ДО применения — для отката свайпами/перегенерацией
+            new_msg["state_before"] = _state_snapshot(game)
 
             # извлечение изменений состояния + промпт сцены
             yield _sse("phase", {"phase": "settle"})
             state = await extract_state(narrative)
             char = game["character"]
+            died = False
             if mode != "novel":
                 char["hp"] = max(0, min(char["max_hp"], char["hp"] + int(state.get("hp_change", 0))))
+                died = char["hp"] <= 0  # смерть фиксируем ДО хила уровня
+                game["xp"] = game.get("xp", 0) + int(state.get("xp_award", 0))
+                # прокачка: новый уровень даёт +3 к пределу HP и очко характеристики
+                new_level = _level_for_xp(game["xp"])
+                old_level = int(char.get("level") or 1)
+                if new_level > old_level:
+                    gained = new_level - old_level
+                    char["level"] = new_level
+                    char["max_hp"] = min(60, int(char["max_hp"]) + 3 * gained)
+                    if not died:  # хил уровня не маскирует смерть в тот же ход
+                        char["hp"] = min(char["max_hp"], int(char["hp"]) + 3 * gained)
+                    char["stat_points"] = int(char.get("stat_points") or 0) + gained
+                    leveled_to = new_level
             char["gold"] = max(0, char["gold"] + int(state.get("gold_change", 0)))
-            game["xp"] = game.get("xp", 0) + int(state.get("xp_award", 0))
-            # прокачка: новый уровень даёт +3 к пределу HP и очко характеристики
-            new_level = _level_for_xp(game["xp"])
-            old_level = int(char.get("level") or 1)
-            if new_level > old_level:
-                gained = new_level - old_level
-                char["level"] = new_level
-                char["max_hp"] = min(60, int(char["max_hp"]) + 3 * gained)
-                char["hp"] = min(char["max_hp"], int(char["hp"]) + 3 * gained)
-                char["stat_points"] = int(char.get("stat_points") or 0) + gained
-                leveled_to = new_level
             inv = char.get("inventory", [])
             for item in state.get("inventory_remove", []):
                 if item in inv:
@@ -433,7 +456,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                 yield _sse("levelup", {"level": leveled_to})
             if choices:
                 yield _sse("choices", {"choices": choices})
-            if mode != "novel" and char["hp"] <= 0:
+            if died:
                 yield _sse("death", {"name": char.get("name", "Герой")})
             yield _sse("done", {"messages": len(game["messages"])})
         except LLMError as exc:
@@ -451,6 +474,30 @@ def _level_for_xp(xp: int) -> int:
         spent += 100 * level
         level += 1
     return level
+
+
+def _state_snapshot(game: dict[str, Any]) -> dict[str, Any]:
+    """Снимок изменяемого состоянием игры ДО применения изменений ответа мастера."""
+    import copy
+    return {"xp": game.get("xp", 0),
+            "character": copy.deepcopy(game.get("character")),
+            "quests": copy.deepcopy(game.get("quests", []))}
+
+
+def _rollback_state(game: dict[str, Any], msg: dict[str, Any]) -> None:
+    """Откатить изменения состояния, принесённые конкретным ответом мастера.
+
+    Снапшот хранится в самом сообщении (state_before): свайпы и перегенерации
+    не должны накапливать опыт/урон от вариантов, которых не было в истории.
+    Старые сообщения без снапшота не трогаем.
+    """
+    snap = msg.get("state_before")
+    if not snap:
+        return
+    game["xp"] = snap.get("xp", 0)
+    if snap.get("character") is not None:
+        game["character"] = snap["character"]
+    game["quests"] = snap.get("quests", [])
 
 
 def _now() -> str:
@@ -587,7 +634,8 @@ async def regenerate(game_id: str) -> StreamingResponse:
         # свайп: старый текст уйдёт в варианты, сгенерируется альтернатива
         return await turn(game_id, TurnReq(action=""), _swipe_mode=True)
     while game["messages"] and game["messages"][-1]["role"] != "user":
-        game["messages"].pop()
+        dropped = game["messages"].pop()
+        _rollback_state(game, dropped)  # снять изменения состояния убираемых ответов
     if not game["messages"]:
         raise HTTPException(400, "нечего перегенерировать")
     return await turn(game_id, TurnReq(action=game["messages"][-1]["content"]))
@@ -730,6 +778,18 @@ async def continue_turn(game_id: str) -> StreamingResponse:
                 for item in state.get("inventory_add", []):
                     if item not in char.get("inventory", []):
                         char["inventory"].append(item)
+                if game.get("mode", "classic") != "novel":
+                    # продолжение тоже приносит опыт и может поднять уровень
+                    game["xp"] = game.get("xp", 0) + int(state.get("xp_award", 0))
+                    new_level = _level_for_xp(game["xp"])
+                    old_level = int(char.get("level") or 1)
+                    if new_level > old_level:
+                        gained = new_level - old_level
+                        char["level"] = new_level
+                        char["max_hp"] = min(60, int(char["max_hp"]) + 3 * gained)
+                        char["hp"] = min(char["max_hp"], int(char["hp"]) + 3 * gained)
+                        char["stat_points"] = int(char.get("stat_points") or 0) + gained
+                        yield _sse("levelup", {"level": new_level})
             storage.save(game)
             yield _sse("state", _public_state(game))
             yield _sse("done", {"continued": True})
@@ -780,7 +840,14 @@ async def rewind_to(game_id: str, idx: int) -> dict[str, Any]:
     if not game:
         raise HTTPException(404, "партия не найдена")
     _get_msg(game, idx)
+    dropped = game["messages"][idx + 1:]
     game["messages"] = game["messages"][:idx + 1]
+    # вернуть состояние (xp/лист/квесты) к моменту до эффектов первого
+    # отброшенного ответа мастера — реплей событий не начислит их повторно
+    for m in dropped:
+        if m.get("role") == "assistant" and m.get("state_before"):
+            _rollback_state(game, m)
+            break
     storage.save(game)
     return {"messages": len(game["messages"])}
 
@@ -880,8 +947,11 @@ async def spend_stat(game_id: str, req: SpendStatReq) -> dict[str, Any]:
     points = int(char.get("stat_points") or 0)
     if points < 1:
         raise HTTPException(400, "нет свободных очков — они даются за новые уровни")
+    cur = int(char["stats"].get(req.stat, 10))
+    if cur >= 20:
+        raise HTTPException(400, "характеристика уже на максимуме (20)")
     char["stat_points"] = points - 1
-    char["stats"][req.stat] = min(20, int(char["stats"].get(req.stat, 10)) + 1)
+    char["stats"][req.stat] = cur + 1
     storage.save(game)
     return char
 

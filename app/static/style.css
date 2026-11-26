@@ -374,6 +374,7 @@ input[type=number] { -moz-appearance: textfield; }
 .statup { width: 20px; height: 18px; padding: 0; background: none; border: 1px solid var(--gold-dim); border-radius: 6px; color: var(--gold); font-size: 13px; line-height: 1; }
 
 /* кнопки квестов и правки инвентаря */
+.quest { display: flow-root; }  /* флоат-кнопки остаются внутри карточки */
 .qbtn { width: 20px; height: 18px; padding: 0; background: none; border: none; color: var(--muted); vertical-align: middle; }
 .qbtn:hover { color: var(--gold); }
 .qbtns { float: right; display: inline-flex; gap: 2px; }

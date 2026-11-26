@@ -478,6 +478,92 @@ try:
     check("инвентарь сохранён в партии",
           (storage.load(cid)["character"]["inventory"] == j["items"]), True)
 
+    # ---------- T17. свайпы/откаты не фармят прогрессию ----------
+    print("T17 свайпы и откаты прогрессии")
+
+    def game_shell(gid, mode="classic", hp=10, xp=90):
+        return {"id": gid, "title": "t", "setting": {"name": "x", "description": ""},
+                "mode": mode, "length": "normal",
+                "character": {"name": "Герой", "race": "чел", "class": "воин",
+                              "stats": {"str": 10, "dex": 10, "con": 10, "int": 10, "wis": 10, "cha": 10},
+                              "hp": hp, "max_hp": 15, "gold": 0, "inventory": [], "abilities": []},
+                "messages": [], "quests": [], "xp": xp, "chronicle": "", "sampler": {},
+                "authors_note": "", "images": [], "lore": [], "created_at": "", "updated_at": ""}
+
+    async def fake_stream(*a, **kw):
+        yield "Мастер отвечает."
+
+    async def fake_decide(history, action):
+        return {"needs_check": False, "stat": "dex", "dc": 10, "reason": ""}
+
+    async def fake_choices(*a, **kw):
+        return []
+
+    def make_extract(**st):
+        async def _ext(narrative):
+            return dict(st)
+        return _ext
+
+    saved = (main_mod.llm.chat_stream, main_mod.decide_check, main_mod.extract_state, main_mod.generate_choices)
+    main_mod.llm.chat_stream = fake_stream
+    main_mod.decide_check = fake_decide
+    main_mod.generate_choices = fake_choices
+    try:
+        # ход через порог уровня
+        gid2 = "bbbb2222cccc"
+        storage.save(game_shell(gid2))
+        main_mod.extract_state = make_extract(xp_award=50, hp_change=-5)
+        r = client.post(f"/api/games/{gid2}/turn", json={"action": "иду вперёд"})
+        g = storage.load(gid2)
+        check("ход: xp и уровень начислены", (g["xp"], g["character"].get("level"), g["character"]["hp"]),
+              (140, 2, 8))
+        check("снапшот состояния хранится в сообщении", bool(g["messages"][-1].get("state_before")), True)
+
+        # свайп: старый вариант откатывается, новый начисляется один раз
+        main_mod.extract_state = make_extract(xp_award=50, hp_change=-5)
+        client.post(f"/api/games/{gid2}/regenerate")
+        g = storage.load(gid2)
+        check("свайп не удваивает опыт (140, не 190)", g["xp"], 140)
+        check("свайп не удваивает урон/хил уровня",
+              (g["character"]["hp"], g["character"].get("level")), (8, 2))
+
+        # rewind возвращает опыт и лист
+        client.post(f"/api/games/{gid2}/rewind/0")
+        g = storage.load(gid2)
+        check("откат истории возвращает xp/уровень/hp",
+              (g["xp"], g["character"].get("level"), g["character"]["hp"]), (90, 1, 10))
+
+        # смерть не маскируется хилом уровня
+        gid3 = "dddd3333eeee"
+        storage.save(game_shell(gid3, hp=2))
+        main_mod.extract_state = make_extract(xp_award=50, hp_change=-10)
+        r = client.post(f"/api/games/{gid3}/turn", json={"action": "драться"})
+        g = storage.load(gid3)
+        check("смерть приходит, несмотря на уровень в тот же ход",
+              ("death" in r.text, g["character"]["hp"]), (True, 0))
+
+        # новелла не копит числа
+        gid4 = "eeee4444ffff"
+        storage.save(game_shell(gid4, mode="novel"))
+        main_mod.extract_state = make_extract(xp_award=50, hp_change=-5)
+        client.post(f"/api/games/{gid4}/turn", json={"action": "иду"})
+        g = storage.load(gid4)
+        check("новелла: опыт не начисляется и уровень не растёт",
+              (g["xp"], g["character"].get("level"), g["character"]["hp"]), (90, None, 10))
+
+        # кап характеристики не съедает очко
+        g5 = game_shell("ffff5555aaaa")
+        g5["character"]["stats"]["str"] = 20
+        g5["character"]["stat_points"] = 1
+        storage.save(g5)
+        r = client.post("/api/games/ffff5555aaaa/spend-stat", json={"stat": "str"})
+        g5 = storage.load("ffff5555aaaa")
+        check("кап 20 -> 400, очко не сгорает",
+              (r.status_code, g5["character"]["stat_points"], g5["character"]["stats"]["str"]),
+              (400, 1, 20))
+    finally:
+        main_mod.llm.chat_stream, main_mod.decide_check, main_mod.extract_state, main_mod.generate_choices = saved
+
     print(f"\nИтог: ok={passed} FAIL={failed}")
 finally:
     restore_cfg()
