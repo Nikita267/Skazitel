@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Сказитель</title>
+<link rel="stylesheet" href="style.css?v=29">
+</head>
+<body>
+
+<!-- ===== ГЛАВНОЕ МЕНЮ ===== -->
+<section id="screen-menu" class="screen active">
+  <div class="menu-box">
+    <div class="logo"></div>
+    <h1>Сказитель</h1>
+    <div class="sub">локальная ролевая игра с ИИ-мастером</div>
+    <div id="game-list" class="game-list"></div>
+    <div class="menu-actions">
+      <button class="primary" data-onclick="showSetup"><span data-ic="sword"></span>Новая партия</button>
+      <button data-onclick="openSettings"><span data-ic="gear"></span>Настройки</button>
+    </div>
+  </div>
+</section>
+
+<!-- ===== МАСТЕР НАСТРОЙКИ ===== -->
+<section id="screen-setup" class="screen">
+  <div class="setup-box">
+    <header class="screen-head">
+      <h2>Новая партия</h2>
+      <p class="muted">Выберите мир и режим — герой будет следующим шагом</p>
+    </header>
+
+    <h3 class="section-title">Мир</h3>
+    <div id="setting-grid" class="card-grid" role="radiogroup" aria-label="Сеттинг"></div>
+    <div id="custom-desc-row" class="custom-desc" hidden>
+      <textarea id="custom-desc" rows="3" placeholder="Опишите свой мир: эпоха, место, атмосфера…"></textarea>
+    </div>
+
+    <h3 class="section-title">Режим игры</h3>
+    <div id="mode-grid" class="card-grid" role="radiogroup" aria-label="Режим"></div>
+
+    <div class="setup-footer">
+      <label class="field inline">
+        <span>Длина ответов</span>
+        <select id="length-sel">
+          <option value="short">Кратко</option>
+          <option value="normal" selected>Обычно</option>
+          <option value="long">Пространно</option>
+        </select>
+      </label>
+      <label class="field grow">
+        <span class="sr-only">Название партии</span>
+        <input id="game-title" maxlength="60" placeholder="Название партии (необязательно)">
+      </label>
+      <div class="btn-row">
+        <button data-onclick="showMenu">Назад</button>
+        <button class="primary" data-onclick="createGame">Дальше — герой<span data-ic="chevronRight"></span></button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ===== СОЗДАНИЕ ПЕРСОНАЖА ===== -->
+<section id="screen-char" class="screen">
+  <div class="char-box">
+    <header class="screen-head">
+      <h2 id="char-title">Создание героя</h2>
+      <p class="muted">Опишите героя своими словами — мастер соберёт лист персонажа. Или заполните вручную.</p>
+    </header>
+
+    <div class="char-gen">
+      <textarea id="char-answers" rows="4" placeholder="Например: эльф-следопыт по имени Лэн, ловкий и наблюдательный, вырос в глуши, умеет стрелять из лука и варить зелья…"></textarea>
+      <div class="char-gen-actions">
+        <button class="primary" id="btn-gen-char" data-onclick="generateCharacter"><span data-ic="sparkles"></span>Создать с помощью ИИ</button>
+        <button id="btn-toggle-manual" data-onclick="toggleManual"><span data-ic="pencil"></span>Заполнить вручную</button>
+      </div>
+    </div>
+
+    <form id="char-manual" class="char-manual" hidden autocomplete="off">
+      <label class="field"><span>Имя</span><input id="m-name" maxlength="40" placeholder="Имя героя"></label>
+      <label class="field"><span>Раса</span><input id="m-race" maxlength="30" placeholder="Напр. эльф"></label>
+      <label class="field wide"><span>Класс / род занятий</span><input id="m-class" maxlength="40" placeholder="Напр. следопыт"></label>
+      <label class="field wide"><span>Внешность</span><input id="m-appearance" placeholder="Кратко: приметы, одежда…"></label>
+      <label class="field wide"><span>Характер</span><input id="m-personality" placeholder="Кратко: темперамент, привычки…"></label>
+      <div class="stats wide">
+        <span class="field-label">Характеристики (8–16)</span>
+        <div class="stats-grid">
+          <label class="stat"><span>Сила</span><input id="m-str" type="number" value="10" min="6" max="18"></label>
+          <label class="stat"><span>Ловкость</span><input id="m-dex" type="number" value="10" min="6" max="18"></label>
+          <label class="stat"><span>Телосложение</span><input id="m-con" type="number" value="10" min="6" max="18"></label>
+          <label class="stat"><span>Интеллект</span><input id="m-int" type="number" value="10" min="6" max="18"></label>
+          <label class="stat"><span>Мудрость</span><input id="m-wis" type="number" value="10" min="6" max="18"></label>
+          <label class="stat"><span>Харизма</span><input id="m-cha" type="number" value="10" min="6" max="18"></label>
+        </div>
+      </div>
+      <label class="field"><span>Золото</span><input id="m-gold" type="number" value="10" min="0" max="9999"></label>
+      <label class="field wide"><span>Инвентарь (через запятую)</span><input id="m-inventory" value="меч, факел, верёвка"></label>
+      <div class="wide"><button type="button" class="primary" data-onclick="saveManualCharacter"><span data-ic="check"></span>Сохранить героя</button></div>
+    </form>
+
+    <div id="char-preview"></div>
+
+    <div class="screen-footer">
+      <button data-onclick="cancelChar"><span data-ic="back"></span>Назад</button>
+    </div>
+  </div>
+</section>
+
+<!-- ===== ИГРА ===== -->
+<section id="screen-game" class="screen">
+  <header class="topbar">
+    <button class="icon-btn" data-onclick="showMenu" title="В меню"><span data-ic="back"></span></button>
+    <div class="title" id="g-title"></div>
+    <div class="modebadge" id="g-mode"></div>
+    <div class="topbar-spacer"></div>
+    <button class="icon-btn" id="btn-tts" data-onclick="toggleTTS" title="Озвучивать ответы мастера"><span data-ic="volumeOff"></span></button>
+    <button class="icon-btn" id="btn-vn" data-onclick="openVN" title="Режим визуальной новеллы"><span data-ic="monitor"></span></button>
+  </header>
+  <div class="ctxbar-wrap" title="Сколько мастер помнит до сжатия в летопись">
+    <div class="ctxbar"><i id="ctxfill"></i></div>
+    <span id="ctxtext" class="ctxtext">память мастера</span>
+  </div>
+
+  <div class="game-grid">
+    <aside class="charpanel" id="charpanel"></aside>
+
+    <div class="chatcol">
+      <div id="chat" aria-live="polite"></div>
+      <div class="notebar" id="notebar">
+        <button class="linklike" data-onclick="toggleNote"><span data-ic="note"></span>Заметка мастеру<span id="note-mark" class="note-mark" hidden>активна</span></button>
+        <div class="noteedit" id="note-edit" hidden>
+          <textarea id="authors-note" rows="2" maxlength="500" placeholder="Например: мрачнее, больше диалогов, ввести предателя, герой ранен…"></textarea>
+          <div class="notehint">влияет на каждый ход · сохраняется автоматически</div>
+        </div>
+      </div>
+      <div class="inputrow">
+        <textarea id="action" rows="2" placeholder="Что делает ваш герой?  (Enter — отправить, Shift+Enter — новая строка)"></textarea>
+        <div class="input-actions">
+          <button class="primary send" id="btn-send" data-onclick="sendAction" title="Отправить"><span data-ic="send"></span><span class="send-label">Отправить</span></button>
+          <div class="input-actions-row">
+            <button class="icon-btn" id="btn-cont" data-onclick="continueTurn" title="Продолжить обрезавшийся ответ"><span data-ic="play"></span></button>
+            <button class="icon-btn" id="btn-regen" data-onclick="regenerate" title="Другой вариант ответа"><span data-ic="redo"></span></button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <aside class="sidepanel">
+      <section class="side-sec">
+        <h3><span data-ic="image"></span>Иллюстрации</h3>
+        <div class="sidebtns">
+          <button data-onclick="genImage" data-arg="scene"><span data-ic="image"></span>Иллюстрация сцены</button>
+          <button data-onclick="genImage" data-arg="portrait"><span data-ic="user"></span>Портрет героя</button>
+          <button data-onclick="genImageCustom"><span data-ic="pencil"></span>Свой промпт…</button>
+        </div>
+        <label class="checkline"><input type="checkbox" id="auto-image" data-onchange="toggleAutoImage">Авто-арт каждой сцены</label>
+        <div class="gallery" id="gallery"></div>
+      </section>
+
+      <section class="side-sec" id="dice-sec">
+        <h3><span data-ic="dice"></span>Кубики</h3>
+        <div class="dice-tools">
+          <button data-onclick="roll" data-arg="1d20">d20</button>
+          <button data-onclick="roll" data-arg="1d12">d12</button>
+          <button data-onclick="roll" data-arg="1d10">d10</button>
+          <button data-onclick="roll" data-arg="1d8">d8</button>
+          <button data-onclick="roll" data-arg="1d6">d6</button>
+          <button data-onclick="roll" data-arg="2d6+3">2d6+3</button>
+        </div>
+        <div class="dicelog" id="dicelog"></div>
+      </section>
+
+      <section class="side-sec">
+        <h3><span data-ic="book"></span>Летопись</h3>
+        <div class="chronicle" id="chronicle-box">пока пусто — заполнится в долгой партии</div>
+      </section>
+
+      <section class="side-sec">
+        <h3><span data-ic="map"></span>Знания мира</h3>
+        <div id="lore-list"></div>
+        <button class="mini" data-onclick="addLore"><span data-ic="plus"></span>добавить</button>
+        <form id="lore-form" class="lore-form" hidden autocomplete="off">
+          <input id="lore-title" maxlength="80" placeholder="Название (Барон Верн)">
+          <input id="lore-keys" placeholder="Ключевые слова через запятую: Верн, барон">
+          <textarea id="lore-content" rows="3" maxlength="1200" placeholder="Факты: кто это, отношение к герою…"></textarea>
+          <button type="submit" class="primary mini">Сохранить</button>
+        </form>
+      </section>
+
+      <section class="side-sec">
+        <h3><span data-ic="settings2"></span>Тон мастера</h3>
+        <div class="sampler">
+          <label for="temp-range">Креативность <b id="temp-val">—</b></label>
+          <input type="range" id="temp-range" min="0.1" max="1.6" step="0.05">
+          <label for="topp-range">Разнообразие <b id="topp-val">—</b></label>
+          <input type="range" id="topp-range" min="0.1" max="1" step="0.05">
+          <div class="notehint">настройки этой партии, сохраняются автоматически</div>
+        </div>
+      </section>
+
+      <section class="side-sec">
+        <div class="sidebtns">
+          <button data-onclick="hintChoices"><span data-ic="bulb"></span>Подсказать действия</button>
+          <button data-onclick="exportStory"><span data-ic="fileDown"></span>Экспорт истории (.md)</button>
+        </div>
+      </section>
+    </aside>
+  </div>
+</section>
+
+<!-- ===== МОДАЛКА: ПОДТВЕРЖДЕНИЕ / ВВОД ===== -->
+<div id="dialog" class="modal" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="dlg-title">
+    <h3 id="dlg-title"></h3>
+    <p id="dlg-text" class="muted"></p>
+    <textarea id="dlg-input" rows="8" hidden></textarea>
+    <div class="modal-actions">
+      <button id="dlg-cancel">Отмена</button>
+      <button id="dlg-ok" class="primary">ОК</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== МОДАЛКА: НАСТРОЙКИ ===== -->
+<div id="settings-modal" class="modal" hidden>
+  <div class="modal-box wide" role="dialog" aria-modal="true">
+    <header class="modal-head">
+      <h2><span data-ic="gear"></span>Настройки</h2>
+      <button class="icon-btn" data-onclick="closeSettings" title="Закрыть"><span data-ic="close"></span></button>
+    </header>
+
+    <h3 class="section-title">Диагностика</h3>
+    <div class="diag-row">
+      <button data-onclick="diag" data-arg="server">Проверить сервер</button>
+      <span class="diag-out" id="diag-server"></span>
+    </div>
+    <div class="diag-row">
+      <button data-onclick="diag" data-arg="llm">Проверить API мастера</button>
+      <span class="diag-out" id="diag-llm"></span>
+    </div>
+    <div class="diag-row">
+      <button data-onclick="diag" data-arg="sd">Проверить API художника</button>
+      <span class="diag-out" id="diag-sd"></span>
+    </div>
+    <img id="diag-preview" class="diag-preview" alt="Пробная картинка" hidden>
+
+    <h3 class="section-title">Мастер (текстовая модель)</h3>
+    <div class="prov-switch">
+      <label class="radioline"><input type="radio" name="prov" value="local" data-onchange="provSwitch" data-arg="text:local"><span><b>Локально</b> — KoboldCpp, без токенов</span></label>
+      <label class="radioline"><input type="radio" name="prov" value="external" data-onchange="provSwitch" data-arg="text:external"><span><b>Внешний API</b> — OpenAI-совместимый</span></label>
+      <label class="radioline"><input type="radio" name="prov" value="hybrid" data-onchange="provSwitch" data-arg="text:hybrid"><span><b>Смешанный</b> — при сбое запрос уходит запасному</span></label>
+    </div>
+    <div id="prov-external" class="prov-external" hidden>
+      <input id="set-base-url" placeholder="Base URL, напр. https://api.openai.com/v1">
+      <input id="set-model" placeholder="Модель, напр. gpt-4o-mini">
+      <label class="keyrow"><input id="set-api-key" type="password" placeholder="API-ключ"><button class="icon-btn" id="btn-key-eye" title="Показать ключ" tabindex="-1"><span data-ic="eye"></span></button></label>
+      <div class="notehint">ключ хранится только в памяти сервера и не попадает в config.json; после перезапуска введите снова или задайте переменную окружения SKAZITEL_LLM_KEY</div>
+    </div>
+    <div id="prov-text-hybrid" class="prov-external" hidden>
+      <label class="field inline"><span>Кто первый</span>
+        <select id="set-text-primary">
+          <option value="external">Внешняя модель, локальная — запас</option>
+          <option value="local">Локальная, внешняя — запас</option>
+        </select>
+      </label>
+      <div class="notehint">запасной включается, если приоритетный не ответил или ошибся</div>
+    </div>
+    <div class="btn-row">
+      <button class="primary" data-onclick="applyProvider" data-arg="text"><span data-ic="refresh"></span>Применить и проверить</button>
+      <span class="diag-out" id="prov-out"></span>
+    </div>
+
+    <h3 class="section-title">Художник: режим</h3>
+    <div class="prov-switch">
+      <label class="radioline"><input type="radio" name="imgprov" value="local" data-onchange="provSwitch" data-arg="image:local"><span><b>Локально</b> — KoboldCpp, без токенов</span></label>
+      <label class="radioline"><input type="radio" name="imgprov" value="external" data-onchange="provSwitch" data-arg="image:external"><span><b>Внешний API</b> — /images/generations</span></label>
+      <label class="radioline"><input type="radio" name="imgprov" value="hybrid" data-onchange="provSwitch" data-arg="image:hybrid"><span><b>Смешанный</b> — при сбое или цензуре рисует запасной</span></label>
+    </div>
+    <div id="img-external" class="prov-external" hidden>
+      <input id="set-img-base-url" placeholder="Base URL, напр. https://api.openai.com/v1">
+      <input id="set-img-model" placeholder="Модель, напр. gpt-image-1 или dall-e-3">
+      <label class="field inline"><span>Размер</span>
+        <input id="set-img-size" placeholder="1024x1024" maxlength="12">
+      </label>
+      <label class="keyrow"><input id="set-img-key" type="password" placeholder="API-ключ"><button class="icon-btn" id="btn-img-key-eye" title="Показать ключ" tabindex="-1"><span data-ic="eye"></span></button></label>
+      <div class="notehint">ключ — только в памяти сервера; переменная окружения SKAZITEL_IMG_KEY. Проверка внешней ветки — доступность без генерации (генерация платная)</div>
+    </div>
+    <div id="img-hybrid" class="prov-external" hidden>
+      <label class="field inline"><span>Кто первый</span>
+        <select id="set-img-primary">
+          <option value="external">Внешняя модель, локальная — запас</option>
+          <option value="local">Локальная, внешняя — запас</option>
+        </select>
+      </label>
+      <div class="notehint">запасной включается при ошибке, таймауте или отказе по политике (цензура)</div>
+    </div>
+    <div class="btn-row">
+      <button class="primary" data-onclick="applyProvider" data-arg="image"><span data-ic="refresh"></span>Применить и проверить</button>
+      <span class="diag-out" id="imgprov-out"></span>
+    </div>
+
+    <h3 class="section-title">Художник: локальная модель</h3>
+    <label class="field"><span>Стиль модели</span>
+      <select id="set-image-style">
+        <option value="zimage">Z-Image (по умолчанию)</option>
+        <option value="qwen">Qwen-Image 2.1</option>
+        <option value="pony">Pony V6 XL</option>
+      </select>
+    </label>
+    <label class="field"><span>Размер</span>
+      <select id="set-image-size">
+        <option value="1024x1024">1024 × 1024 — квадрат</option>
+        <option value="832x1216">832 × 1216 — портрет</option>
+        <option value="1216x832">1216 × 832 — сцена</option>
+      </select>
+    </label>
+    <label class="checkline"><input type="checkbox" id="set-npc">Авто-портреты новых НПС</label>
+
+    <h3 class="section-title">Прочее</h3>
+    <label class="field"><span>Креативность мастера по умолчанию</span>
+      <input id="set-temp" type="number" step="0.05" min="0.1" max="1.5">
+    </label>
+    <label class="checkline"><input type="checkbox" id="set-autoscroll">Автопрокрутка чата</label>
+    <div class="btn-row">
+      <button class="mini" data-onclick="resetBrowserSettings"><span data-ic="refresh"></span>Сбросить настройки браузера</button>
+    </div>
+
+    <footer class="modal-foot">
+      <button data-onclick="closeSettings">Закрыть</button>
+      <button class="primary" data-onclick="saveSettings"><span data-ic="check"></span>Сохранить</button>
+    </footer>
+  </div>
+</div>
+
+<!-- ===== ВИЗУАЛЬНАЯ НОВЕЛЛА ===== -->
+<div id="vn-overlay" class="vn" hidden>
+  <div class="vn-bg" id="vn-bg"></div>
+  <button class="icon-btn vn-close" data-onclick="closeVN" title="Выйти"><span data-ic="close"></span></button>
+  <div class="vn-text" id="vn-text"></div>
+  <div class="vn-choices" id="vn-choices"></div>
+</div>
+
+<!-- ===== ПРОСМОТР КАРТИНКИ ===== -->
+<div id="lightbox" class="lightbox" hidden>
+  <button class="icon-btn lightbox-close" data-onclick="closeLightbox" title="Закрыть"><span data-ic="close"></span></button>
+  <img id="lightbox-img" alt="">
+</div>
+
+<div class="toast" id="toast" role="status"></div>
+
+<script src="icons.js?v=29"></script>
+<script src="app.js?v=29"></script>
+</body>
+</html>

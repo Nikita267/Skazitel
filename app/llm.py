@@ -1,0 +1,288 @@
+"""Клиент генерации текста («мастер») поверх OpenAI-совместимых API.
+
+Три режима (config.llm_provider):
+  "local"    — только локальный KoboldCpp
+  "external" — только внешний API (OpenAI, OpenRouter, DeepSeek, LM Studio…)
+  "hybrid"   — цепочка из двух: сначала приоритетный (hybrid_text_primary),
+               при сбое до первого токена запрос автоматически повторяется вторым.
+
+Ключи внешних API хранятся только в памяти процесса (задаются через настройки
+игры) или в переменных окружения; в config.json их нет.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+from typing import Any, AsyncIterator
+
+import httpx
+
+from .config import config
+
+
+class LLMError(RuntimeError):
+    pass
+
+
+_JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
+
+
+def _extract_json(text: str) -> dict[str, Any]:
+    """Вытащить первый JSON-объект из ответа модели, с мелким ремонтом."""
+    text = re.sub(r"```(?:json)?", "", text)
+    match = _JSON_RE.search(text)
+    if not match:
+        raise ValueError("в ответе нет JSON")
+    raw = match.group(0)
+    raw = re.sub(r",\s*([}\]])", r"\1", raw)  # висячие запятые
+    return json.loads(raw)
+
+
+def estimate_tokens(text: str) -> int:
+    """Грубая оценка токенов (для индикатора контекста; кириллица ~3 симв/токен)."""
+    return max(1, len(text) // 3)
+
+
+def _norm_provider(value: str) -> str:
+    return value if value in ("local", "external", "hybrid") else "local"
+
+
+def _norm_primary(value: str) -> str:
+    return value if value in ("local", "external") else "external"
+
+
+def set_text_provider(provider: str, base_url: str = "", model: str = "",
+                      api_key: str | None = None, hybrid_primary: str | None = None) -> None:
+    """Настроить режим мастера. Ключ — только в память процесса."""
+    provider = _norm_provider(provider)
+    if provider in ("external", "hybrid") and (base_url or model):
+        config.external_base_url = base_url.rstrip("/")
+        config.external_model = model
+    if api_key:
+        os.environ[config.api_key_env] = api_key
+    if hybrid_primary:
+        config.hybrid_text_primary = _norm_primary(hybrid_primary)
+    config.llm_provider = provider
+
+
+def set_image_provider(provider: str, base_url: str = "", model: str = "",
+                       api_key: str | None = None, size: str | None = None,
+                       hybrid_primary: str | None = None) -> None:
+    """Настроить режим художника (внешний API — OpenAI-совместимый /images)."""
+    provider = _norm_provider(provider)
+    if provider in ("external", "hybrid") and (base_url or model):
+        config.image_ext_base_url = base_url.rstrip("/")
+        config.image_ext_model = model
+    if size:
+        config.image_ext_size = size
+    if api_key:
+        os.environ[config.image_ext_key_env] = api_key
+    if hybrid_primary:
+        config.hybrid_image_primary = _norm_primary(hybrid_primary)
+    config.image_provider = provider
+
+
+def provider_chain(kind: str) -> list[str]:
+    """Порядок провайдеров для kind='text'|'image' с учётом режима и приоритета.
+
+    Если внешняя нога не настроена (нет адреса/модели), external и hybrid
+    вырождаются в локальный режим — мастер не должен молчать из-за конфига.
+    """
+    if kind == "text":
+        mode = _norm_provider(config.llm_provider)
+        ext_ready = bool(config.external_base_url and config.external_model)
+        primary = _norm_primary(config.hybrid_text_primary)
+    else:
+        mode = _norm_provider(config.image_provider)
+        ext_ready = bool(config.image_ext_base_url and config.image_ext_model)
+        primary = _norm_primary(config.hybrid_image_primary)
+
+    if mode == "local" or not ext_ready:
+        return ["local"]
+    if mode == "external":
+        return ["external"]
+    second = "local" if primary == "external" else "external"
+    return [primary, second]
+
+
+class LLMClient:
+    def __init__(self) -> None:
+        self._local = httpx.AsyncClient(
+            base_url=config.llm_base_url,
+            timeout=httpx.Timeout(600.0, connect=5.0),
+            headers={"Content-Type": "application/json"},
+        )
+        self._external: httpx.AsyncClient | None = None
+        self.last_provider: str | None = None  # кто ответил последним (для диагностики)
+
+    # --- сессии ---
+    def _local_session(self) -> httpx.AsyncClient:
+        return self._local
+
+    def _external_session(self) -> httpx.AsyncClient:
+        if self._external is not None and str(self._external.base_url).rstrip("/") != config.external_base_url:
+            self._external = None  # адрес сменили — пересоздать на следующем обращении
+        if self._external is None:
+            key = os.environ.get(config.api_key_env, "")
+            headers = {"Content-Type": "application/json"}
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
+            self._external = httpx.AsyncClient(
+                base_url=config.external_base_url,
+                timeout=httpx.Timeout(config.external_text_timeout, connect=10.0),
+                headers=headers,
+            )
+        return self._external
+
+    def _session_for(self, prov: str) -> tuple[httpx.AsyncClient, str]:
+        if prov == "external":
+            return self._external_session(), config.external_model or "external-model"
+        return self._local_session(), config.llm_model
+
+    async def reset_external(self) -> None:
+        """Закрыть внешнюю сессию (после смены адреса/ключа или отката настроек)."""
+        if self._external is not None:
+            old, self._external = self._external, None
+            await old.aclose()
+
+    @property
+    def provider(self) -> str:
+        """Строка для UI: режим и порядок цепочки мастера."""
+        chain = provider_chain("text")
+        if len(chain) == 1:
+            return chain[0]
+        return "hybrid(" + "→".join(chain) + ")"
+
+    async def aclose(self) -> None:
+        await self._local.aclose()
+        if self._external:
+            await self._external.aclose()
+
+    # --- диагностика ---
+    async def health_text(self, prov: str) -> dict[str, Any]:
+        """Проверить одну ветку мастера: GET /models + пробный запрос не делаем."""
+        try:
+            session, model = self._session_for(prov)
+            resp = await session.get("/models")
+            resp.raise_for_status()
+            return {"ok": True, "provider": prov, "model": model,
+                    "models": [m.get("id") for m in resp.json().get("data", [])][:12]}
+        except Exception as exc:
+            return {"ok": False, "provider": prov, "error": _short_error(str(exc)), "models": []}
+
+    # --- генерация ---
+    async def chat_stream(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float | None = None,
+        max_tokens: int = 500,
+        top_p: float | None = None,
+    ) -> AsyncIterator[str]:
+        """Стриминг текста по цепочке провайдеров.
+
+        Фолбэк срабатывает, если ветка упала ДО первого токена (нет связи,
+        таймаут, ошибка HTTP, битый адрес) или ответила пусто — ни одного
+        токена контента. Если поток оборвался посреди ответа — повторять
+        нельзя (двойной текст), поднимаем ошибку.
+        """
+        chain = provider_chain("text")
+        last_error: Exception | None = None
+        self.last_provider = None
+        for prov in chain:
+            got_token = False
+            try:
+                session, model = self._session_for(prov)
+                payload: dict[str, Any] = {
+                    "model": model,
+                    "messages": messages,
+                    "stream": True,
+                    "temperature": config.llm_temperature if temperature is None else temperature,
+                    "max_tokens": max_tokens,
+                }
+                if top_p is not None:
+                    payload["top_p"] = top_p
+                async with session.stream("POST", "/chat/completions", json=payload) as resp:
+                    resp.raise_for_status()
+                    async for line in resp.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data)
+                            text = chunk["choices"][0]["delta"].get("content") or ""
+                        except (json.JSONDecodeError, KeyError, IndexError):
+                            continue
+                        if text:
+                            got_token = True
+                            self.last_provider = prov
+                            yield text
+                if not got_token:
+                    # 200 без единого токена (пустой ответ) — считаем ветку сбойной
+                    last_error = RuntimeError(f"{prov}: пустой ответ")
+                    continue
+                return
+            except (httpx.HTTPError, httpx.InvalidURL) as exc:
+                if got_token:
+                    raise LLMError(f"обрыв ответа от {prov} посреди генерации: "
+                                   f"{_short_error(str(exc)) or type(exc).__name__}") from exc
+                last_error = exc
+                continue  # фолбэк на следующую ветку цепочки
+        raise LLMError(f"ни один провайдер не ответил ({', '.join(chain)}): "
+                       f"{_short_error(str(last_error)) if last_error else 'нет веток'}")
+
+    async def chat_json(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float = 0.3,
+        max_tokens: int = 400,
+        top_p: float | None = None,
+    ) -> dict[str, Any]:
+        """JSON-вызов по цепочке провайдеров. Повтор со строгим напоминанием при браке."""
+        chain = provider_chain("text")
+        last_error: Exception | None = None
+        self.last_provider = None
+        for prov in chain:
+            try:
+                session, model = self._session_for(prov)
+                payload: dict[str, Any] = {
+                    "model": model,
+                    "messages": messages,
+                    "stream": False,
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                }
+                if top_p is not None:
+                    payload["top_p"] = top_p
+                for attempt in (1, 2):
+                    try:
+                        resp = await session.post("/chat/completions", json=payload)
+                        resp.raise_for_status()
+                        # content может быть None (отказ по политике у OpenAI-формы)
+                        text = resp.json()["choices"][0]["message"]["content"] or ""
+                        result = _extract_json(text)
+                        self.last_provider = prov
+                        return result
+                    except (httpx.HTTPError, httpx.InvalidURL, KeyError, IndexError, ValueError) as exc:
+                        last_error = exc
+                        if attempt == 2:
+                            break  # эта ветка не справилась — фолбэк к следующей
+                        payload = {**payload, "temperature": 0.1,
+                                   "messages": messages + [{"role": "system",
+                                     "content": "ОТВЕТ — строго валидный JSON одной строкой, без пояснений и без висячих запятых."}]}
+            except (httpx.HTTPError, httpx.InvalidURL) as exc:
+                last_error = exc
+                continue  # ветка не смогла даже открыть сессию — фолбэк к следующей
+        raise LLMError(f"ни один провайдер не вернул корректный JSON ({', '.join(chain)}): "
+                       f"{_short_error(str(last_error)) if last_error else 'нет веток'}")
+
+
+def _short_error(text: str, limit: int = 160) -> str:
+    return (text or "").replace("\n", " ")[:limit]
+
+
+llm = LLMClient()

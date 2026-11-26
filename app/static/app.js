@@ -1,0 +1,1569 @@
+/* =====================================================================
+   Сказитель — клиент
+   Маршрутизация обработчиков: data-onclick / data-onchange + data-arg
+   (без inline-onclick в шаблонах — меньше шансов на битые ссылки).
+   ===================================================================== */
+"use strict";
+
+const $ = (sel, root) => (root || document).querySelector(sel);
+const $$ = (sel, root) => [...(root || document).querySelectorAll(sel)];
+
+// Понятный текст ошибки из ответа API: FastAPI при 422 возвращает detail-массив
+// вида [{loc: ["body","prompt"], msg: "Input should be a valid string"}, ...]
+function readableError(status, detail) {
+  if (typeof detail === "string" && detail) return detail;
+  if (Array.isArray(detail) && detail.length) {
+    const parts = detail.slice(0, 3).map((d) => {
+      const field = Array.isArray(d?.loc) ? d.loc.filter((x) => x !== "body").join(".") : "";
+      return field ? `${field} — ${d.msg}` : String(d.msg ?? d);
+    });
+    return `HTTP ${status}: ${parts.join("; ")}`;
+  }
+  return `HTTP ${status}`;
+}
+
+const api = {
+  async req(method, url, body) {
+    const opt = { method, headers: { "Content-Type": "application/json" } };
+    if (body !== undefined) opt.body = JSON.stringify(body);
+    let r;
+    try {
+      r = await fetch(url, opt);
+    } catch (e) {
+      throw new Error("нет связи с приложением — запущен ли start_game.bat?");
+    }
+    if (!r.ok) {
+      const detail = (await r.json().catch(() => ({}))).detail;
+      throw new Error(readableError(r.status, detail));
+    }
+    return r.json();
+  },
+};
+
+// Отложить действие «на следующий кадр» — но гарантированно выполнить:
+// rAF не тикает в фоновой вкладке / без отрисовки, поэтому подстраховываемся таймером.
+function nextFrame(fn) {
+  let done = false;
+  const run = () => { if (!done) { done = true; fn(); } };
+  try { requestAnimationFrame(run); } catch (e) { /* rAF недоступен */ }
+  setTimeout(run, 60);
+}
+
+const LS = {
+  get(key, def) {
+    const v = localStorage.getItem(key);
+    return v === null ? def : v;
+  },
+  set(key, val) { localStorage.setItem(key, String(val)); },
+  del(key) { localStorage.removeItem(key); },
+};
+
+const fmt = {
+  date(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (isNaN(d)) return iso;
+    const today = new Date();
+    const sameDay = d.toDateString() === today.toDateString();
+    const hm = d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+    if (sameDay) return `сегодня, ${hm}`;
+    const diff = (today - new Date(d.toDateString())) / 86400000;
+    if (diff < 2) return `вчера, ${hm}`;
+    return d.toLocaleDateString("ru-RU", { day: "numeric", month: "short" }) + ", " + hm;
+  },
+  plural(n, one, few, many) {
+    const m10 = n % 10, m100 = n % 100;
+    if (m10 === 1 && m100 !== 11) return one;
+    if (m10 >= 2 && m10 <= 4 && !(m100 >= 12 && m100 <= 14)) return few;
+    return many;
+  },
+};
+
+const MODE_META = {
+  classic: { icon: "dice", name: "Классика" },
+  novel: { icon: "book", name: "Новелла" },
+  hardcore: { icon: "skull", name: "Хардкор" },
+};
+const SETTING_ICONS = { dark_fantasy: "sword", steampunk: "wrench", scifi: "rocket", horror: "flame", custom: "sparkles" };
+const QUEST_RU = { active: "в пути", done: "выполнен", failed: "провален" };
+const STAT_RU = { str: "Сила", dex: "Ловкость", con: "Телосложение", int: "Интеллект", wis: "Мудрость", cha: "Харизма" };
+
+// ---------- рендер иконок в статической разметке ----------
+function renderStaticIcons(root) {
+  $$("[data-ic]", root).forEach((el) => { el.outerHTML = ic(el.dataset.ic); });
+}
+
+const ui = {
+  game: null,
+  settingsList: null,
+  modesList: null,
+  selectedSetting: "dark_fantasy",
+  selectedMode: "classic",
+  busy: false,
+  drawing: false,
+  pendingGameId: null,
+  autoImage: LS.get("sf_autoimg", "0") === "1",
+  tts: LS.get("sf_tts", "0") === "1",
+  autoScroll: LS.get("sf_autoscroll", "1") !== "0",
+  _toastTimer: null,
+
+  // ================= навигация =================
+  show(id) {
+    $$(".screen").forEach((s) => s.classList.toggle("active", s.id === "screen-" + id));
+    $(".screen.active").scrollTop = 0;
+  },
+  async showMenu() {
+    this.game = null;
+    LS.del("sf_last_game");   // осознанный уход в меню: после F5 показываем меню, а не партию
+    this.show("menu");
+    await this.renderGameList();
+  },
+  async showSetup() {
+    this.show("setup");
+    $("#game-title").value = "";
+    $("#custom-desc").value = "";
+    this.selectedSetting = "dark_fantasy";
+    this.selectedMode = "classic";
+    await Promise.all([this.renderSettings(), this.renderModes()]);
+  },
+
+  toast(text, kind) {
+    const t = $("#toast");
+    const iconName = kind === "ok" ? "check" : kind === "err" ? "alert" : "info";
+    t.className = "toast show " + (kind || "info");
+    t.innerHTML = ic(iconName) + "<span></span>";
+    t.lastChild.textContent = text;
+    clearTimeout(this._toastTimer);
+    this._toastTimer = setTimeout(() => t.classList.remove("show"), kind === "err" ? 7000 : 4200);
+  },
+
+  esc(s) {
+    const d = document.createElement("div");
+    d.textContent = s ?? "";
+    return d.innerHTML;
+  },
+
+  // ================= диалоги (вместо confirm/prompt) =================
+  dialog({ title, text, ok = "ОК", danger = false, input = null }) {
+    return new Promise((resolve) => {
+      const modal = $("#dialog");
+      const ta = $("#dlg-input");
+      $("#dlg-title").textContent = title;
+      $("#dlg-text").textContent = text || "";
+      $("#dlg-text").hidden = !text;
+      const okBtn = $("#dlg-ok");
+      okBtn.textContent = ok;
+      okBtn.classList.toggle("danger", danger);
+      if (input) {
+        ta.hidden = false; ta.value = input.value || "";
+        ta.placeholder = input.placeholder || "";
+      } else ta.hidden = true;
+      modal.hidden = false;
+      const prevKeydown = document.onkeydown;
+      const prevFocus = document.activeElement;
+      const done = (val) => {
+        modal.hidden = true;
+        okBtn.onclick = $("#dlg-cancel").onclick = modal.onclick = null;
+        document.onkeydown = prevKeydown;
+        prevFocus?.focus?.();
+        resolve(val);
+      };
+      okBtn.onclick = () => done(input ? ta.value : true);
+      $("#dlg-cancel").onclick = () => done(input ? null : false);
+      modal.onclick = (e) => { if (e.target === modal) done(input ? null : false); };
+      document.onkeydown = (e) => { if (e.key === "Escape") { e.preventDefault(); done(input ? null : false); } };
+      okBtn.onkeydown = ta.onkeydown = (ev) => {
+        if (ev.key === "Enter" && (!input || ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); done(input ? ta.value : true); }
+      };
+      // фокус и каретка — только после того как модалка реально отрисована
+      const focusTarget = input ? ta : okBtn;
+      nextFrame(() => {
+        if (modal.hidden) return; // диалог уже закрыли
+        focusTarget.focus();
+        if (input) { ta.selectionStart = ta.selectionEnd = ta.value.length; }
+      });
+    });
+  },
+
+  // ================= меню =================
+  async renderGameList() {
+    const box = $("#game-list");
+    let games;
+    try { games = await api.req("GET", "/api/games"); }
+    catch (e) { box.innerHTML = ""; this.toast(e.message, "err"); return; }
+    box.innerHTML = "";
+    if (!games.length) {
+      box.innerHTML = `<div class="empty-note">Партий пока нет — начните первую.</div>`;
+      return;
+    }
+    for (const g of games) {
+      const meta = MODE_META[g.mode] || MODE_META.classic;
+      // карточка — div role=button; внутри настоящая кнопка удаления (вкладывать button в button нельзя)
+      const el = document.createElement("div");
+      el.className = "game-card";
+      el.setAttribute("role", "button");
+      el.tabIndex = 0;
+      el.setAttribute("aria-label", `Открыть партию: ${g.title}, ${g.setting}, ${g.character ? "герой " + g.character : "герой не создан"}`);
+      el.innerHTML = `
+        <div class="t">${this.esc(g.title)}</div>
+        <div class="m">${ic(meta.icon, 14)}${this.esc(g.setting)} <span class="badge">${meta.name}</span></div>
+        <div class="m">${g.character ? "Герой: " + this.esc(g.character) : "<em>герой не создан</em>"} · ${g.messages} ${fmt.plural(g.messages, "ход", "хода", "ходов")}</div>
+        <div class="m">${ic("clock", 13)}${fmt.date(g.updated_at)}</div>
+        <button type="button" class="del" title="Удалить партию" aria-label="Удалить партию">${ic("close", 14)}</button>`;
+      el.onclick = (e) => { if (!e.target.closest(".del")) this.openGame(g.id); };
+      el.onkeydown = (e) => {
+        if (e.target !== el) return; // Enter на кнопке удаления — её own-обработчик
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); this.openGame(g.id); }
+      };
+      $(".del", el).onclick = (e) => { e.stopPropagation(); this.deleteGame(g); };
+      box.appendChild(el);
+    }
+  },
+
+  async deleteGame(g) {
+    const extra = !g.character ? "\n\nПартия без героя — создана, но не начата." : "";
+    const ok = await this.dialog({
+      title: "Удалить партию?", text: `«${g.title}»${extra}`, ok: "Удалить", danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api.req("DELETE", `/api/games/${g.id}`);
+      if (this.game && this.game.id === g.id) this.game = null;
+      await this.renderGameList();
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  // ================= сеттинг и режим =================
+  _renderCards(gridSel, list, selected, onPick, icons) {
+    const grid = $(gridSel);
+    grid.innerHTML = "";
+    for (const [key, item] of Object.entries(list)) {
+      const el = document.createElement("div");
+      el.className = "setting-card";
+      el.setAttribute("role", "radio");
+      el.tabIndex = 0;
+      el.setAttribute("aria-checked", key === selected);
+      el.innerHTML = `<div class="icn">${ic(icons[key] || "map", 30)}</div>
+        <div class="n">${this.esc(item.name)}</div><div class="d">${this.esc(item.description)}</div>`;
+      const pick = () => {
+        $$(".setting-card", grid).forEach((c) => c.setAttribute("aria-checked", "false"));
+        el.setAttribute("aria-checked", "true");
+        onPick(key);
+      };
+      el.onclick = pick;
+      el.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(); } };
+      grid.appendChild(el);
+    }
+  },
+
+  async renderSettings() {
+    if (!this.settingsList) {
+      try { this.settingsList = await api.req("GET", "/api/settings-list"); }
+      catch (e) { this.toast(e.message, "err"); return; }
+    }
+    this._renderCards("#setting-grid", this.settingsList, this.selectedSetting, (key) => {
+      this.selectedSetting = key;
+      $("#custom-desc-row").hidden = key !== "custom";
+    }, SETTING_ICONS);
+    $("#custom-desc-row").hidden = this.selectedSetting !== "custom";
+  },
+
+  async renderModes() {
+    if (!this.modesList) {
+      try { this.modesList = await api.req("GET", "/api/modes"); }
+      catch (e) { this.toast(e.message, "err"); return; }
+    }
+    const icons = Object.fromEntries(Object.keys(this.modesList).map((k) => [k, MODE_META[k]?.icon || "dice"]));
+    this._renderCards("#mode-grid", this.modesList, this.selectedMode, (key) => { this.selectedMode = key; }, icons);
+  },
+
+  async createGame() {
+    const custom = $("#custom-desc").value.trim();
+    if (this.selectedSetting === "custom" && custom.length < 10) {
+      this.toast("Опишите свой мир хотя бы парой фраз", "err");
+      $("#custom-desc").focus();
+      return;
+    }
+    let game;
+    try {
+      game = await api.req("POST", "/api/games", {
+        title: $("#game-title").value.trim(),
+        setting_key: this.selectedSetting,
+        custom_desc: custom,
+        mode: this.selectedMode,
+        length: $("#length-sel").value,
+      });
+    } catch (e) { this.toast(e.message, "err"); return; }
+    LS.set("sf_last_game", game.id);   // F5 во время создания героя вернёт сюда
+    this.pendingGameId = game.id;
+    this.pendingGameIsNew = true;
+    this.openCharScreen(game);
+  },
+
+  openCharScreen(game) {
+    this.show("char");
+    $("#char-title").textContent = `Герой — ${game.setting.name}`;
+    $("#char-preview").innerHTML = "";
+    $("#char-answers").value = "";
+    $("#char-manual").hidden = true;
+    $("#btn-gen-char").disabled = false;
+    $("#btn-gen-char").innerHTML = ic("sparkles") + "Создать с помощью ИИ";
+    nextFrame(() => $("#char-answers").focus());
+  },
+
+  async cancelChar() {
+    // новая партия без героя не должна оставаться сиротой в меню
+    if (this.pendingGameIsNew && this.pendingGameId) {
+      try { await api.req("DELETE", `/api/games/${this.pendingGameId}`); } catch (e) { /* уже удалена */ }
+    }
+    this.pendingGameIsNew = false;
+    this.pendingGameId = null;
+    await this.showMenu();
+  },
+
+  // ================= персонаж =================
+  toggleManual() {
+    const f = $("#char-manual");
+    f.hidden = !f.hidden;
+    if (!f.hidden) $("#m-name").focus();
+  },
+
+  async generateCharacter() {
+    const btn = $("#btn-gen-char");
+    if (btn.disabled) return;
+    const answers = $("#char-answers").value.trim();
+    btn.disabled = true;
+    btn.innerHTML = ic("clock", 16) + "Мастер придумывает…";
+    try {
+      const char = await api.req("POST", `/api/games/${this.pendingGameId}/character`, { answers });
+      this.renderCharPreview(char);
+      this.game = await api.req("GET", `/api/games/${this.pendingGameId}`);
+      this.pendingGameIsNew = false;
+      setTimeout(() => this.startGame(), 1100);
+    } catch (e) {
+      this.toast(e.message, "err");
+      btn.disabled = false;
+      btn.innerHTML = ic("sparkles") + "Создать с помощью ИИ";
+    }
+  },
+
+  async saveManualCharacter() {
+    const v = (id) => parseInt($(id).value, 10);
+    const num = (id, lo, hi, def) => Math.min(hi, Math.max(lo, isNaN(v(id)) ? def : v(id)));
+    const char = {
+      name: $("#m-name").value.trim() || "Безымянный",
+      race: $("#m-race").value.trim(),
+      class: $("#m-class").value.trim(),
+      appearance: $("#m-appearance").value.trim(),
+      personality: $("#m-personality").value.trim(),
+      gold: num("#m-gold", 0, 99999, 10),
+      stats: {
+        str: num("#m-str", 6, 18, 10), dex: num("#m-dex", 6, 18, 10), con: num("#m-con", 6, 18, 10),
+        int: num("#m-int", 6, 18, 10), wis: num("#m-wis", 6, 18, 10), cha: num("#m-cha", 6, 18, 10),
+      },
+      inventory: $("#m-inventory").value.split(",").map((s) => s.trim()).filter(Boolean).slice(0, 12),
+      abilities: [],
+    };
+    if (!char.race || !char.class) { this.toast("Укажите хотя бы расу и класс героя", "err"); return; }
+    try {
+      const saved = await api.req("POST", `/api/games/${this.pendingGameId}/character`, { character: char });
+      this.renderCharPreview(saved);
+      this.game = await api.req("GET", `/api/games/${this.pendingGameId}`);
+      this.pendingGameIsNew = false;
+      setTimeout(() => this.startGame(), 700);
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  renderCharPreview(c) {
+    const stat = (k) => `<span>${STAT_RU[k]} <b>${c.stats[k]}</b></span>`;
+    $("#char-preview").innerHTML = `
+      <div class="sheet-preview">
+        <h3>${this.esc(c.name)}</h3>
+        <div class="muted">${this.esc(c.race)} · ${this.esc(c.class)}</div>
+        ${c.appearance ? `<div style="margin-top:8px">${this.esc(c.appearance)}</div>` : ""}
+        ${c.personality ? `<div class="muted" style="margin-top:4px">${this.esc(c.personality)}</div>` : ""}
+        <div class="row">${Object.keys(STAT_RU).map(stat).join("")}</div>
+        <div class="row">
+          <span>${ic("heart", 14)} <b>${c.hp}/${c.max_hp}</b></span>
+          <span>${ic("coin", 14)} <b>${c.gold}</b></span>
+          <span>${ic("bag", 14)} ${this.esc((c.inventory || []).join(", ")) || "—"}</span>
+        </div>
+      </div>`;
+  },
+
+  // ================= игра =================
+  async openGame(id) {
+    let game;
+    try { game = await api.req("GET", `/api/games/${id}`); }
+    catch (e) { this.toast(e.message, "err"); return; }
+    LS.set("sf_last_game", id);        // запомнить партию — F5 вернёт в неё
+    if (!game.character) {
+      // партия создана, но герой не сделан — возвращаемся к его созданию
+      this.pendingGameId = id;
+      this.pendingGameIsNew = false;
+      this.openCharScreen(game);
+      return;
+    }
+    this.game = game;
+    this.pendingGameId = null;
+    this.startGame();
+  },
+
+  startGame() {
+    this.show("game");
+    const mode = this.game.mode || "classic";
+    const meta = MODE_META[mode] || MODE_META.classic;
+    $("#g-title").textContent = `${this.game.title} · ${this.game.setting.name}`;
+    $("#g-mode").innerHTML = ic(meta.icon, 14) + meta.name;
+    $("#dice-sec").hidden = mode === "novel";
+    $("#auto-image").checked = this.autoImage;
+    this.renderSheet();
+    this.rebuildChat();
+    this.renderGallery();
+    this.renderChronicle();
+    this.renderLore();
+    this.initSampler();
+    this.updateCtx(this.game.ctx);
+    this.renderTTS();
+    this.setBusy(false);
+    $("#action").value = "";
+    fitAction();
+    this.pinToBottom();
+    nextFrame(() => nextFrame(() => $("#action").focus({ preventScroll: true })));
+  },
+
+  // Прокрутить чат вниз и удерживать его внизу, пока высота контента не стабилизируется
+  // (шрифты Georgia подгружаются позже первого кадра и высота сообщений меняется).
+  // Наблюдение за размером здесь не годится: колбэки не срабатывают без отрисовки
+  // (фоновая вкладка), поэтому — короткая серия проверок по таймеру.
+  pinToBottom() {
+    const chat = $("#chat");
+    clearInterval(this._pinInt);
+    let last = -1, stable = 0, ticks = 0;
+    this._pinInt = setInterval(() => {
+      if (!this.autoScroll) { clearInterval(this._pinInt); return; }
+      chat.scrollTop = chat.scrollHeight;
+      stable = chat.scrollHeight === last ? stable + 1 : 0;
+      last = chat.scrollHeight;
+      if (++ticks > 40 || stable >= 8) clearInterval(this._pinInt);  // не дольше ~2 с
+    }, 50);
+  },
+
+  setBusy(on) {
+    this.busy = on;
+    $("#btn-send").disabled = on;
+    $("#btn-regen").disabled = on;
+    $("#btn-cont").disabled = on || !this._canContinue();
+    $$(".choices button, .sidebtns button, .dice-tools button").forEach((b) => { b.disabled = on; });
+  },
+
+  _canContinue() {
+    const last = this.game?.messages?.at(-1);
+    return !!last && last.role === "assistant" && !!last.content;
+  },
+
+  scrollChat(mode) {
+    const chat = $("#chat");
+    if (mode === "keep") { chat.scrollTop = this._chatTop ?? chat.scrollHeight; return; }
+    if (!this.autoScroll) return;
+    if (mode === "jump") chat.scrollTop = chat.scrollHeight;
+    else nextFrame(() => { chat.scrollTop = chat.scrollHeight; });
+  },
+
+  _rememberScroll() { this._chatTop = $("#chat").scrollTop; },
+
+  rebuildChat() {
+    const chat = $("#chat");
+    chat.innerHTML = "";
+    if (!this.game.messages.length) {
+      const intro = this.game.mode === "novel"
+        ? `Мир: ${this.game.setting.name}.\n${this.game.setting.description}\n\nОпишите первую сцену и действия героя — или напишите «начни», и история начнётся сама.`
+        : `Мир: ${this.game.setting.name}.\n${this.game.setting.description}\n\nОпишите первую сцену и действия героя — или напишите «начни», и мастер сам начнёт историю.`;
+      const m = { role: "system", content: intro };
+      this.renderMsg(m, -1);
+    } else {
+      this.game.messages.forEach((m, i) => this.renderMsg(m, i));
+    }
+  },
+
+  renderMsg(m, idx) {
+    const chat = $("#chat");
+    const el = document.createElement("div");
+    const isIntro = idx < 0;
+    el.className = "msg " + (isIntro ? "system" : m.role === "user" ? "user" : m.role === "assistant" ? "ai" : "rollmsg");
+    el.dataset.idx = idx;
+    const who = isIntro ? "Сказитель" : m.role === "user" ? "Вы" : m.role === "assistant" ? "Мастер" : "Кубики";
+    const lastAi = this.game.messages.map((x) => x.role).lastIndexOf("assistant");
+    const tools = isIntro ? "" : `
+      <div class="msgtools">
+        <button type="button" title="Редактировать" aria-label="Редактировать" data-onclick="editMsg" data-arg="${idx}">${ic("pencil", 14)}</button>
+        <button type="button" title="Удалить" aria-label="Удалить" data-onclick="delMsg" data-arg="${idx}">${ic("trash", 14)}</button>
+        <button type="button" title="Откатить историю сюда — всё после будет удалено" aria-label="Откатить историю" data-onclick="rewindTo" data-arg="${idx}">${ic("rewind", 14)}</button>
+      </div>`;
+    el.innerHTML = `<div class="who"><span>${who}</span>${tools}</div><div class="body"></div>`;
+    const body = $(".body", el);
+    if (!isIntro && m.role === "assistant") {
+      this.renderRich(body, m.content);
+      if (idx === lastAi && (m.swipes || []).length > 1) {
+        const cur = m.swipe_id ?? m.swipes.length - 1;
+        const bar = document.createElement("div");
+        bar.className = "swipebar";
+        bar.innerHTML = `
+          <button type="button" title="Предыдущий вариант" aria-label="Предыдущий вариант" data-onclick="doSwipe" data-arg="${cur - 1}" ${cur <= 0 ? "disabled" : ""}>${ic("chevronLeft", 14)}</button>
+          <span>вариант ${cur + 1} из ${m.swipes.length}</span>
+          <button type="button" title="Следующий вариант" aria-label="Следующий вариант" data-onclick="doSwipe" data-arg="${cur + 1}" ${cur >= m.swipes.length - 1 ? "disabled" : ""}>${ic("chevronRight", 14)}</button>`;
+        el.appendChild(bar);
+      }
+    } else {
+      body.textContent = m.content;
+    }
+    chat.appendChild(el);
+    return body;
+  },
+
+  // Отрисовать текст мастера с базовой разметкой: жирный, курсив, код, списки,
+  // цитаты, заголовки, разделители. Безопасно: пользовательский текст попадает
+  // в DOM только через textContent, innerHTML не используется.
+  renderRich(container, text) {
+    container.textContent = "";
+    const src = String(text || "");
+    const lines = src.split(/\r?\n/);
+    const RE_H = /^(#{1,4})\s+(.*)$/;
+    const RE_LI = /^\s*(?:[-*\u2022]|\d+[.)])\s+(.*)$/;
+    const RE_QUOTE = /^\s*>\s?(.*)$/;
+    const RE_RULE = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/;
+    let list = null;
+    let para = [];
+
+    const flushPara = () => {
+      if (!para.length) return;
+      container.appendChild(this._richInline("p", para.join("\n")));
+      para = [];
+    };
+    const flushList = () => { list = null; };
+
+    for (const raw of lines) {
+      const line = raw.replace(/\s+$/, "");
+      if (!line.trim()) { flushPara(); flushList(); continue; }
+      if (RE_RULE.test(line)) {
+        flushPara(); flushList();
+        container.appendChild(document.createElement("hr"));
+        continue;
+      }
+      const h = line.match(RE_H);
+      if (h) { flushPara(); flushList(); container.appendChild(this._richInline("h4", h[2])); continue; }
+      const li = line.match(RE_LI);
+      if (li) {
+        flushPara();
+        if (!list) { list = document.createElement("ul"); container.appendChild(list); }
+        list.appendChild(this._richInline("li", li[1]));
+        continue;
+      }
+      flushList();
+      const quote = line.match(RE_QUOTE);
+      if (quote) { container.appendChild(this._richInline("blockquote", quote[1])); continue; }
+      para.push(line);
+    }
+    flushPara(); flushList();
+  },
+
+  _richInline(tag, text) {
+    const el = document.createElement(tag);
+    // **жирный**, __жирный__, *курсив*, _курсив_, `код`
+    // Подчёркивания считаются разметкой только на границах слова: some_var_name остаётся как есть.
+    const re = /(\*\*[^*\n]+\*\*|(?<![\p{L}\p{N}])__[^_\n]+__(?![\p{L}\p{N}])|\*[^*\n]+\*|(?<![\p{L}\p{N}])_[^_\n]+_(?![\p{L}\p{N}])|`[^`\n]+`)/gu;
+    let last = 0;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > last) el.appendChild(document.createTextNode(text.slice(last, m.index)));
+      const tok = m[0];
+      const fence = tok.startsWith("**") || tok.startsWith("__") ? 2 : 1;
+      const inner = tok.slice(fence, tok.length - fence);
+      const child = document.createElement(
+        tok.startsWith("`") ? "code" : fence === 2 ? "strong" : "em");
+      child.textContent = inner;
+      el.appendChild(child);
+      last = m.index + tok.length;
+    }
+    if (last < text.length) el.appendChild(document.createTextNode(text.slice(last)));
+    // подсветка известных имён — только в текстовых узлах
+    // подсветка известных имён — в текстовых узлах на любой глубине
+    // (например, внутри <em>, который создали выше)
+    this._highlightIn(el);
+    return el;
+  },
+
+  _highlightIn(root) {
+    for (const node of [...root.childNodes]) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        const frag = this._npcFragment(node.textContent);
+        if (frag) root.replaceChild(frag, node);
+      } else if (node.nodeType === Node.ELEMENT_NODE) {
+        this._highlightIn(node);
+      }
+    }
+  },
+
+  // Текстовый узел -> фрагмент с <span class="npc"> вокруг известных имён.
+  _npcFragment(text) {
+    if (!text) return null;
+    const re = this._npcRegex();
+    if (!re) return null;
+    const tips = this._npcTips;
+    re.lastIndex = 0;
+    if (!re.test(text)) return null;
+    re.lastIndex = 0;
+    const frag = document.createDocumentFragment();
+    let last = 0;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      if (m[0].length === 0) { re.lastIndex++; continue; }
+      if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+      frag.appendChild(document.createTextNode(m[1]));
+      const span = document.createElement("span");
+      span.className = "npc";
+      span.dataset.lore = tips[m[2].toLowerCase()] || "";
+      span.textContent = m[2];
+      frag.appendChild(span);
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+    return frag;
+  },
+
+  _npcRegex() {
+    if (this._npcRe) return this._npcRe;
+    const entries = (this.game?.lore || []).filter((e) => e.enabled && e.title);
+    const tips = {};
+    const names = [];
+    for (const e of entries) {
+      for (const n of [e.title, ...(e.keywords || [])]) {
+        const key = (n || "").trim();
+        if (key.length < 3) continue;
+        tips[key.toLowerCase()] = e.title;
+        if (!names.includes(key)) names.push(key);
+      }
+    }
+    if (!names.length) return null;
+    names.sort((a, b) => b.length - a.length);
+    const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    this._npcTips = tips;
+    this._npcRe = new RegExp(
+      // \w не включает кириллицу — границей слова считаем любую Юникод-букву или цифру,
+      // иначе «Мартаплюс» подсветится как имя «Марта».
+      "(^|[^\\p{L}\\p{N}\\u0301])(" + names.map(esc).join("|") + ")(?=$|[^\\p{L}\\p{N}\\u0301])", "giu");
+    return this._npcRe;
+  },
+  highlightNpcs(html) {
+    // имена из знаний мира подсвечиваются; работаем только с текстом, не с тегами
+    const entries = (this.game.lore || []).filter((e) => e.enabled);
+    if (!entries.length) return html;
+    const names = [...new Set(entries.flatMap((e) => [e.title, ...(e.keywords || [])]))]
+      .filter((n) => n && n.length >= 3).sort((a, b) => b.length - a.length);
+    if (!names.length) return html;
+    const tips = {};
+    for (const e of entries) for (const n of [e.title, ...(e.keywords || [])]) if (n) tips[n.toLowerCase()] = e;
+    const re = new RegExp("(^|[^\\w\u00A0\u0301])(" + names.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ")(?=$|[^\\w\u00A0\u0301])", "giu");
+    // разбиваем на текстовые итеговые сегменты, подсветка только в текстовых
+    return html.split(/(<[^>]+>)/g).map((seg) => {
+      if (seg.startsWith("<")) return seg;
+      return seg.replace(re, (mm, pre, word) => {
+        const e = tips[word.toLowerCase()];
+        if (!e) return mm;
+        return `${pre}<span class="npc" data-lore="${this.esc(e.title)}">${word}</span>`;
+      });
+    }).join("");
+  },
+
+  async doSwipe(n) {
+    try {
+      await api.req("POST", `/api/games/${this.game.id}/swipe/${n}`);
+      this.game = await api.req("GET", `/api/games/${this.game.id}`);
+      this.rebuildChat();
+      this.scrollChat("jump");
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  async editMsg(idx) {
+    const m = this.game.messages[idx];
+    const v = await this.dialog({
+      title: "Редактировать сообщение", text: "Правка попадёт в память мастера как есть.",
+      ok: "Сохранить", input: { value: m.content },
+    });
+    if (v === null) return;
+    if (!v.trim()) { this.toast("Сообщение не может быть пустым", "err"); return; }
+    try {
+      await api.req("PATCH", `/api/games/${this.game.id}/messages/${idx}`, { content: v.trim() });
+      this.game = await api.req("GET", `/api/games/${this.game.id}`);
+      this.rebuildChat();
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  async delMsg(idx) {
+    const ok = await this.dialog({ title: "Удалить сообщение?", text: "Мастер больше его не вспомнит.", ok: "Удалить", danger: true });
+    if (!ok) return;
+    try {
+      await api.req("DELETE", `/api/games/${this.game.id}/messages/${idx}`);
+      this.game = await api.req("GET", `/api/games/${this.game.id}`);
+      this.rebuildChat();
+      this.setBusy(false);
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  async rewindTo(idx) {
+    const n = this.game.messages.length - idx - 1;
+    const ok = await this.dialog({
+      title: "Откатить историю?",
+      text: `Всё после этого сообщения (${n} ${fmt.plural(n, "сообщение", "сообщения", "сообщений")}) будет удалено.`,
+      ok: "Откатить", danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api.req("POST", `/api/games/${this.game.id}/rewind/${idx}`);
+      this.game = await api.req("GET", `/api/games/${this.game.id}`);
+      this.rebuildChat();
+      this.renderSheet();
+      this.setBusy(false);
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  // ---------- лист героя ----------
+  renderSheet() {
+    const c = this.game.character;
+    const novel = (this.game.mode || "classic") === "novel";
+    const mod = (v) => (v >= 10 ? "+" : "") + Math.floor((v - 10) / 2);
+    const portrait = (this.game.images || []).find((i) => i.mode === "portrait");
+    const quests = (this.game.quests || []).map((q) => `
+      <div class="quest ${this.esc(q.status)}"><div class="st">${QUEST_RU[q.status] || "в пути"}</div>${this.esc(q.title)}
+        ${q.note ? `<div class="qn">${this.esc(q.note)}</div>` : ""}</div>`).join("");
+    const inv = (c.inventory || []).map((i) => `<div>${this.esc(i)}</div>`).join("");
+    const abil = (c.abilities || []).map((a) => `<div>${this.esc(a)}</div>`).join("");
+    const hpPct = Math.max(0, Math.round(100 * c.hp / c.max_hp));
+    const stepper = (kind) => `
+      <span class="stepper">
+        <button type="button" title="Убавить" aria-label="Убавить" data-onclick="patchSheet" data-arg="${kind}:-1">−</button>
+        <button type="button" title="Прибавить" aria-label="Прибавить" data-onclick="patchSheet" data-arg="${kind}:1">+</button>
+      </span>`;
+    // НПС, встреченные в истории (заводятся автоматически из рассказа мастера)
+    const npcs = (this.game.lore || []).filter((e) => e.enabled);
+    const npcList = npcs.map((e) => `
+      <div class="cast-card" title="Показать, что известно" data-onclick="showLore" data-arg="${this.esc(e.title)}">
+        ${e.portrait
+          ? `<img class="cast-face" src="/images/${this.game.id}/${e.portrait}" alt="" loading="lazy">`
+          : `<span class="cast-face empty">${ic("user", 22)}</span>`}
+        <span class="cast-name">${this.esc(e.title)}</span>
+      </div>`).join("");
+    $("#charpanel").innerHTML = `
+      <div class="portrait ${portrait ? "" : "empty"}" role="button" tabindex="0" title="${portrait ? "Показать портрет" : "Создать портрет героя"}" data-onclick="genImage" data-arg="portrait">
+        ${portrait ? `<img src="/images/${this.game.id}/${portrait.file}" alt="Портрет героя">`
+                   : `<span class="ph">${ic("user", 72)}<span>Портрет героя</span><small>нажмите, чтобы нарисовать</small></span>`}
+      </div>
+      <div class="name">${this.esc(c.name)}</div>
+      <div class="sub">${this.esc(c.race)}${c.race && c.class ? " · " : ""}${this.esc(c.class)}</div>
+      ${novel ? "" : `
+      <div class="hpwrap">
+        <div class="hpbar"><i class="${hpPct <= 30 ? "low" : ""}" style="width:${hpPct}%"></i></div>
+        <div class="hptext">
+          <span class="res">${ic("heart", 14)}<b>${c.hp}/${c.max_hp}</b>${stepper("hp")}</span>
+          <span class="res">${ic("coin", 14)}<b>${c.gold}</b>${stepper("gold")}</span>
+          <span class="res" title="Опыт">${ic("spark", 14)}<b>${this.game.xp || 0}</b></span>
+        </div>
+      </div>
+      ${Object.entries(c.stats).map(([k, v]) => `<div class="statline"><span>${STAT_RU[k]}</span><b>${v} <span class="muted">(${mod(v)})</span></b></div>`).join("")}
+      <h3>${ic("bag", 15)}Инвентарь</h3><div class="listplain">${inv || `<div class="none">пусто</div>`}</div>`}
+      <h3>${ic("users", 15)}Герои истории</h3>
+      <div class="cast">${npcList || `<div class="none">${novel ? "пока никого не встретили" : "НПС появятся в истории сами"}</div>`}</div>
+      ${novel ? "" : `<h3>${ic("star", 15)}Способности</h3><div class="listplain">${abil || `<div class="none">нет</div>`}</div>`}
+      <h3>${ic("scroll", 15)}Квесты</h3>${quests || `<div class="none">пока нет</div>`}`;
+  },
+
+  // карточка знания по клику (имя НПС в тексте или «Герои истории»)
+  async showLore(title) {
+    const e = (this.game.lore || []).find((x) => x.title === title);
+    if (e) await this.dialog({ title: e.title, text: e.content, ok: "Понятно" });
+  },
+
+  async patchSheet(arg) {
+    const [kind, sign] = arg.split(":");
+    const d = parseInt(sign, 10);
+    const body = kind === "hp" ? { hp_delta: d } : { gold_delta: d * 5 };
+    try {
+      this.game.character = await api.req("PATCH", `/api/games/${this.game.id}/character`, body);
+      this.renderSheet();
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  // ================= ход =================
+  async sendAction(text) {
+    if (this.busy) return;
+    const box = $("#action");
+    const action = (text !== undefined ? text : box.value).trim();
+    if (!action) { box.focus(); return; }
+    box.value = "";
+    await this.runTurn(`/api/games/${this.game.id}/turn`, { action }, action);
+  },
+
+  async runTurn(url, body, userText) {
+    this.setBusy(true);
+    speechSynthesis?.cancel?.();
+    const chat = $("#chat");
+    //choices больше не актуальны
+    $$(".choices", chat).forEach((c) => c.remove());
+    if (userText !== undefined) {
+      const el = document.createElement("div");
+      el.className = "msg user";
+      el.innerHTML = `<div class="who"><span>Вы</span></div><div class="body"></div>`;
+      $(".body", el).textContent = userText;
+      chat.appendChild(el);
+    }
+    const bodyEl = document.createElement("div");
+    bodyEl.className = "msg ai";
+    bodyEl.innerHTML = `<div class="who"><span>Мастер</span></div><div class="body"></div>`;
+    const out = $(".body", bodyEl);
+    out.innerHTML = `<span class="typing">Мастер ведёт рассказ</span>`;
+    chat.appendChild(bodyEl);
+    this.scrollChat("smooth");
+
+    let narrative = "";
+    try {
+      const resp = await fetch(url, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body || {}),
+      });
+      if (!resp.ok) {
+        const detail = (await resp.json().catch(() => ({}))).detail;
+        throw new Error(readableError(resp.status, detail));
+      }
+      if (!resp.body) throw new Error("стриминг не поддерживается браузером");
+      narrative = await this.consumeSSE(resp, (event, p) => {
+        if (event === "token") {
+          narrative += p.text;
+          out.textContent = narrative;
+          this.scrollChat();
+        } else if (event === "roll") {
+          this.showDiceWidget(p);
+          const rm = document.createElement("div");
+          rm.className = "msg rollmsg";
+          rm.innerHTML = `<div class="who"><span>Кубики</span></div><div class="body"></div>`;
+          $(".body", rm).textContent = `Проверка: ${p.stat}, сложность ${p.dc} — d20: ${p.die} ${p.mod >= 0 ? "+" : ""}${p.mod} = ${p.total}, ${p.success ? "успех" : "провал"}`;
+          chat.insertBefore(rm, bodyEl);
+          this.scrollChat();
+        } else if (event === "state") {
+          if (p.character) this.game.character = p.character;
+          if (p.quests) this.game.quests = p.quests;
+          if (p.xp !== undefined) this.game.xp = p.xp;
+          if (p.lore) this.game.lore = p.lore;
+          this.updateCtx(p.ctx);
+          this.renderSheet();
+          this.renderLore();
+        } else if (event === "choices") {
+          this._pendingChoices = p.choices;
+        } else if (event === "death") {
+          this._death = p.name;
+        } else if (event === "error") {
+          this.toast(p.detail, "err");
+        }
+      });
+    } catch (e) {
+      this.toast("Ошибка хода: " + e.message, "err");
+      if (!narrative) {
+        out.innerHTML = `<span class="muted">ответ не получен — попробуйте ещё раз</span>`;
+      }
+    }
+    // синхронизация с сервером: индексы сообщений, свайпы, подсветка
+    try { this.game = await api.req("GET", `/api/games/${this.game.id}`); } catch (e) { /* оставим как есть */ }
+    this.rebuildChat();
+    if (narrative && url.endsWith("/turn")) {
+      this.renderChoices(this._pendingChoices || []);
+      this._pendingChoices = null;
+      if (this._death) {
+        this.toast(`${this._death} пал. История окончена.`, "err");
+        this._death = null;
+      }
+      if (this.tts) this.speak(narrative);
+    }
+    this.renderChronicle();
+    this.setBusy(false);
+    this.pinToBottom();
+    this.updateVN();
+    $("#action").focus({ preventScroll: true });
+    if (narrative && this.autoImage) this.genImage("scene", null, true);
+  },
+
+  async consumeSSE(resp, onEvent) {
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "", narrative = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const raw = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        let event = "message", data = "";
+        for (const line of raw.split("\n")) {
+          if (line.startsWith("event: ")) event = line.slice(7).trim();
+          else if (line.startsWith("data: ")) data += line.slice(6);
+        }
+        if (!data) continue;
+        let p;
+        try { p = JSON.parse(data); } catch (e) { continue; }
+        if (event === "token" && p.text) narrative += p.text;
+        onEvent(event, p);
+      }
+    }
+    return narrative;
+  },
+
+  async regenerate() {
+    if (this.busy) return;
+    const last = this.game.messages.at(-1);
+    if (!last || last.role !== "assistant") { this.toast("Последнее сообщение — не мастера", "info"); return; }
+    await this.runTurn(`/api/games/${this.game.id}/regenerate`, {});
+  },
+
+  async continueTurn() {
+    if (this.busy) return;
+    if (!this._canContinue()) { this.toast("Продолжать можно только ответ мастера", "info"); return; }
+    this.setBusy(true);
+    const out = this.renderMsg({ role: "assistant", content: this.game.messages.at(-1).content }, -2);
+    out.classList.add("editing");
+    this.scrollChat("smooth");
+    try {
+      const resp = await fetch(`/api/games/${this.game.id}/continue`, { method: "POST" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const base = out.textContent;
+      await this.consumeSSE(resp, (event, p) => {
+        if (event === "token") {
+          this._contBuf = (this._contBuf || "") + p.text;
+          out.textContent = base + "\n\n" + this._contBuf;
+          this.scrollChat();
+        } else if (event === "state" && p.character) {
+          this.game.character = p.character;
+          this.renderSheet();
+        } else if (event === "error") this.toast(p.detail, "err");
+      });
+    } catch (e) { this.toast("Не удалось продолжить: " + e.message, "err"); }
+    this._contBuf = "";
+    try { this.game = await api.req("GET", `/api/games/${this.game.id}`); } catch (e) { /* оставим как есть */ }
+    this.rebuildChat();
+    this.setBusy(false);
+    this.scrollChat("jump");
+    this.updateVN();
+  },
+
+  showDiceWidget(r) {
+    const w = document.createElement("div");
+    w.className = "dice-widget";
+    w.innerHTML = `<div class="cube ${r.success ? "" : "fail"}">${r.die} ${r.mod >= 0 ? "+" : ""}${r.mod} = ${r.total}</div>
+      <div class="lbl">${this.esc(r.stat)} · сложность ${r.dc} · ${r.success ? "успех" : "провал"}</div>`;
+    $("#chat").appendChild(w);
+  },
+
+  // ---------- заметка / летопись / лор ----------
+  toggleNote() {
+    const ed = $("#note-edit");
+    ed.hidden = !ed.hidden;
+    if (!ed.hidden) $("#authors-note").focus();
+  },
+
+  async saveNote(text) {
+    const t = text.trim();
+    try {
+      await api.req("PUT", `/api/games/${this.game.id}/note`, { text: t });
+      this.game.authors_note = t;
+      $("#note-mark").hidden = !t;
+      this.toast(t ? "Заметка сохранена — мастер её учтёт" : "Заметка очищена", "ok");
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  renderChronicle() {
+    const box = $("#chronicle-box");
+    const text = this.game.chronicle || "";
+    box.textContent = text || "пока пусто — заполнится в долгой партии";
+    box.classList.toggle("empty", !text);
+    const note = $("#authors-note");
+    if (document.activeElement !== note) note.value = this.game.authors_note || "";
+    $("#note-mark").hidden = !(this.game.authors_note || "").trim();
+  },
+
+  renderLore() {
+    this._npcRe = null; this._npcTips = null;  // состав знаний мог измениться
+    const box = $("#lore-list");
+    box.innerHTML = "";
+    (this.game.lore || []).forEach((e, i) => {
+      const el = document.createElement("div");
+      el.className = "loree" + (e.enabled ? "" : " off");
+      el.innerHTML = `
+        <div class="head"><b title="${this.esc(e.title)}">${this.esc(e.title)}</b>
+          <button type="button" title="${e.enabled ? "Выключить" : "Включить"}" aria-label="${e.enabled ? "Выключить запись" : "Включить запись"}" data-onclick="toggleLore" data-arg="${i}">${ic(e.enabled ? "eye" : "eyeOff", 14)}</button>
+          <button type="button" class="danger" title="Удалить" aria-label="Удалить запись" data-onclick="delLore" data-arg="${i}">${ic("trash", 14)}</button>
+        </div>
+        ${(e.keywords || []).length ? `<div class="kw">${this.esc(e.keywords.join(", "))}</div>` : ""}
+        <div class="lc">${this.esc(e.content)}</div>
+        ${e.portrait ? `<img class="npcface" src="/images/${this.game.id}/${e.portrait}" alt="${this.esc(e.title)}" loading="lazy">` : ""}`;
+      $(".npcface", el)?.addEventListener("click", (ev) => { ev.stopPropagation(); this.openLightbox(ev.target.src); });
+      box.appendChild(el);
+    });
+  },
+
+  addLore() {
+    const f = $("#lore-form");
+    f.hidden = !f.hidden;
+    if (!f.hidden) $("#lore-title").focus();
+  },
+
+  async saveLore() {
+    const title = $("#lore-title").value.trim();
+    const keys = $("#lore-keys").value.split(",").map((s) => s.trim()).filter(Boolean);
+    const content = $("#lore-content").value.trim();
+    if (!title || !content) { this.toast("Нужны название и факты", "err"); return; }
+    this._rememberScroll();
+    try {
+      const lore = [...(this.game.lore || []), { title, keywords: keys.length ? keys : [title.toLowerCase()], content, enabled: true }];
+      this.game.lore = await api.req("PUT", `/api/games/${this.game.id}/lore`, { lore });
+      $("#lore-form").reset();
+      $("#lore-form").hidden = true;
+      this.renderLore();
+      this.rebuildChat();
+      this.scrollChat("keep");
+    } catch (err) { this.toast(err.message, "err"); }
+  },
+
+  async toggleLore(i) {
+    this._rememberScroll();
+    try {
+      const lore = (this.game.lore || []).map((x, j) => (j === i ? { ...x, enabled: !x.enabled } : x));
+      this.game.lore = await api.req("PUT", `/api/games/${this.game.id}/lore`, { lore });
+      this.renderLore();
+      this.rebuildChat();
+      this.scrollChat("keep");
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  async delLore(i) {
+    const entry = this.game.lore[i];
+    const ok = await this.dialog({ title: "Удалить запись?", text: entry.title, ok: "Удалить", danger: true });
+    if (!ok) return;
+    this._rememberScroll();
+    try {
+      const lore = (this.game.lore || []).filter((_, j) => j !== i);
+      this.game.lore = await api.req("PUT", `/api/games/${this.game.id}/lore`, { lore });
+      this.renderLore();
+      this.rebuildChat();
+      this.scrollChat("keep");
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  // ---------- контекст / сэмплер / озвучка / VN ----------
+  updateCtx(ctx) {
+    const fill = $("#ctxfill"), label = $("#ctxtext");
+    if (!ctx) { fill.style.width = "0"; label.textContent = "память мастера"; return; }
+    const pct = Math.min(100, Math.round(100 * ctx.used / ctx.max));
+    fill.style.width = pct + "%";
+    fill.className = pct >= 85 ? "crit" : pct >= 60 ? "warn" : "";
+    const k = (n) => (n >= 10000 ? (n / 1000).toFixed(1).replace(".", ",") + " тыс." : n.toLocaleString("ru-RU"));
+    // на узком экране виден только процент (длинная часть скрывается стилями)
+    label.innerHTML = `<span class="ctx-long">память мастера: ${k(ctx.used)} из ${k(ctx.max)} токенов</span> · ${pct}%`;
+  },
+
+  initSampler() {
+    const s = this.game.sampler || {};
+    const tr = $("#temp-range"), pr = $("#topp-range");
+    const show = () => { $("#temp-val").textContent = (+tr.value).toFixed(2); $("#topp-val").textContent = (+pr.value).toFixed(2); };
+    tr.value = s.temperature ?? 0.85; pr.value = s.top_p ?? 0.95;
+    show();
+    tr.oninput = pr.oninput = show;
+    tr.onchange = () => this.putSampler({ temperature: +tr.value });
+    pr.onchange = () => this.putSampler({ top_p: +pr.value });
+  },
+
+  async putSampler(body) {
+    try {
+      this.game.sampler = await api.req("PUT", `/api/games/${this.game.id}/sampler`, body);
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  renderTTS() {
+    const b = $("#btn-tts");
+    b.innerHTML = ic(this.tts ? "volume" : "volumeOff");
+    b.classList.toggle("on", this.tts);
+    b.title = this.tts ? "Озвучка включена — нажмите, чтобы выключить" : "Озвучивать ответы мастера";
+  },
+
+  toggleTTS() {
+    if (!this.tts && !("speechSynthesis" in window)) { this.toast("Браузер не поддерживает синтез речи", "err"); return; }
+    this.tts = !this.tts;
+    LS.set("sf_tts", this.tts ? "1" : "0");
+    if (!this.tts) speechSynthesis.cancel();
+    this.renderTTS();
+    this.toast(this.tts ? "Озвучка мастера включена" : "Озвучка выключена", "info");
+  },
+
+  speak(text) {
+    try {
+      speechSynthesis.cancel();
+      const clean = text.replace(/[*_#>`~]/g, "").slice(0, 4000);
+      const u = new SpeechSynthesisUtterance(clean);
+      const ru = speechSynthesis.getVoices().find((v) => v.lang?.toLowerCase().startsWith("ru"));
+      if (ru) u.voice = ru;
+      u.lang = "ru-RU"; u.rate = 1.02;
+      speechSynthesis.speak(u);
+    } catch (e) { /* синтез недоступен — молча */ }
+  },
+
+  openVN() {
+    const lastAi = [...this.game.messages].reverse().find((m) => m.role === "assistant");
+    if (!lastAi) { this.toast("Мастер ещё ничего не рассказал", "info"); return; }
+    // сначала показать, потом наполнить: updateVN не работает со скрытым оверлеем
+    $("#vn-overlay").hidden = false;
+    this.updateVN();
+  },
+  closeVN() { $("#vn-overlay").hidden = true; },
+
+  updateVN() {
+    const ov = $("#vn-overlay");
+    if (ov.hidden) return;
+    const lastAi = [...this.game.messages].reverse().find((m) => m.role === "assistant");
+    // та же безопасная разметка, что в чате: курсив/списки вместо звёздочек
+    this.renderRich($("#vn-text"), lastAi ? lastAi.content : "");
+    const img = this._lastSceneSrc();
+    $("#vn-bg").style.backgroundImage = img ? `url(${img})` : "linear-gradient(160deg,#151a26,#05060a)";
+    const box = $("#vn-choices");
+    box.innerHTML = "";
+    for (const b of $$(".choices button")) {
+      const nb = document.createElement("button");
+      nb.type = "button";
+      nb.textContent = b.textContent;
+      nb.onclick = () => { this.closeVN(); b.click(); };
+      box.appendChild(nb);
+    }
+  },
+
+  _lastSceneSrc() {
+    const scene = (this.game.images || []).filter((i) => i.mode === "scene").at(-1) || (this.game.images || []).at(-1);
+    return scene ? `/images/${this.game.id}/${scene.file}` : null;
+  },
+
+  // ---------- выборы ----------
+  renderChoices(choices) {
+    $$(".choices").forEach((c) => c.remove());
+    if (!choices || !choices.length) return;
+    const chat = $("#chat");
+    const box = document.createElement("div");
+    box.className = "choices";
+    for (const ch of choices.slice(0, 4)) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = ch;
+      b.onclick = () => { box.remove(); this.sendAction(ch); };
+      box.appendChild(b);
+    }
+    chat.appendChild(box);
+    this.scrollChat("jump");
+    if (!$("#vn-overlay").hidden) this.updateVN();
+  },
+
+  async hintChoices() {
+    if (this.busy) return;
+    this.toast("Мастер придумывает варианты…", "info");
+    try {
+      const r = await api.req("POST", `/api/games/${this.game.id}/choices`);
+      if (r.choices?.length) this.renderChoices(r.choices);
+      else this.toast("Мастер не придумал вариантов", "info");
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  // ---------- кубики ----------
+  async roll(expr) {
+    try {
+      const r = await api.req("POST", `/api/games/${this.game.id}/dice`, { expr });
+      const log = $("#dicelog");
+      const line = document.createElement("div");
+      const m = r.mod ? (r.mod > 0 ? "+" : "") + r.mod : "";
+      line.innerHTML = `<span>${this.esc(r.expr)}: [${r.rolls.join(", ")}]${m}</span><b>= ${r.total}</b>`;
+      log.prepend(line);
+      while (log.children.length > 12) log.lastChild.remove();
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  // ---------- картинки ----------
+  toggleAutoImage(on) {
+    this.autoImage = !!on;
+    LS.set("sf_autoimg", this.autoImage ? "1" : "0");
+  },
+
+  async genImage(mode, promptText, silent) {
+    if (mode !== "portrait" && mode !== "scene" && mode !== "custom") return;
+    // делегирование кликов передаёт (arg, event): событие не строка — промпта нет
+    if (typeof promptText !== "string") promptText = "";
+    if (this.drawing) { this.toast("Художник уже рисует — дождитесь картинки", "info"); return; }
+    if (mode === "custom") {
+      const p = await this.dialog({
+        title: "Что нарисовать?", text: "Можно по-русски — мастер переведёт в промпт.",
+        ok: "Нарисовать", input: { placeholder: "Описание сцены…" },
+      });
+      if (!p || !p.trim()) return;
+      promptText = p.trim();
+    }
+    this.drawing = true;
+    if (!silent) this.toast("Рисую иллюстрацию…", "info");
+    try {
+      const meta = await api.req("POST", `/api/games/${this.game.id}/image`, { mode, prompt: promptText || "" });
+      this.game.images = [...(this.game.images || []), meta];
+      this.renderGallery();
+      if (mode === "portrait") this.renderSheet();
+      else this.updateVN();
+      if (!silent) this.openLightbox(`/images/${this.game.id}/${meta.file}`);
+    } catch (e) { this.toast("Не получилось: " + e.message, "err"); }
+    this.drawing = false;
+  },
+
+  genImageCustom() { return this.genImage("custom"); },
+
+  renderGallery() {
+    const g = $("#gallery");
+    const imgs = (this.game.images || []).filter((i) => i.mode !== "npc").slice(-5).reverse();
+    g.innerHTML = "";
+    imgs.forEach((im, k) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.title = im.prompt || "";
+      if (k === 0) b.classList.add("last");
+      b.innerHTML = `<img src="/images/${this.game.id}/${im.file}" alt="" loading="lazy">` +
+        (im.origin === "external" ? `<span class="gext">API</span>` : "");
+      b.onclick = () => this.openLightbox(b.querySelector("img").src);
+      g.appendChild(b);
+    });
+  },
+
+  openLightbox(src) {
+    $("#lightbox-img").src = src;
+    $("#lightbox").hidden = false;
+  },
+  closeLightbox() {
+    $("#lightbox").hidden = true;
+    $("#lightbox-img").src = "";
+  },
+
+  exportStory() { window.open(`/api/games/${this.game.id}/export`, "_blank"); },
+
+  // ---------- настройки ----------
+  async openSettings() {
+    const m = $("#settings-modal");
+    m.hidden = false;
+    ["server", "llm", "sd"].forEach((k) => { const o = $("#diag-" + k); o.textContent = ""; o.className = "diag-out"; });
+    $("#prov-out").textContent = ""; $("#prov-out").className = "diag-out";
+    $("#imgprov-out").textContent = ""; $("#imgprov-out").className = "diag-out";
+    $("#diag-preview").hidden = true;
+    let s;
+    try { s = await api.req("GET", "/api/settings"); }
+    catch (e) { this.toast(e.message, "err"); s = {}; }
+    this._settings = s;   // applyProvider сверяется: настроена ли внешняя ветка ранее
+    // мастер (текст)
+    const prov = ["local", "external", "hybrid"].includes(s.llm_provider) ? s.llm_provider : "local";
+    this._setRadio("prov", prov);
+    this.provSwitch("text:" + prov, true);
+    $("#set-base-url").value = s.external_base_url || "";
+    $("#set-model").value = s.external_model || "";
+    $("#set-api-key").value = "";
+    $("#set-api-key").type = "password";
+    $("#set-text-primary").value = s.hybrid_text_primary || "external";
+    $("#prov-out").textContent = s.has_api_key ? "ключ уже задан в окружении сервера" : "";
+    // художник (режим)
+    const imgProv = ["local", "external", "hybrid"].includes(s.image_provider) ? s.image_provider : "local";
+    this._setRadio("imgprov", imgProv);
+    this.provSwitch("image:" + imgProv, true);
+    $("#set-img-base-url").value = s.image_ext_base_url || "";
+    $("#set-img-model").value = s.image_ext_model || "";
+    $("#set-img-size").value = s.image_ext_size || "1024x1024";
+    $("#set-img-key").value = "";
+    $("#set-img-key").type = "password";
+    $("#set-img-primary").value = s.hybrid_image_primary || "external";
+    $("#imgprov-out").textContent = s.has_image_key ? "ключ уже задан в окружении сервера" : "";
+    // художник (локальная модель)
+    const styleSel = $("#set-image-style");
+    styleSel.value = [...styleSel.options].some((o) => o.value === s.image_style) ? s.image_style : "zimage";
+    const sizeVal = `${s.image_width}x${s.image_height}`;
+    const sizeSel = $("#set-image-size");
+    sizeSel.value = [...sizeSel.options].some((o) => o.value === sizeVal) ? sizeVal : "1024x1024";
+    $("#set-npc").checked = !!s.auto_npc_portraits;
+    $("#set-temp").value = s.llm_temperature ?? 0.85;
+    $("#set-autoscroll").checked = this.autoScroll;
+    nextFrame(() => $(".modal-head .icon-btn", m).focus());
+  },
+  closeSettings() { $("#settings-modal").hidden = true; },
+
+  _setRadio(name, val) {
+    $$(`input[name=${name}]`).forEach((r) => { r.checked = r.value === val; });
+  },
+
+  // вернуть радио режимов к фактическому состоянию сервера
+  _syncProv(s) {
+    const prov = ["local", "external", "hybrid"].includes(s.llm_provider) ? s.llm_provider : "local";
+    const img = ["local", "external", "hybrid"].includes(s.image_provider) ? s.image_provider : "local";
+    this._setRadio("prov", prov); this.provSwitch("text:" + prov, true);
+    this._setRadio("imgprov", img); this.provSwitch("image:" + img, true);
+  },
+
+  // arg: "text:local|external|hybrid" | "image:..."
+  provSwitch(arg, silent) {
+    const [kind, prov] = String(arg || "").split(":");
+    const ext = prov === "external" || prov === "hybrid";
+    if (kind === "image") {
+      $("#img-external").hidden = !ext;
+      $("#img-hybrid").hidden = prov !== "hybrid";
+    } else {
+      $("#prov-external").hidden = !ext;
+      $("#prov-text-hybrid").hidden = prov !== "hybrid";
+    }
+    if (!silent && prov === "external") {
+      const field = kind === "image" ? $("#set-img-base-url") : $("#set-base-url");
+      if (!field.value) field.focus();
+    }
+  },
+
+  // arg: "text" | "image" — применить режим соответствующего движка
+  async applyProvider(arg) {
+    const kind = arg === "image" ? "image" : "text";
+    const out = kind === "image" ? $("#imgprov-out") : $("#prov-out");
+    const radioName = kind === "image" ? "imgprov" : "prov";
+    const prov = $(`input[name=${radioName}]:checked`)?.value || "local";
+    const body = { provider: prov };
+    // id полей: у мастера ключ — set-api-key, у художника — set-img-key
+    const getField = (id) => $(
+      kind === "image" ? "#set-img-" + id : (id === "key" ? "#set-api-key" : "#set-" + id));
+
+    if (prov === "external" || prov === "hybrid") {
+      body.base_url = getField("base-url").value.trim();
+      body.model = getField("model").value.trim();
+      const key = getField("key").value.trim();
+      if (key) body.api_key = key;
+      // для hybrid поля могут остаться пустыми, если внешняя ветка настроена ранее
+      const previously = kind === "image"
+        ? (this._settings?.image_ext_base_url && this._settings?.image_ext_model)
+        : (this._settings?.external_base_url && this._settings?.external_model);
+      if ((!body.base_url || !body.model) && !previously) {
+        out.textContent = "укажите Base URL и модель"; out.className = "diag-out err";
+        getField("base-url").focus();
+        return;
+      }
+      if (prov === "hybrid") {
+        body.hybrid_primary = $(kind === "image" ? "#set-img-primary" : "#set-text-primary").value;
+      }
+      if (kind === "image") {
+        body.size = getField("size").value.trim() || "1024x1024";
+        if (!/^\d{2,4}x\d{2,4}$/.test(body.size)) {
+          out.textContent = "размер — в формате ШxВ, например 1024x1024"; out.className = "diag-out err";
+          getField("size").focus();
+          return;
+        }
+      }
+    }
+
+    out.textContent = "проверяю…"; out.className = "diag-out";
+    const btn = [...$$("#settings-modal .btn-row button.primary")]
+      .find((b) => b.dataset.arg === kind);
+    if (btn) btn.disabled = true;
+    let r = null;
+    try {
+      r = await api.req("PUT", kind === "image" ? "/api/settings/image" : "/api/settings/llm", body);
+    } catch (e) {
+      out.textContent = e.message; out.className = "diag-out err";
+      // сервер сохранил прежний режим — возвращаем радио к реальности
+      const s = await api.req("GET", "/api/settings").catch(() => null);
+      if (s) { this._settings = s; this._syncProv(s); }
+    }
+    if (btn) btn.disabled = false;
+    if (!r) return;
+    // синхронизируем переключатели с реальным состоянием сервера
+    const s = await api.req("GET", "/api/settings").catch(() => null);
+    if (s) { this._settings = s; this._syncProv(s); }
+    const ru = { local: "локально", external: "внешний API", hybrid: "смешанный" };
+    if (r.applied) {
+      let text = ru[r.provider] || r.provider;
+      if (r.provider === "hybrid" && (r.chain || []).length === 2) {
+        const names = { local: "локальная", external: "внешняя" };
+        text += `: сначала ${names[r.chain[0]] || r.chain[0]}, запас — ${names[r.chain[1]] || r.chain[1]}`;
+      }
+      out.textContent = text;
+      out.className = "diag-out ok";
+      getField("key").value = "";
+    } else {
+      out.textContent = "не переключено: " + (r.error || "нет ответа") + " — прежний режим сохранён";
+      out.className = "diag-out err";
+    }
+  },
+
+  async diag(kind) {
+    const out = $("#diag-" + kind);
+    const prev = $("#diag-preview");
+    out.className = "diag-out";
+    const set = (ok, text) => { out.textContent = text; out.className = "diag-out " + (ok ? "ok" : "err"); };
+    const ru = (p) => p === "local" ? "локальная" : (p === "external" ? "внешняя" : "неизвестно");
+    if (kind === "server") {
+      out.textContent = "проверяю…";
+      try {
+        const r = await api.req("GET", "/api/status");
+        if (r.ok) set(true, `KoboldCpp (движок) на связи`);
+        else set(false, r.error || "нет связи — запущен ли start_game.bat?");
+      } catch (e) { set(false, e.message); }
+    } else if (kind === "llm") {
+      out.textContent = "генерирую пробный ответ…";
+      try {
+        const r = await api.req("POST", "/api/diag/llm");
+        if (r.ok) set(true, `«${r.reply}» · ответила ${ru(r.answered_by)} · ${r.seconds} с`);
+        else set(false, r.error || "нет ответа");
+      } catch (e) { set(false, e.message); }
+    } else if (kind === "sd") {
+      out.textContent = "проверяю ветки художника…";
+      prev.hidden = true;
+      try {
+        const r = await api.req("POST", "/api/diag/sd");
+        const legs = (r.legs || []).map((l) => l.ok
+          ? `${ru(l.provider)}: ok${l.note ? " (" + l.note + ")" : ""}`
+          : `${ru(l.provider)}: ${l.error || "сбой"}`);
+        set(r.ok, legs.join(" · ") + ` · ${r.seconds} с`);
+        if (r.preview) { prev.src = r.preview; prev.hidden = false; }
+      } catch (e) { set(false, e.message); }
+    }
+  },
+
+  async saveSettings() {
+    const [w, h] = $("#set-image-size").value.split("x").map(Number);
+    // выбор режима провайдера применяется отдельной кнопкой — предупредим, если его забудут
+    const pending = [];
+    const prov = $("input[name=prov]:checked")?.value;
+    const imgProv = $("input[name=imgprov]:checked")?.value;
+    if (prov && this._settings && prov !== this._settings.llm_provider) pending.push("мастера");
+    if (imgProv && this._settings && imgProv !== this._settings.image_provider) pending.push("художника");
+    try {
+      await api.req("PUT", "/api/settings", {
+        image_style: $("#set-image-style").value, image_width: w, image_height: h,
+        llm_temperature: parseFloat($("#set-temp").value) || 0.85,
+      });
+      await api.req("PUT", "/api/settings/flags", { auto_npc_portraits: $("#set-npc").checked });
+      this.autoScroll = $("#set-autoscroll").checked;
+      LS.set("sf_autoscroll", this.autoScroll ? "1" : "0");
+      this.toast(pending.length
+        ? `Сохранено; режим ${pending.join(" и ")} не применён — кнопка «Применить и проверить»`
+        : "Настройки сохранены", pending.length ? "info" : "ok");
+      this.closeSettings();
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  resetBrowserSettings() {
+    const ok = this.dialog({ title: "Сбросить настройки браузера?", text: "Озвучка, авто-арт и прокрутка вернутся к значениям по умолчанию.", ok: "Сбросить", danger: true });
+    return ok.then((yes) => {
+      if (!yes) return;
+      const keep = LS.get("sf_autoscroll", null);
+      localStorage.clear();
+      this.autoImage = false; this.tts = false; this.autoScroll = true;
+      this.renderTTS();
+      $("#auto-image").checked = false;
+      $("#set-autoscroll").checked = true;
+      this.toast("Настройки браузера сброшены", "ok");
+    });
+  },
+};
+
+// ================= делегирование событий =================
+function argOf(el) {
+  const a = el.dataset.arg;
+  return a === undefined || a === "" ? undefined : a;
+}
+// Цель события — не всегда элемент (фокус на body/window, синтетические события):
+// closest() есть только у Element, иначе было Uncaught TypeError.
+function closestTo(target, selector) {
+  return target && typeof target.closest === "function" ? target.closest(selector) : null;
+}
+document.addEventListener("click", (e) => {
+  const el = closestTo(e.target, "[data-onclick]");
+  if (!el || el.disabled) return;
+  const fn = ui[el.dataset.onclick];
+  if (typeof fn !== "function") { console.warn("нет обработчика", el.dataset.onclick); return; }
+  if (el.tagName === "BUTTON" || el.getAttribute("role") === "button") e.preventDefault();
+  fn.call(ui, argOf(el), e);
+});
+document.addEventListener("change", (e) => {
+  const el = closestTo(e.target, "[data-onchange]");
+  if (!el) return;
+  const fn = ui[el.dataset.onchange];
+  if (typeof fn !== "function") return;
+  const a = argOf(el);
+  fn.call(ui, a === undefined ? (el.type === "checkbox" ? el.checked : el.value) : a);
+});
+document.addEventListener("keydown", (e) => {
+  const el = closestTo(e.target, "[role=button][tabindex]");
+  if (el && (e.key === "Enter" || e.key === " ")) {
+    const act = el.dataset.onclick;
+    if (act && typeof ui[act] === "function") { e.preventDefault(); ui[act].call(ui, argOf(el), e); }
+  }
+});
+$("#lore-form").addEventListener("submit", (e) => { e.preventDefault(); if (ui.game) ui.saveLore(); });
+
+// поле ввода: Enter — отправить, Shift+Enter — перенос; автоподбор высоты
+const actionBox = $("#action");
+function fitAction() {
+  actionBox.style.height = "auto";
+  actionBox.style.height = Math.min(180, actionBox.scrollHeight + 2) + "px";
+}
+actionBox.addEventListener("input", fitAction);
+actionBox.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); ui.sendAction(); }
+});
+
+// заметка мастеру: Enter/Ctrl+S — сохранить, Esc — закрыть
+const noteBox = $("#authors-note");
+const commitNote = () => ui.game && ui.saveNote(noteBox.value);
+noteBox.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s")) { e.preventDefault(); commitNote(); }
+  if (e.key === "Escape") { e.preventDefault(); commitNote(); $("#note-edit").hidden = true; $("#action").focus(); }
+});
+noteBox.addEventListener("blur", () => { if (ui.game && noteBox.value.trim() !== (ui.game.authors_note || "").trim()) commitNote(); });
+
+// показать/скрыть API-ключ
+$("#btn-key-eye").addEventListener("click", () => {
+  const k = $("#set-api-key");
+  k.type = k.type === "password" ? "text" : "password";
+});
+$("#btn-img-key-eye").addEventListener("click", () => {
+  const k = $("#set-img-key");
+  k.type = k.type === "password" ? "text" : "password";
+});
+
+// Esc закрывает верхний слой
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (!$("#lightbox").hidden) { ui.closeLightbox(); return; }
+  if (!$("#vn-overlay").hidden) { ui.closeVN(); return; }
+  if (!$("#settings-modal").hidden) { ui.closeSettings(); return; }
+});
+
+// клики по именам НПС в тексте — показать карточку знания (тот же путь, что и в «Героях истории»)
+$("#chat").addEventListener("click", (e) => {
+  const s = e.target.closest(".npc");
+  if (!s || !s.dataset.lore || !ui.game || ui.busy) return;
+  ui.showLore(s.dataset.lore);
+});
+
+renderStaticIcons();
+$(".logo").innerHTML = ic("scroll", 58);
+
+// При загрузке возвращаемся в последнюю открытую партию (F5 не выбрасывает в меню).
+// Партия могла быть удалена с другого устройства/вкладки — тогда тихо показываем меню.
+(async () => {
+  const lastId = LS.get("sf_last_game", null);
+  if (lastId) {
+    try {
+      await api.req("GET", `/api/games/${lastId}`);   // существует ли ещё
+      await ui.openGame(lastId);
+      return;
+    } catch (e) {
+      LS.del("sf_last_game");                          // партии больше нет — забыть
+    }
+  }
+  ui.showMenu();
+})();

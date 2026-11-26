@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+
+# Локальные данные игры
+saves/
+backups/
+config.json
+
+# Тяжёлые локальные ассеты движка (~40 ГБ)
+stack/models/
+stack/koboldcpp.exe
+
+# Состояние инструментов разработки
+.zcode/

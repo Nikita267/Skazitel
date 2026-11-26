@@ -1,0 +1,89 @@
+"""Конфигурация приложения. При первом запуске создаётся config.json рядом с проектом.
+
+Бэкенд инференса — KoboldCpp (порт 5001): текст через OpenAI-совместимый /v1,
+картинки через A1111-совместимый /sdapi/v1. Подойдётся и Ollama (:11434/v1) для текста.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = PROJECT_ROOT / "config.json"
+
+
+@dataclass
+class Config:
+    # --- Инференс (KoboldCpp) ---
+    llm_base_url: str = "http://127.0.0.1:5001/v1"      # OpenAI-совместимый API
+    sd_base_url: str = "http://127.0.0.1:5001"          # A1111-совместимый /sdapi/v1
+    llm_model: str = "qwen3-30b-a3b-q4_k_m"  # информативное поле
+    llm_temperature: float = 0.85
+    llm_max_context: int = 16384
+
+    # --- Провайдеры генерации: local | external | hybrid ---
+    # local    — только локальный KoboldCpp (токены не нужны)
+    # external — только внешний OpenAI-совместимый API
+    # hybrid   — сначала приоритетный, при сбое (нет ответа, ошибка, цензура у
+    #            картинок) запрос автоматически уходит второму
+    # Ключи хранятся ТОЛЬКО в памяти процесса (из UI) или в переменных окружения;
+    # в config.json их нет.
+    llm_provider: str = "local"              # текст («мастер»)
+    hybrid_text_primary: str = "external"    # кто первый в hybrid: local | external
+    external_base_url: str = ""              # напр. "https://api.openai.com/v1"
+    external_model: str = ""                 # напр. "gpt-4o-mini"
+    api_key_env: str = "SKAZITEL_LLM_KEY"
+    external_text_timeout: float = 180.0     # сек: дольше — считаем сбоем и делаем фолбэк
+
+    image_provider: str = "local"            # картинки («художник»)
+    hybrid_image_primary: str = "external"   # кто первый в hybrid
+    image_ext_base_url: str = ""             # OpenAI-совместимый /images/generations
+    image_ext_model: str = ""                # напр. "gpt-image-1", "dall-e-3"
+    image_ext_size: str = "1024x1024"        # размер у внешнего API
+    image_ext_key_env: str = "SKAZITEL_IMG_KEY"
+    external_image_timeout: float = 240.0
+
+    # --- Картинки: авто-портреты новых НПС ---
+    auto_npc_portraits: bool = True
+
+    # --- Изображения: стиль = параметры под загруженную в KC SD-модель ---
+    # zimage | qwen | pony (должен совпадать с конфигом run_kobold.bat)
+    image_style: str = "zimage"
+    image_width: int = 1024
+    image_height: int = 1024
+
+    # --- Сервер приложения ---
+    host: str = "127.0.0.1"
+    port: int = 8431
+
+    # --- Пути ---
+    saves_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "saves")
+
+    def __post_init__(self) -> None:
+        self.saves_dir.mkdir(parents=True, exist_ok=True)
+
+
+def load_config() -> Config:
+    cfg = Config()
+    if CONFIG_PATH.exists():
+        try:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            for key, value in data.items():
+                if hasattr(cfg, key):
+                    if key.endswith("_dir"):
+                        setattr(cfg, key, Path(value))
+                    else:
+                        setattr(cfg, key, value)
+        except Exception as exc:  # повреждённый конфиг — используем дефолты
+            print(f"[config] не удалось прочитать {CONFIG_PATH}: {exc}")
+    cfg.__post_init__()
+    return cfg
+
+
+def save_config(cfg: Config) -> None:
+    data = {k: (str(v) if isinstance(v, Path) else v) for k, v in asdict(cfg).items()}
+    CONFIG_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+config = load_config()
