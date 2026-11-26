@@ -97,8 +97,11 @@ const ui = {
   game: null,
   settingsList: null,
   modesList: null,
+  templatesList: null,
   selectedSetting: "dark_fantasy",
   selectedMode: "classic",
+  selectedTemplate: "",
+  gameFilter: LS.get("sf_gfilter", "all"),
   busy: false,
   drawing: false,
   pendingGameId: null,
@@ -124,7 +127,8 @@ const ui = {
     $("#custom-desc").value = "";
     this.selectedSetting = "dark_fantasy";
     this.selectedMode = "classic";
-    await Promise.all([this.renderSettings(), this.renderModes()]);
+    this.selectedTemplate = "";
+    await Promise.all([this.renderSettings(), this.renderModes(), this.renderTemplates()]);
   },
 
   toast(text, kind) {
@@ -186,38 +190,93 @@ const ui = {
   },
 
   // ================= меню =================
+  setGameFilter(arg) {
+    this.gameFilter = arg;
+    LS.set("sf_gfilter", arg);
+    this.renderGameList();
+  },
+
+  _syncGameTabs() {
+    $$("#game-tabs button").forEach((b) => {
+      const on = b.dataset.arg === this.gameFilter;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", on);
+    });
+  },
+
   async renderGameList() {
     const box = $("#game-list");
+    this._syncGameTabs();
     let games;
     try { games = await api.req("GET", "/api/games"); }
     catch (e) { box.innerHTML = ""; this.toast(e.message, "err"); return; }
+    const f = this.gameFilter;
+    if (f === "active") games = games.filter((g) => g.status !== "finished");
+    else if (f === "finished") games = games.filter((g) => g.status === "finished");
+    else if (f === "fav") games = games.filter((g) => g.favorite);
     box.innerHTML = "";
     if (!games.length) {
-      box.innerHTML = `<div class="empty-note">Партий пока нет — начните первую.</div>`;
+      const hints = { active: "Нет партий в игре.", finished: "Завершённых партий пока нет.",
+                      fav: "В избранном пусто — отметьте партию звёздочкой." };
+      box.innerHTML = `<div class="empty-note">${hints[f] || "Партий пока нет — начните первую."}</div>`;
       return;
     }
     for (const g of games) {
       const meta = MODE_META[g.mode] || MODE_META.classic;
-      // карточка — div role=button; внутри настоящая кнопка удаления (вкладывать button в button нельзя)
+      // карточка — div role=button; внутри настоящие кнопки (вкладывать button в button нельзя)
       const el = document.createElement("div");
       el.className = "game-card";
       el.setAttribute("role", "button");
       el.tabIndex = 0;
       el.setAttribute("aria-label", `Открыть партию: ${g.title}, ${g.setting}, ${g.character ? "герой " + g.character : "герой не создан"}`);
       el.innerHTML = `
-        <div class="t">${this.esc(g.title)}</div>
+        <div class="t">${this.esc(g.title)}${g.status === "finished" ? ` <span class="badge fin">завершена</span>` : ""}</div>
         <div class="m">${ic(meta.icon, 14)}${this.esc(g.setting)} <span class="badge">${meta.name}</span></div>
         <div class="m">${g.character ? "Герой: " + this.esc(g.character) : "<em>герой не создан</em>"} · ${g.messages} ${fmt.plural(g.messages, "ход", "хода", "ходов")}</div>
         <div class="m">${ic("clock", 13)}${fmt.date(g.updated_at)}</div>
+        <button type="button" class="fav" title="${g.favorite ? "Убрать из избранного" : "В избранное"}" aria-label="${g.favorite ? "Убрать из избранного" : "Добавить в избранное"}" aria-pressed="${g.favorite}">${ic("star", 14)}</button>
         <button type="button" class="del" title="Удалить партию" aria-label="Удалить партию">${ic("close", 14)}</button>`;
-      el.onclick = (e) => { if (!e.target.closest(".del")) this.openGame(g.id); };
+      el.onclick = (e) => { if (!e.target.closest(".del") && !e.target.closest(".fav")) this.openGame(g.id); };
       el.onkeydown = (e) => {
-        if (e.target !== el) return; // Enter на кнопке удаления — её own-обработчик
+        if (e.target !== el) return; // Enter на кнопках — их own-обработчики
         if (e.key === "Enter" || e.key === " ") { e.preventDefault(); this.openGame(g.id); }
       };
       $(".del", el).onclick = (e) => { e.stopPropagation(); this.deleteGame(g); };
+      $(".fav", el).onclick = (e) => { e.stopPropagation(); this.toggleFavorite(g); };
       box.appendChild(el);
     }
+  },
+
+  async toggleFavorite(g) {
+    try {
+      const r = await api.req("PUT", `/api/games/${g.id}/favorite`, { favorite: !g.favorite });
+      g.favorite = r.favorite;
+      await this.renderGameList();
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  async toggleFinish() {
+    const g = this.game;
+    if (!g) return;
+    const finished = (g.status || "active") === "finished";
+    try {
+      const r = await api.req("PUT", `/api/games/${g.id}/finish`, { finished: !finished });
+      g.status = r.status;
+      this._syncFinishBtn();
+      this._achvToasts(r.achievements || []);
+      this.toast(finished ? "Партия снова в игре" : "Партия завершена — она в списке «Завершённые»", "ok");
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  _syncFinishBtn() {
+    const btn = $("#btn-finish");
+    if (!btn || !this.game) return;
+    const finished = (this.game.status || "active") === "finished";
+    btn.innerHTML = ic(finished ? "refresh" : "flag") + (finished ? "Вернуть в игру" : "Завершить партию");
+  },
+
+  _achvToasts(list) {
+    for (const a of list || []) this.toast(`Достижение: «${a.title}» — ${a.desc}`, "ok");
   },
 
   async deleteGame(g) {
@@ -264,8 +323,43 @@ const ui = {
     this._renderCards("#setting-grid", this.settingsList, this.selectedSetting, (key) => {
       this.selectedSetting = key;
       $("#custom-desc-row").hidden = key !== "custom";
+      if (this.selectedTemplate) {  // выбрали свой мир — шаблон больше не нужен
+        this.selectedTemplate = "";
+        this.renderTemplates();
+      }
     }, SETTING_ICONS);
     $("#custom-desc-row").hidden = this.selectedSetting !== "custom";
+  },
+
+  async renderTemplates() {
+    const grid = $("#template-grid");
+    if (!grid) return;
+    if (!this.templatesList) {
+      try { this.templatesList = await api.req("GET", "/api/templates"); }
+      catch (e) { this.toast(e.message, "err"); return; }
+    }
+    grid.innerHTML = "";
+    for (const t of this.templatesList) {
+      const el = document.createElement("div");
+      el.className = "setting-card";
+      el.setAttribute("role", "radio");
+      el.tabIndex = 0;
+      el.setAttribute("aria-checked", t.id === this.selectedTemplate);
+      const meta = MODE_META[t.mode] || MODE_META.classic;
+      el.innerHTML = `<div class="icn">${ic(meta.icon, 24)}</div>
+        <div class="n">${this.esc(t.title)} <span class="badge">${meta.name}</span></div>
+        <div class="d">${this.esc(t.description)}</div>`;
+      const pick = () => {
+        this.selectedTemplate = t.id;
+        this.selectedMode = t.mode;
+        $$(".setting-card", grid).forEach((c) => c.setAttribute("aria-checked", "false"));
+        el.setAttribute("aria-checked", "true");
+        this.renderModes();
+      };
+      el.onclick = pick;
+      el.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(); } };
+      grid.appendChild(el);
+    }
   },
 
   async renderModes() {
@@ -279,7 +373,7 @@ const ui = {
 
   async createGame() {
     const custom = $("#custom-desc").value.trim();
-    if (this.selectedSetting === "custom" && custom.length < 10) {
+    if (!this.selectedTemplate && this.selectedSetting === "custom" && custom.length < 10) {
       this.toast("Опишите свой мир хотя бы парой фраз", "err");
       $("#custom-desc").focus();
       return;
@@ -288,10 +382,11 @@ const ui = {
     try {
       game = await api.req("POST", "/api/games", {
         title: $("#game-title").value.trim(),
-        setting_key: this.selectedSetting,
-        custom_desc: custom,
+        setting_key: this.selectedTemplate ? "custom" : this.selectedSetting,
+        custom_desc: this.selectedTemplate ? "" : custom,
         mode: this.selectedMode,
         length: $("#length-sel").value,
+        template_id: this.selectedTemplate,
       });
     } catch (e) { this.toast(e.message, "err"); return; }
     LS.set("sf_last_game", game.id);   // F5 во время создания героя вернёт сюда
@@ -383,6 +478,51 @@ const ui = {
   },
 
   exportCard() { window.open(`/api/games/${this.game.id}/export/card`, "_blank"); },
+
+  // ---------- достижения (глобальные вехи по всем партиям) ----------
+  async openAchievements() {
+    let data;
+    try { data = await api.req("GET", "/api/achievements"); }
+    catch (e) { this.toast(e.message, "err"); return; }
+    const grid = $("#achv-grid");
+    grid.innerHTML = "";
+    for (const a of data.achievements) {
+      const el = document.createElement("div");
+      el.className = "achv";
+      if (!a.unlocked) el.classList.add("locked");
+      const pct = Math.min(100, Math.round(100 * (a.progress || 0) / a.goal));
+      el.innerHTML = `
+        <div class="a-ic">${ic(a.unlocked ? a.icon : "lock", 20)}</div>
+        <div class="a-t">${this.esc(a.title)}</div>
+        <div class="a-d">${this.esc(a.desc)}</div>
+        <div class="a-bar" title="${a.progress || 0} из ${a.goal}"><i style="width:${pct}%"></i></div>`;
+      grid.appendChild(el);
+    }
+    $("#achv-modal").hidden = false;
+  },
+
+  closeAchv() { $("#achv-modal").hidden = true; },
+
+  // ---------- генератор находок (идеи предметов от мастера) ----------
+  async genLoot() {
+    if (this.busy) return;
+    this.setBusy(true);
+    try {
+      const loot = await api.req("POST", `/api/games/${this.game.id}/loot`, { hint: "" });
+      if (!loot.items?.length) { this.toast("Генератор не придумал ни одной находки", "info"); return; }
+      const lines = loot.items.map((i) => `— ${i.name} (${i.rarity}): ${i.note}`);
+      const text = `Мешок находок по мотивам мира «${this.game.setting.name}»:\n\n${lines.join("\n")}\n\nЗолото в тайнике: ${loot.gold} (прибавьте кнопкой «+» у золота)`;
+      const ok = await this.dialog({ title: "Генератор находок", text, ok: "Всё в инвентарь" });
+      if (ok) {
+        const items = [...(this.game.character?.inventory || []), ...loot.items.map((i) => i.name)];
+        const r = await api.req("PUT", `/api/games/${this.game.id}/inventory`, { items });
+        this.game.character.inventory = r.items;
+        this.renderSheet();
+        this.toast("Находки в инвентаре — решайте, что оставить", "ok");
+      }
+    } catch (e) { this.toast(e.message, "err"); }
+    finally { this.setBusy(false); }
+  },
 
   async cancelChar() {
     // отменяем отложенный автозапуск партии (превью героя ещё не сменилось экраном)
@@ -501,6 +641,7 @@ const ui = {
     this.initSampler();
     this.updateCtx(this.game.ctx);
     this.renderTTS();
+    this._syncFinishBtn();
     this.setBusy(false);
     $("#action").value = "";
     fitAction();
@@ -568,9 +709,13 @@ const ui = {
     const chat = $("#chat");
     const el = document.createElement("div");
     const isIntro = idx < 0;
-    el.className = "msg " + (isIntro ? "system" : m.role === "user" ? "user" : m.role === "assistant" ? "ai" : "rollmsg");
+    el.className = "msg " + (isIntro ? "system" : m.role === "user" ? "user" : m.role === "assistant" ? "ai" : m.role === "companion" ? "comp" : "rollmsg");
     el.dataset.idx = idx;
-    const who = isIntro ? "Сказитель" : m.role === "user" ? "Вы" : m.role === "assistant" ? "Мастер" : "Кубики";
+    const who = isIntro ? "Сказитель"
+      : m.role === "user" ? "Вы"
+      : m.role === "assistant" ? "Мастер"
+      : m.role === "companion" ? (m.name || this.game?.companion?.name || "Спутник")
+      : "Кубики";
     const lastAi = this.game.messages.map((x) => x.role).lastIndexOf("assistant");
     const tools = isIntro ? "" : `
       <div class="msgtools">
@@ -848,6 +993,17 @@ const ui = {
       </div>
       <div class="name">${this.esc(c.name)}</div>
       <div class="sub">${this.esc(c.race)}${c.race && c.class ? " · " : ""}${this.esc(c.class)}${novel ? "" : ` <span class="lvl" title="Уровень героя">${ic("crown", 11)} ур. ${lvl}</span>`}</div>
+      ${this.game.companion
+        ? `<div class="compcard" title="Спутник рядом с героем — мастер отыгрывает его сам">
+            <span class="cc-icn">${ic("userPlus", 18)}</span>
+            <span class="cc-main"><b>${this.esc(this.game.companion.name)}</b>
+              <span class="cc-sub">${this.esc(this.game.companion.personality || this.game.companion.appearance || "идёт рядом с героем")}</span></span>
+            <span class="cc-btns">
+              <button type="button" class="qbtn" title="Изменить спутника" aria-label="Изменить спутника" data-onclick="editComp">${ic("pencil", 12)}</button>
+              <button type="button" class="qbtn" title="Попрощаться" aria-label="Попрощаться со спутником" data-onclick="removeComp">${ic("trash", 12)}</button>
+            </span>
+          </div>`
+        : `<button type="button" class="mini" data-onclick="editComp">${ic("userPlus", 12)}Позвать спутника</button>`}
       ${novel ? "" : `
       <div class="hpwrap">
         <div class="hpbar"><i class="${hpPct <= 30 ? "low" : ""}" style="width:${hpPct}%"></i></div>
@@ -952,6 +1108,46 @@ const ui = {
     if (e) await this.dialog({ title: e.title, text: e.content, ok: "Понятно" });
   },
 
+  // ---------- спутник героя (нейро-игрок: мастер отыгрывает сам) ----------
+  editComp() {
+    const c = this.game?.companion;
+    $("#comp-name").value = c?.name || "";
+    $("#comp-appearance").value = c?.appearance || "";
+    $("#comp-personality").value = c?.personality || "";
+    $("#comp-modal").hidden = false;
+    nextFrame(() => $("#comp-name").focus());
+  },
+
+  closeComp() { $("#comp-modal").hidden = true; },
+
+  async saveComp() {
+    const companion = {
+      name: $("#comp-name").value.trim(),
+      appearance: $("#comp-appearance").value.trim(),
+      personality: $("#comp-personality").value.trim(),
+    };
+    if (companion.name.length < 2) { this.toast("У спутника должно быть имя", "err"); $("#comp-name").focus(); return; }
+    try {
+      const r = await api.req("PUT", `/api/games/${this.game.id}/companion`, { companion });
+      this.game.companion = r.companion;
+      this.closeComp();
+      this.renderSheet();
+      this.toast(`«${companion.name}» идёт с героем`, "ok");
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  async removeComp() {
+    const c = this.game?.companion;
+    if (!c) return;
+    const ok = await this.dialog({ title: "Попрощаться со спутником?", text: `«${c.name}» уйдёт из партии — история останется, новых реплик не будет.`, ok: "Попрощаться", danger: true });
+    if (!ok) return;
+    try {
+      const r = await api.req("PUT", `/api/games/${this.game.id}/companion`, { companion: null });
+      this.game.companion = r.companion;
+      this.renderSheet();
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
   async patchSheet(arg) {
     const [kind, sign] = arg.split(":");
     const d = parseInt(sign, 10);
@@ -1031,6 +1227,17 @@ const ui = {
           this._leveled = p.level;
         } else if (event === "death") {
           this._death = p.name;
+        } else if (event === "companion") {
+          // действие спутника — отдельным сообщением перед рассказом мастера
+          const cm = document.createElement("div");
+          cm.className = "msg comp";
+          cm.innerHTML = `<div class="who"><span>${this.esc(p.name)}</span></div><div class="body"></div>`;
+          $(".body", cm).textContent = p.action;
+          chat.insertBefore(cm, bodyEl);
+          this.scrollChat();
+        } else if (event === "achievement") {
+          this._achvQueue = this._achvQueue || [];
+          this._achvQueue.push(p);
         } else if (event === "error") {
           this.toast(p.detail, "err");
         }
@@ -1044,7 +1251,7 @@ const ui = {
     // синхронизация с сервером: индексы сообщений, свайпы, подсветка
     try { this.game = await api.req("GET", `/api/games/${this.game.id}`); } catch (e) { /* оставим как есть */ }
     this.rebuildChat();
-    // смерть/уровень показываем для любого завершённого ответа (в т.ч. свайпов)
+    // смерть/уровень/достижения показываем для любого завершённого ответа (в т.ч. свайпов)
     if (narrative) {
       if (this._death) {
         this.toast(`${this._death} пал. История окончена.`, "err");
@@ -1055,6 +1262,8 @@ const ui = {
         this._leveled = null;
       }
     }
+    this._achvToasts(this._achvQueue || []);
+    this._achvQueue = [];
     if (narrative && url.endsWith("/turn")) {
       this.renderChoices(this._pendingChoices || []);
       this._pendingChoices = null;

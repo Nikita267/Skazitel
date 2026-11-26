@@ -564,6 +564,154 @@ try:
     finally:
         main_mod.llm.chat_stream, main_mod.decide_check, main_mod.extract_state, main_mod.generate_choices = saved
 
+    # ---------- T18. готовые миры (шаблоны партий) ----------
+    print("T18 готовые миры")
+    r = client.get("/api/templates")
+    tlist = r.json()
+    check("шаблоны отдаются списком с полями",
+          r.status_code == 200 and len(tlist) >= 5
+          and all(("id" in t and "title" in t and "mode" in t and "lore_count" in t) for t in tlist),
+          str(tlist)[:160])
+    r = client.post("/api/games", json={"template_id": "last_light"})
+    j = r.json()
+    check("партия из шаблона: сеттинг и лор применены",
+          r.status_code == 200 and j["setting"]["name"] == "Последний свет"
+          and len(j.get("lore", [])) >= 3, str(j.get("setting"))[:120])
+    check("название партии по умолчанию — имя мира", j["title"], "Последний свет")
+    check("режим шаблона подставлен (hardcore)", j["mode"], "hardcore")
+    r = client.post("/api/games", json={"template_id": "velvet_court", "mode": "classic",
+                                        "title": "Своя партия"})
+    j = r.json()
+    check("явный режим перекрывает шаблон, своё название живёт",
+          (j["mode"], j["title"]), ("classic", "Своя партия"))
+    r = client.post("/api/games", json={"template_id": "no-such"})
+    check("неизвестный шаблон -> 400", r.status_code, 400)
+
+    # ---------- T19. избранное и статус партии ----------
+    print("T19 избранное и статусы")
+    gid = "a1b2c3d4e5f6"
+    storage.save(game_shell(gid))
+    r = client.put(f"/api/games/{gid}/favorite", json={"favorite": True})
+    check("избранное ставится", (r.status_code, r.json().get("favorite")) == (200, True))
+    listed = client.get("/api/games").json()
+    check("флаг виден в списке партий",
+          next((g["favorite"] for g in listed if g["id"] == gid), None), True)
+    r = client.put(f"/api/games/{gid}/finish", json={"finished": True})
+    j = r.json()
+    check("партия завершается, достижение приходит в ответе",
+          (r.status_code, j.get("status"),
+           any(a["id"] == "first_finish" for a in j.get("achievements", [])))
+          == (200, "finished", True), str(j)[:160])
+    check("статус виден в списке",
+          next((g["status"] for g in client.get("/api/games").json() if g["id"] == gid), None),
+          "finished")
+    r = client.put(f"/api/games/{gid}/finish", json={"finished": False})
+    check("партию можно вернуть в игру", (r.status_code, r.json().get("status")) == (200, "active"))
+    r = client.put("/api/games/000000000000/favorite", json={"favorite": True})
+    check("несуществующая партия -> 404", r.status_code, 404)
+
+    # ---------- T20. достижения ----------
+    print("T20 достижения")
+    r = client.get("/api/achievements")
+    j = r.json()
+    check("экран достижений: 13 вех с прогрессом",
+          r.status_code == 200 and len(j["achievements"]) == 13
+          and all("progress" in a and "goal" in a for a in j["achievements"]), str(len(j.get("achievements", []))))
+    unlocked_before = {a["id"] for a in j["achievements"] if a["unlocked"]}
+    check("первая партия уже открыта прошлыми ходами", "first_game" in unlocked_before, True)
+    stats = storage.gather_stats()
+    check("статистика собирается по сейвам (партии/ходы/герои)",
+          stats["games"] >= 5 and stats["turns"] >= 5 and "heroes" in stats, str(stats)[:160])
+
+    # ---------- T21. спутник героя ----------
+    print("T21 спутник")
+    gidc = "c0ffee123456"
+    g = game_shell(gidc)
+    g["companion"] = None
+    storage.save(g)
+    r = client.put(f"/api/games/{gidc}/companion",
+                   json={"companion": {"name": "Берта", "appearance": "старая лучница",
+                                       "personality": "ворчливая, но верная"}})
+    check("спутник сохраняется", (r.status_code, r.json().get("companion", {}).get("name")),
+          (200, "Берта"))
+    r = client.get(f"/api/games/{gidc}")
+    check("спутник виден в партии", r.json().get("companion", {}).get("name"), "Берта")
+    r = client.put(f"/api/games/{gidc}/companion", json={"companion": {"name": "я"}})
+    check("слишком короткое имя -> 400", r.status_code, 400)
+    from app.gm import build_system_prompt, companion_messages
+    sys_prompt = build_system_prompt(storage.load(gidc))
+    check("системный промпт знает спутника",
+          ("СПУТНИК ГЕРОЯ" in sys_prompt and "Берта" in sys_prompt), True)
+    msgs = companion_messages("Герой вошёл в таверну", {"name": "Берта", "appearance": "", "personality": ""})
+    check("промпт действия спутника собирается",
+          len(msgs) == 2 and "Берта" in msgs[1]["content"], True)
+
+    async def fake_comp(recent, companion):
+        return "Берта щурится на дверной проём и кладёт руку на лук."
+
+    saved2 = (main_mod.llm.chat_stream, main_mod.decide_check, main_mod.extract_state,
+              main_mod.generate_choices, main_mod.companion_action)
+    main_mod.llm.chat_stream = fake_stream
+    main_mod.decide_check = fake_decide
+    main_mod.generate_choices = fake_choices
+    main_mod.extract_state = make_extract()
+    main_mod.companion_action = fake_comp
+    try:
+        r = client.post(f"/api/games/{gidc}/turn", json={"action": "вхожу в таверну"})
+        g = storage.load(gidc)
+        roles = [m["role"] for m in g["messages"]]
+        check("ход со спутником: событие и сообщение companion",
+              ("event: companion" in r.text and "companion" in roles), True)
+        check("порядок: игрок -> спутник -> мастер",
+              (roles.index("companion"), roles.index("assistant")), (1, 2))
+        comp_msg = g["messages"][1]
+        check("в сообщении спутника есть имя для подписи", comp_msg.get("name"), "Берта")
+        hist = main_mod._history(g)
+        comp_hist = [m for m in hist if m["content"].startswith("[Спутник")]
+        check("история для модели: действие спутника как факт сцены",
+              len(comp_hist) == 1 and comp_hist[0]["role"] == "user", str(comp_hist)[:120])
+        # свайп не плодит новые действия спутника
+        client.post(f"/api/games/{gidc}/regenerate")
+        g = storage.load(gidc)
+        check("свайп не добавляет второе действие спутника",
+              sum(1 for m in g["messages"] if m["role"] == "companion"), 1)
+    finally:
+        (main_mod.llm.chat_stream, main_mod.decide_check, main_mod.extract_state,
+         main_mod.generate_choices, main_mod.companion_action) = saved2
+
+    r = client.put(f"/api/games/{gidc}/companion", json={"companion": None})
+    check("спутника можно отпустить",
+          (r.status_code, "companion" in storage.load(gidc)), (200, False))
+
+    # ---------- T22. генератор находок ----------
+    print("T22 генератор находок")
+    async def fake_chat_json(messages, **kw):
+        if "генератор находок" in messages[0]["content"]:
+            return {"items": [
+                {"name": "Ржавый ключ", "rarity": "обычный", "note": "открывает что-то"},
+                {"name": "Слеза дракона", "rarity": "мифический", "note": "кулон"},
+                {"name": "", "rarity": "редкий", "note": "мусор"},
+                "не словарь",
+            ], "gold": 5000}
+        return {}
+    saved3 = main_mod.llm.chat_json
+    main_mod.llm.chat_json = fake_chat_json
+    try:
+        r = client.post(f"/api/games/{gidc}/loot", json={"hint": "таверна"})
+        j = r.json()
+        check("находки: нормализация, мусор отброшен, редкость по белому списку",
+              (r.status_code, len(j.get("items", [])), j["items"][1]["rarity"], j["gold"])
+              == (200, 2, "обычный", 999), str(j)[:160])
+        async def boom(*a, **kw):
+            raise RuntimeError("движок молчит")
+        main_mod.llm.chat_json = boom
+        r = client.post(f"/api/games/{gidc}/loot", json={"hint": ""})
+        check("сбой генератора -> 502", r.status_code, 502)
+        r = client.post("/api/games/000000000000/loot", json={"hint": ""})
+        check("несуществующая партия -> 404", r.status_code, 404)
+    finally:
+        main_mod.llm.chat_json = saved3
+
     print(f"\nИтог: ok={passed} FAIL={failed}")
 finally:
     restore_cfg()

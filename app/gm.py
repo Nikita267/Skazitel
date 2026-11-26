@@ -91,6 +91,16 @@ def build_system_prompt(game: dict[str, Any]) -> str:
             f"Инвентарь: {inv}\n"
             f"Способности: {', '.join(char.get('abilities', [])) or '—'}\n"
         )
+    comp = game.get("companion")
+    if comp:
+        sheet += (
+            f"\nСПУТНИК ГЕРОЯ (отыгрываешь ты, мастер):\n"
+            f"Имя: {comp.get('name')}. Внешность: {comp.get('appearance', '—')}\n"
+            f"Характер: {comp.get('personality', '—')}\n"
+            f"Спутник идёт рядом с героем: вплетай его реплики и поступки в рассказ "
+            f"(1–2 предложения за сцену). Он спорит, помогает, ошибается — но НИКОГДА "
+            f"не решает за героя и не ведёт сюжет вместо него.\n"
+        )
     quests = game.get("quests") or []
     q_text = "\n".join(f"- {q['title']} [{q['status']}]" for q in quests) or "—"
 
@@ -299,6 +309,71 @@ async def decide_check(history: list[dict[str, str]], action: str) -> dict[str, 
                 "reason": str(res.get("reason", ""))[:200]}
     except Exception:
         return {"needs_check": False}  # при сбое — просто повествуем
+
+
+# --- Спутник: второй персонаж рядом с героем, мастер отыгрывает его сам ---
+def companion_messages(recent: str, companion: dict[str, Any]) -> list[dict[str, str]]:
+    who = (f"Спутник: {companion.get('name', '')}. "
+           f"Внешность: {companion.get('appearance', 'не описана')}. "
+           f"Характер: {companion.get('personality', 'не описан')}")
+    return [
+        {"role": "system", "content": (
+            "Ты играешь роль спутника героя в ролевой игре. Прочти последние события "
+            "и реши, что спутник делает в этот момент — короткое действие или реплику "
+            "от третьего лица. Верни ТОЛЬКО JSON:\n"
+            '{"action": "1–2 предложения на русском"}\n'
+            "Спутник — живой со своим характером: помогает, спорит, шутит, боится, "
+            "иногда ошибается. НО: он никогда не решает за героя игрока, не отдаёт ему "
+            "приказов и не двигает сюжет вместо него. Действие должно быть уместно сцене."
+        )},
+        {"role": "user", "content": f"{who}\n\nПоследние события:\n{recent[-1500:]}"},
+    ]
+
+
+async def companion_action(recent: str, companion: dict[str, Any]) -> str:
+    """Что делает спутник в ответ на происходящее. Сбой модели — просто пустая строка."""
+    try:
+        res = await llm.chat_json(companion_messages(recent, companion),
+                                  temperature=0.8, max_tokens=150)
+        return str(res.get("action", "")).strip()[:400]
+    except Exception:
+        return ""
+
+
+# --- Генератор находок: идеи предметов для мастера и игрока ---
+def loot_messages(setting: str, hint: str) -> list[dict[str, str]]:
+    return [
+        {"role": "system", "content": (
+            "Ты генератор находок для ролевой игры. Верни ТОЛЬКО JSON:\n"
+            '{"items": [{"name": "", "rarity": "обычный|необычный|редкий|легендарный", '
+            '"note": "что это и зачем, одно предложение"}], "gold": 0}\n'
+            "3–5 предметов, уместных сеттингу и ситуации, без повторов. gold — целое 0–250. "
+            "Всё на русском, названия короткие (до 40 символов)."
+        )},
+        {"role": "user", "content": f"Сеттинг: {setting}\nСитуация: {hint or 'на усмотрение мастера'}"},
+    ]
+
+
+async def generate_loot(setting: str, hint: str = "") -> dict[str, Any]:
+    """Набор находок-идей. Ошибки модели всплывают наружу (эндпоинт ответит 502)."""
+    res = await llm.chat_json(loot_messages(setting, hint), temperature=0.9, max_tokens=400)
+    rarities = ("обычный", "необычный", "редкий", "легендарный")
+    items = []
+    for i in res.get("items", []) or []:
+        if not isinstance(i, dict):
+            continue
+        name = str(i.get("name", "")).strip()[:60]
+        if not name:
+            continue
+        rarity = str(i.get("rarity", "")).strip()
+        items.append({"name": name,
+                      "rarity": rarity if rarity in rarities else "обычный",
+                      "note": str(i.get("note", "")).strip()[:200]})
+    try:
+        gold = max(0, min(999, int(res.get("gold", 0) or 0)))
+    except (TypeError, ValueError):
+        gold = 0
+    return {"items": items[:6], "gold": gold}
 
 
 _LATIN_RE = None

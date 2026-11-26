@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
-<link rel="stylesheet" href="style.css?v=35">
+<link rel="stylesheet" href="style.css?v=36">
 </head>
 <body>
 
@@ -14,9 +14,16 @@
     <div class="logo"></div>
     <h1>Сказитель</h1>
     <div class="sub">локальная ролевая игра с ИИ-мастером</div>
+    <div id="game-tabs" class="gtabs" role="tablist" aria-label="Фильтр партий">
+      <button data-arg="all" data-onclick="setGameFilter">Все</button>
+      <button data-arg="active" data-onclick="setGameFilter">В игре</button>
+      <button data-arg="finished" data-onclick="setGameFilter">Завершённые</button>
+      <button data-arg="fav" data-onclick="setGameFilter">Избранные</button>
+    </div>
     <div id="game-list" class="game-list"></div>
     <div class="menu-actions">
       <button class="primary" data-onclick="showSetup"><span data-ic="sword"></span>Новая партия</button>
+      <button data-onclick="openAchievements"><span data-ic="trophy"></span>Достижения</button>
       <button data-onclick="importCard"><span data-ic="book"></span>Импорт карточки</button>
       <button data-onclick="openSettings"><span data-ic="gear"></span>Настройки</button>
     </div>
@@ -30,6 +37,9 @@
       <h2>Новая партия</h2>
       <p class="muted">Выберите мир и режим — герой будет следующим шагом</p>
     </header>
+
+    <h3 class="section-title">Готовые миры <span class="muted small">— сеттинг, режим и лор одним кликом</span></h3>
+    <div id="template-grid" class="card-grid tpl" role="radiogroup" aria-label="Готовые миры"></div>
 
     <h3 class="section-title">Мир</h3>
     <div id="setting-grid" class="card-grid" role="radiogroup" aria-label="Сеттинг"></div>
@@ -208,9 +218,11 @@
       <section class="side-sec">
         <div class="sidebtns">
           <button data-onclick="hintChoices"><span data-ic="bulb"></span>Подсказать действия</button>
+          <button data-onclick="genLoot"><span data-ic="gem"></span>Генератор находок</button>
           <button data-onclick="exportStory"><span data-ic="fileDown"></span>Экспорт истории (.md)</button>
           <button data-onclick="saveHero"><span data-ic="user"></span>Герой в библиотеку</button>
           <button data-onclick="exportCard"><span data-ic="book"></span>Экспорт карточки мира</button>
+          <button id="btn-finish" data-onclick="toggleFinish"><span data-ic="flag"></span>Завершить партию</button>
         </div>
       </section>
     </aside>
@@ -341,6 +353,38 @@
   </div>
 </div>
 
+<!-- ===== МОДАЛКА: ДОСТИЖЕНИЯ ===== -->
+<div id="achv-modal" class="modal" hidden>
+  <div class="modal-box wide" role="dialog" aria-modal="true">
+    <header class="modal-head">
+      <h2><span data-ic="trophy"></span>Достижения</h2>
+      <button class="icon-btn" data-onclick="closeAchv" title="Закрыть"><span data-ic="close"></span></button>
+    </header>
+    <div id="achv-grid" class="achv-grid"></div>
+    <footer class="modal-foot">
+      <button data-onclick="closeAchv">Закрыть</button>
+    </footer>
+  </div>
+</div>
+
+<!-- ===== МОДАЛКА: СПУТНИК ГЕРОЯ ===== -->
+<div id="comp-modal" class="modal" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true">
+    <header class="modal-head">
+      <h2><span data-ic="userPlus"></span>Спутник героя</h2>
+      <button class="icon-btn" data-onclick="closeComp" title="Закрыть"><span data-ic="close"></span></button>
+    </header>
+    <p class="muted">Второй персонаж рядом с героем. Мастер отыгрывает его сам: каждый ход спутник действует по-своему — помогает, спорит, ошибается, но не решает за героя.</p>
+    <label class="field"><span>Имя</span><input id="comp-name" maxlength="40" placeholder="Напр. Бертольд Кривая Косица"></label>
+    <label class="field"><span>Внешность</span><input id="comp-appearance" maxlength="200" placeholder="Кратко: кто идёт рядом с героем"></label>
+    <label class="field"><span>Характер</span><input id="comp-personality" maxlength="200" placeholder="Кратко: темперамент, привычки, цель"></label>
+    <footer class="modal-foot">
+      <button data-onclick="closeComp">Отмена</button>
+      <button class="primary" data-onclick="saveComp"><span data-ic="check"></span>Позвать в путь</button>
+    </footer>
+  </div>
+</div>
+
 <!-- ===== ВИЗУАЛЬНАЯ НОВЕЛЛА ===== -->
 <div id="vn-overlay" class="vn" hidden>
   <div class="vn-bg" id="vn-bg"></div>
@@ -362,7 +406,7 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="icons.js?v=35"></script>
-<script src="app.js?v=35"></script>
+<script src="icons.js?v=36"></script>
+<script src="app.js?v=36"></script>
 </body>
 </html>

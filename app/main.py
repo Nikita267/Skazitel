@@ -15,12 +15,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import images, storage
+from .achievements import ACHIEVEMENTS, evaluate as evaluate_achievements
 from .config import config, save_config
-from .gm import (MODES, STAT_RU, build_system_prompt, decide_check, extract_state,
-                 generate_character, generate_choices, match_lore, modifier,
-                 summarize_chunk, translate_scene)
+from .gm import (MODES, STAT_RU, build_system_prompt, companion_action, decide_check,
+                 extract_state, generate_character, generate_choices, generate_loot,
+                 match_lore, modifier, summarize_chunk, translate_scene)
 from .llm import (LLMError, estimate_tokens, llm, provider_chain,
                   set_image_provider, set_text_provider)
+from .templates import TEMPLATES, template_by_id
 
 app = FastAPI(title="Сказитель")
 
@@ -32,6 +34,7 @@ class NewGameReq(BaseModel):
     custom_desc: str = ""
     mode: str = "classic"       # classic | novel | hardcore
     length: str = "normal"      # short | normal | long
+    template_id: str = ""       # готовый мир из библиотеки шаблонов
 
 
 class SheetPatchReq(BaseModel):
@@ -84,6 +87,22 @@ class SettingsReq(BaseModel):
     image_width: int | None = None
     image_height: int | None = None
     llm_temperature: float | None = None
+
+
+class FavoriteReq(BaseModel):
+    favorite: bool = False
+
+
+class FinishReq(BaseModel):
+    finished: bool = False
+
+
+class LootReq(BaseModel):
+    hint: str = ""
+
+
+class CompanionReq(BaseModel):
+    companion: dict[str, Any] | None = None   # {name, appearance?, personality?} или null
 
 
 # ---------- игры ----------
@@ -147,9 +166,27 @@ async def settings_list() -> dict[str, Any]:
 
 @app.post("/api/games")
 async def create_game(req: NewGameReq) -> dict[str, Any]:
+    template = None
+    if req.template_id:
+        template = template_by_id(req.template_id)
+        if not template:
+            raise HTTPException(400, "неизвестный шаблон мира")
     game = storage.new_game(req.title, req.setting_key, req.custom_desc, req.mode, req.length)
+    if template:
+        # готовый мир: сеттинг и лор из шаблона, название партии — по умолчанию имя мира
+        game["setting"] = {"name": template["title"], "description": template["description"]}
+        game["lore"] = _clean_card_lore(template.get("lore"))
+        if not req.title.strip():
+            game["title"] = template["title"]
     storage.save(game)
     return game
+
+
+@app.get("/api/templates")
+async def templates_list() -> list[dict[str, Any]]:
+    """Готовые миры: стартовые сценарии с лором для партии в один клик."""
+    return [{"id": t["id"], "title": t["title"], "description": t["description"],
+             "mode": t["mode"], "lore_count": len(t.get("lore", []))} for t in TEMPLATES]
 
 
 @app.get("/api/modes")
@@ -236,10 +273,15 @@ async def maybe_summarize(game: dict[str, Any]) -> None:
     if len(fresh) <= CHRONICLE_TRIGGER:
         return
     to_archive = fresh[:-CHRONICLE_KEEP]
-    chunk = "\n".join(
-        f"{'Герой' if m['role'] == 'user' else 'Мастер' if m['role'] == 'assistant' else 'Кости'}: {m['content'][:400]}"
-        for m in to_archive
-    )[:6000]
+    def _who(m: dict) -> str:
+        if m["role"] == "user":
+            return "Герой"
+        if m["role"] == "assistant":
+            return "Мастер"
+        if m["role"] == "companion":
+            return m.get("name") or "Спутник"
+        return "Кости"
+    chunk = "\n".join(f"{_who(m)}: {m['content'][:400]}" for m in to_archive)[:6000]
     game["chronicle"] = await summarize_chunk(game.get("chronicle", ""), chunk)
     for m in to_archive:
         m["archived"] = True
@@ -268,6 +310,10 @@ def _history(game: dict[str, Any], action: str = "") -> list[dict[str, str]]:
             msgs.append({"role": "user", "content": m["content"]})
         elif m["role"] == "assistant":
             msgs.append({"role": "assistant", "content": m["content"]})
+        elif m["role"] == "companion":
+            # действие спутника модель видит как факт сцены, а не свои слова
+            name = m.get("name") or (game.get("companion") or {}).get("name", "Спутник")
+            msgs.append({"role": "user", "content": f"[Спутник {name}]: {m['content']}"})
         elif m["role"] == "system_roll":
             msgs.append({"role": "user", "content": f"[БРОСОК: {m['content']}]"})
     return msgs
@@ -338,6 +384,18 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                     else:
                         game["messages"].append({"role": "user", "content": action, "ts": _now()})
                         history.append({"role": "user", "content": action})
+
+            # спутник героя решает, что делает в ответ на происходящее
+            # (свайп/перегенерация не запускают новое действие — только пересказ)
+            companion = game.get("companion")
+            if companion and not _swipe_mode:
+                yield _sse("phase", {"phase": "companion"})
+                recent = "\n".join(m["content"][:400] for m in game["messages"][-4:])
+                act = await companion_action(recent, companion)
+                if act:
+                    game["messages"].append({"role": "companion", "content": act,
+                                             "ts": _now(), "name": companion["name"]})
+                    yield _sse("companion", {"name": companion["name"], "action": act})
 
             yield _sse("phase", {"phase": "narrate"})
             narrative_parts: list[str] = []
@@ -458,6 +516,8 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                 yield _sse("choices", {"choices": choices})
             if died:
                 yield _sse("death", {"name": char.get("name", "Герой")})
+            for d in _check_achievements():
+                yield _sse("achievement", {"id": d["id"], "title": d["title"], "desc": d["desc"]})
             yield _sse("done", {"messages": len(game["messages"])})
         except LLMError as exc:
             yield _sse("error", {"detail": str(exc)})
@@ -597,7 +657,7 @@ async def image(game_id: str, req: ImageReq) -> dict[str, Any]:
         raise HTTPException(502, str(exc))  # сводка «ни одна ветка не нарисовала — …»
     game["images"].append(meta)
     storage.save(game)
-    return meta
+    return {**meta, "achievements": _achv_public(_check_achievements())}
 
 
 @app.get("/api/games/{game_id}/images")
@@ -705,6 +765,8 @@ async def export_story(game_id: str) -> StreamingResponse:
             lines += [f"**▶ {char.get('name', 'Герой')}:** {m['content']}", ""]
         elif m["role"] == "assistant":
             lines += [f"**📖 Мастер:**", "", m["content"], ""]
+        elif m["role"] == "companion":
+            lines += [f"**✦ {m.get('name', 'Спутник')}:** {m['content']}", ""]
         elif m["role"] == "system_roll":
             lines += [f"> 🎲 {m['content']}", ""]
     md = "\n".join(lines)
@@ -1005,6 +1067,88 @@ async def put_note(game_id: str, req: NoteReq) -> dict[str, str]:
     return {"ok": "saved"}
 
 
+# ---------- избранное и статус партии ----------
+@app.put("/api/games/{game_id}/favorite")
+async def put_favorite(game_id: str, req: FavoriteReq) -> dict[str, Any]:
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    game["favorite"] = bool(req.favorite)
+    storage.save(game)
+    return {"favorite": game["favorite"]}
+
+
+@app.put("/api/games/{game_id}/finish")
+async def put_finish(game_id: str, req: FinishReq) -> dict[str, Any]:
+    """Пометить партию завершённой (или вернуть в игру) — как в StoryForge."""
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    game["status"] = "finished" if req.finished else "active"
+    storage.save(game)
+    fresh = _check_achievements() if req.finished else []
+    return {"status": game["status"], "achievements": _achv_public(fresh)}
+
+
+# ---------- генератор находок ----------
+@app.post("/api/games/{game_id}/loot")
+async def gen_loot(game_id: str, req: LootReq) -> dict[str, Any]:
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    try:
+        return await generate_loot(game["setting"].get("name", ""), req.hint.strip()[:300])
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"генератор находок не ответил: {exc}")
+
+
+# ---------- достижения ----------
+def _achv_public(fresh: list[dict]) -> list[dict[str, str]]:
+    return [{"id": d["id"], "title": d["title"], "desc": d["desc"]} for d in fresh]
+
+
+def _check_achievements() -> list[dict]:
+    """Пересчитать статистику по сейвам и открыть достигнутое. Возвращает новое."""
+    unlocked = storage.load_unlocked()
+    fresh = evaluate_achievements(storage.gather_stats(), unlocked)
+    if fresh:
+        for d in fresh:
+            unlocked[d["id"]] = _now()
+        storage.save_unlocked(unlocked)
+    return fresh
+
+
+@app.get("/api/achievements")
+async def achievements_screen() -> dict[str, Any]:
+    unlocked = storage.load_unlocked()
+    stats = storage.gather_stats()
+    items = [{**{k: d[k] for k in ("id", "title", "desc", "icon", "metric", "goal")},
+              "unlocked": unlocked.get(d["id"]),
+              "progress": min(stats.get(d["metric"], 0), d["goal"])} for d in ACHIEVEMENTS]
+    return {"achievements": items, "stats": stats}
+
+
+# ---------- спутник героя (нейро-игрок в партии) ----------
+@app.put("/api/games/{game_id}/companion")
+async def put_companion(game_id: str, req: CompanionReq) -> dict[str, Any]:
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    if req.companion is None:
+        game.pop("companion", None)
+    else:
+        name = str(req.companion.get("name", "")).strip()[:40]
+        if len(name) < 2:
+            raise HTTPException(400, "у спутника нужно имя (от 2 символов)")
+        game["companion"] = {
+            "name": name,
+            "appearance": str(req.companion.get("appearance", "")).strip()[:400],
+            "personality": str(req.companion.get("personality", "")).strip()[:400],
+        }
+    storage.save(game)
+    return {"companion": game.get("companion")}
+
+
 class ProviderReq(BaseModel):
     provider: str                       # local | external | hybrid
     base_url: str = ""
@@ -1194,7 +1338,8 @@ async def heroes_list() -> list[dict[str, Any]]:
 async def heroes_add(req: HeroReq) -> dict[str, Any]:
     if not req.character.get("name"):
         raise HTTPException(400, "у героя должно быть имя")
-    return storage.save_hero(req.character)
+    hero = storage.save_hero(req.character)
+    return {**hero, "achievements": _achv_public(_check_achievements())}
 
 
 @app.delete("/api/heroes/{hero_id}")

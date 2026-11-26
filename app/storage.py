@@ -31,10 +31,12 @@ def new_game(title: str, setting_key: str, custom_desc: str = "", mode: str = "c
         "mode": mode if mode in ("classic", "novel", "hardcore") else "classic",
         "length": length if length in ("short", "normal", "long") else "normal",
         "character": None,
-        "messages": [],          # {role: user|assistant|system_roll, content, ts, roll?}
+        "messages": [],          # {role: user|assistant|companion|system_roll, content, ts, roll?}
         "quests": [],
         "xp": 0,
         "images": [],            # {file, prompt, mode, ts}
+        "favorite": False,       # избранное в списке партий
+        "status": "active",      # active | finished
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "updated_at": datetime.now().isoformat(timespec="seconds"),
     }
@@ -112,6 +114,8 @@ def list_games() -> list[dict[str, Any]]:
                 "character": (g.get("character") or {}).get("name", ""),
                 "updated_at": g.get("updated_at", ""),
                 "messages": len(g.get("messages", [])),
+                "favorite": bool(g.get("favorite")),
+                "status": g.get("status", "active"),
             })
         except Exception:
             continue
@@ -155,3 +159,62 @@ def delete_hero(hero_id: str) -> bool:
         return False
     p.unlink()
     return True
+
+
+# ---------- достижения: глобальные вехи по всем партиям ----------
+
+def _achv_path() -> Path:
+    return config.saves_dir / "achievements.json"
+
+
+def load_unlocked() -> dict[str, str]:
+    """Открытые достижения: {id: дата-время}."""
+    try:
+        data = json.loads(_achv_path().read_text(encoding="utf-8"))
+        if isinstance(data.get("unlocked"), dict):
+            return {str(k): str(v) for k, v in data["unlocked"].items()}
+    except Exception:
+        pass
+    return {}
+
+
+def save_unlocked(unlocked: dict[str, str]) -> None:
+    """Атомарно записать набор открытых достижений."""
+    p = _achv_path()
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps({"unlocked": unlocked}, ensure_ascii=False, indent=1),
+                   encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def gather_stats() -> dict[str, int]:
+    """Сводная статистика по всем сейвам и библиотеке — топливо достижений.
+
+    Один проход по saves/*.json (как list_games), битые файлы пропускаются.
+    """
+    stats = {"games": 0, "finished": 0, "turns": 0, "rolls": 0, "level": 0,
+             "quests_done": 0, "lore": 0, "images": 0, "heroes": 0}
+    for p in config.saves_dir.glob("*.json"):
+        try:
+            g = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        # служебные файлы (achievements.json) без id партии пропускаем
+        if not isinstance(g.get("id"), str):
+            continue
+        stats["games"] += 1
+        if g.get("status") == "finished":
+            stats["finished"] += 1
+        msgs = g.get("messages") or []
+        stats["turns"] += sum(1 for m in msgs if m.get("role") in ("user", "assistant"))
+        stats["rolls"] += sum(1 for m in msgs if m.get("roll"))
+        char = g.get("character") or {}
+        stats["level"] = max(stats["level"], int(char.get("level") or 1))
+        stats["quests_done"] += sum(1 for q in g.get("quests") or [] if q.get("status") == "done")
+        stats["lore"] += len(g.get("lore") or [])
+        stats["images"] += len(g.get("images") or [])
+    try:
+        stats["heroes"] = len(list_heroes())
+    except Exception:
+        pass
+    return stats

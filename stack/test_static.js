@@ -145,7 +145,7 @@ for (const c of ["fail", "low", "warn", "crit", "off", "done", "failed", "editin
 // встречаются в коде только внутри интерполяций (class="portrait ${…}",
 // class="quest ${…}", class="cube ${…}"). Перечислены явно: если добавить в CSS
 // мёртвый класс, проверка ниже его увидит.
-for (const c of ["portrait", "quest", "cube", "ic", "msg", "loree", "swipebar"]) usedClasses.add(c);
+for (const c of ["portrait", "quest", "cube", "ic", "msg", "loree", "swipebar", "comp"]) usedClasses.add(c);
 
 report("классы из разметки/кода имеют стили", [...usedClasses].filter((c) => !cssClasses.has(c)));
 report("в CSS нет правил для классов, которых нет в коде", [...cssClasses].filter((c) => !usedClasses.has(c)));

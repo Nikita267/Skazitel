@@ -130,6 +130,18 @@ input[type=number] { -moz-appearance: textfield; }
 .game-card:hover .del, .game-card .del:focus-visible { opacity: 1; }
 .game-card .del:hover { color: var(--red); border-color: var(--border); background: var(--bg3); }
 .game-card .badge { font-size: 11px; color: var(--muted); border: 1px solid var(--border); border-radius: 10px; padding: 1px 7px; }
+.game-card .badge.fin { color: var(--gold-dim); border-color: var(--gold-dim); }
+.game-card .fav {
+  position: absolute; top: 8px; right: 38px; width: 26px; height: 26px; padding: 0;
+  background: none; border: 1px solid transparent; color: var(--muted); opacity: 0;
+}
+.game-card:hover .fav, .game-card .fav:focus-visible { opacity: 1; }
+.game-card .fav:hover { color: var(--gold); border-color: var(--border); background: var(--bg3); }
+.game-card .fav[aria-pressed="true"] { opacity: 1; color: var(--gold); }
+.game-card .t { padding-right: 72px; }
+.gtabs { display: flex; gap: 6px; justify-content: center; flex-wrap: wrap; margin-bottom: 16px; }
+.gtabs button { font-size: 12.5px; padding: 5px 12px; border-radius: 14px; color: var(--muted); }
+.gtabs button.active { color: var(--gold); border-color: var(--gold-dim); background: var(--gold-soft); }
 .empty-note {
   grid-column: 1 / -1; color: var(--muted); font-style: italic; padding: 22px 10px;
   border: 1px dashed var(--border); border-radius: var(--radius);
@@ -313,6 +325,12 @@ input[type=number] { -moz-appearance: textfield; }
 }
 .msg.user .body { background: var(--blue-soft); border-color: var(--blue); font-size: 14.5px; color: #c5d2e0; }
 .msg.ai .body { background: rgba(212,176,106,.05); border-color: var(--gold-dim); white-space: normal; }
+/* реплика спутника — короче и тише рассказа мастера */
+.msg.comp .who { color: var(--green); }
+.msg.comp .body {
+  background: rgba(96,146,101,.07); border-color: var(--green);
+  font-style: italic; font-size: 14px; color: #b9c9b6;
+}
 /* разметка внутри ответа мастера */
 .msg.ai .body > :first-child { margin-top: 0; }
 .msg.ai .body > :last-child { margin-bottom: 0; }
@@ -472,6 +490,46 @@ h3 .qbtn { margin-left: 6px; }
 .keyrow .icon-btn { height: auto; }
 #prov-out { flex: 1; }
 #settings-modal .field { margin: 8px 0; }
+#comp-modal .field { margin: 8px 0; }
+#comp-modal .muted { font-size: 13px; }
+
+/* ---------- достижения ---------- */
+.achv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; margin-top: 14px; }
+.achv {
+  display: flex; flex-direction: column; gap: 5px; padding: 12px 12px 10px;
+  background: var(--panel); border: 1px solid var(--gold-dim); border-radius: var(--radius);
+}
+.achv .a-ic { width: 26px; height: 26px; color: var(--gold); }
+.achv .a-ic svg { width: 100%; height: 100%; }
+.achv .a-t { color: var(--gold); font-family: var(--serif); font-size: 15px; }
+.achv .a-d { color: var(--muted); font-size: 12px; line-height: 1.4; flex: 1; }
+.achv .a-bar { height: 4px; border-radius: 3px; background: var(--bg3); overflow: hidden; margin-top: 4px; }
+.achv .a-bar i { display: block; height: 100%; background: var(--gold); border-radius: 3px; }
+.achv.locked { border-color: var(--border); opacity: .66; }
+.achv.locked .a-ic { color: var(--muted); }
+.achv.locked .a-t { color: var(--muted); }
+.achv.locked .a-bar i { background: var(--muted); }
+
+/* ---------- спутник в листе героя ---------- */
+.compcard {
+  display: flex; align-items: center; gap: 9px; margin: 10px 0 2px; padding: 8px 10px;
+  background: rgba(96,146,101,.08); border: 1px solid var(--green);
+  border-radius: var(--radius-sm);
+}
+.compcard .cc-icn { color: var(--green); flex: none; }
+.compcard .cc-main { min-width: 0; flex: 1; }
+.compcard .cc-main b { color: var(--text); font-size: 13.5px; display: block; }
+.compcard .cc-sub {
+  display: block; color: var(--muted); font-size: 11.8px; line-height: 1.35;
+  overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+}
+.compcard .cc-btns { display: flex; gap: 2px; }
+
+/* ---------- готовые миры (шаблоны) ---------- */
+.card-grid.tpl { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+.card-grid.tpl .setting-card .icn { width: 24px; height: 24px; margin-bottom: 5px; color: var(--gold-dim); }
+.card-grid.tpl .setting-card .d { font-size: 11.8px; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.section-title .small { font-size: 12px; font-family: var(--sans); letter-spacing: 0; text-transform: none; }
 
 /* ---------- визуальная новелла ---------- */
 .vn { position: fixed; inset: 0; z-index: 70; display: grid; grid-template-rows: 1fr auto auto; justify-items: center; background: #000; }
