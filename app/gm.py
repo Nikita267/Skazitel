@@ -79,7 +79,8 @@ def build_system_prompt(game: dict[str, Any]) -> str:
         inv = ", ".join(char.get("inventory", [])) or "—"
         hp_line = "" if mode == "novel" else (
             f"Здоровье: {char.get('hp')}/{char.get('max_hp')}. "
-            f"Золото: {char.get('gold', 0)}. Опыт: {game.get('xp', 0)}.\n")
+            f"Золото: {char.get('gold', 0)}. Опыт: {game.get('xp', 0)}. "
+            f"Уровень: {char.get('level', 1)}.\n")
         sheet = (
             f"\nГЕРОЙ ИГРОКА:\n"
             f"Имя: {char.get('name')}. Раса: {char.get('race')}. Класс: {char.get('class')}.\n"

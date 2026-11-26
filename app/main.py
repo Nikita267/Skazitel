@@ -67,6 +67,18 @@ class CardReq(BaseModel):
     card: dict[str, Any]           # импортируемая карточка мира (JSON)
 
 
+class SpendStatReq(BaseModel):
+    stat: str                      # str|dex|con|int|wis|cha
+
+
+class QuestsReq(BaseModel):
+    quests: list[dict[str, Any]]
+
+
+class InventoryReq(BaseModel):
+    items: list[Any]               # приводим к строкам сами — числа и прочее не роняет
+
+
 class SettingsReq(BaseModel):
     image_style: str | None = None
     image_width: int | None = None
@@ -326,6 +338,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             yield _sse("phase", {"phase": "narrate"})
             narrative_parts: list[str] = []
             budget = LENGTH_TOKENS.get(game.get("length", "normal"), 650)
+            leveled_to = 0
             sampler = game.get("sampler") or {}
             async for chunk in llm.chat_stream(
                     history, max_tokens=budget,
@@ -351,6 +364,16 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                 char["hp"] = max(0, min(char["max_hp"], char["hp"] + int(state.get("hp_change", 0))))
             char["gold"] = max(0, char["gold"] + int(state.get("gold_change", 0)))
             game["xp"] = game.get("xp", 0) + int(state.get("xp_award", 0))
+            # прокачка: новый уровень даёт +3 к пределу HP и очко характеристики
+            new_level = _level_for_xp(game["xp"])
+            old_level = int(char.get("level") or 1)
+            if new_level > old_level:
+                gained = new_level - old_level
+                char["level"] = new_level
+                char["max_hp"] = min(60, int(char["max_hp"]) + 3 * gained)
+                char["hp"] = min(char["max_hp"], int(char["hp"]) + 3 * gained)
+                char["stat_points"] = int(char.get("stat_points") or 0) + gained
+                leveled_to = new_level
             inv = char.get("inventory", [])
             for item in state.get("inventory_remove", []):
                 if item in inv:
@@ -406,6 +429,8 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                 _bg(_npc_portrait(game["id"], new_npc_titles[0]))
             yield _sse("state", _public_state(game, scene_en=state.get("scene_en", ""), ctx=ctx,
                                               new_lore=new_npc_titles))
+            if leveled_to:
+                yield _sse("levelup", {"level": leveled_to})
             if choices:
                 yield _sse("choices", {"choices": choices})
             if mode != "novel" and char["hp"] <= 0:
@@ -417,6 +442,15 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             yield _sse("error", {"detail": f"непредвиденная ошибка: {exc}"})
 
     return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+def _level_for_xp(xp: int) -> int:
+    """Уровень по накопленному опыту: переход L→L+1 стоит 100*L xp (100/200/300...)."""
+    level, spent = 1, 0
+    while xp >= spent + 100 * level:
+        spent += 100 * level
+        level += 1
+    return level
 
 
 def _now() -> str:
@@ -828,6 +862,66 @@ def _lore_keywords(title: str, extra: list[str], limit: int = 10) -> list[str]:
         for a, b in zip(words, words[1:]):
             add(a + " " + b)
     return out
+
+
+# ---------- прокачка / квесты / инвентарь ----------
+@app.post("/api/games/{game_id}/spend-stat")
+async def spend_stat(game_id: str, req: SpendStatReq) -> dict[str, Any]:
+    """Потратить очко характеристики, полученное за уровень."""
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    char = game.get("character")
+    if not char:
+        raise HTTPException(400, "сначала создайте героя")
+    from .gm import STAT_KEYS
+    if req.stat not in STAT_KEYS:
+        raise HTTPException(400, "неизвестная характеристика")
+    points = int(char.get("stat_points") or 0)
+    if points < 1:
+        raise HTTPException(400, "нет свободных очков — они даются за новые уровни")
+    char["stat_points"] = points - 1
+    char["stats"][req.stat] = min(20, int(char["stats"].get(req.stat, 10)) + 1)
+    storage.save(game)
+    return char
+
+
+@app.put("/api/games/{game_id}/quests")
+async def put_quests(game_id: str, req: QuestsReq) -> list[dict[str, Any]]:
+    """Заменить список квестов (правка/добавление/статусы из UI)."""
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    clean = []
+    for q in req.quests[:30]:
+        title = str(q.get("title", "")).strip()[:80]
+        if not title:
+            continue
+        status = q.get("status") if q.get("status") in ("active", "done", "failed") else "active"
+        clean.append({"title": title, "status": status,
+                      "note": str(q.get("note", "")).strip()[:200]})
+    game["quests"] = clean
+    storage.save(game)
+    return clean
+
+
+@app.put("/api/games/{game_id}/inventory")
+async def put_inventory(game_id: str, req: InventoryReq) -> dict[str, Any]:
+    """Заменить инвентарь героя (редактор из UI)."""
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    char = game.get("character")
+    if not char:
+        raise HTTPException(400, "сначала создайте героя")
+    items: list[str] = []
+    for it in req.items[:30]:
+        s = str(it).strip()[:60]
+        if s and s not in items:
+            items.append(s)
+    char["inventory"] = items
+    storage.save(game)
+    return {"items": items}
 
 
 # ---------- Заметка мастеру ----------

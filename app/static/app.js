@@ -811,12 +811,22 @@ const ui = {
     const novel = (this.game.mode || "classic") === "novel";
     const mod = (v) => (v >= 10 ? "+" : "") + Math.floor((v - 10) / 2);
     const portrait = (this.game.images || []).find((i) => i.mode === "portrait");
-    const quests = (this.game.quests || []).map((q) => `
+    const quests = (this.game.quests || []).map((q, i) => `
       <div class="quest ${this.esc(q.status)}"><div class="st">${QUEST_RU[q.status] || "в пути"}</div>${this.esc(q.title)}
-        ${q.note ? `<div class="qn">${this.esc(q.note)}</div>` : ""}</div>`).join("");
+        ${q.note ? `<div class="qn">${this.esc(q.note)}</div>` : ""}
+        <span class="qbtns">
+          <button type="button" class="qbtn" title="${q.status === "active" ? "Пометить выполненным" : q.status === "done" ? "Пометить проваленным" : "Вернуть в активные"}" aria-label="Сменить статус квеста" data-onclick="cycleQuest" data-arg="${i}">${ic(q.status === "done" ? "check" : q.status === "failed" ? "alert" : "dice", 12)}</button>
+          <button type="button" class="qbtn" title="Переименовать" aria-label="Переименовать квест" data-onclick="renameQuest" data-arg="${i}">${ic("pencil", 12)}</button>
+          <button type="button" class="qbtn" title="Удалить" aria-label="Удалить квест" data-onclick="delQuest" data-arg="${i}">${ic("trash", 12)}</button>
+        </span></div>`).join("");
     const inv = (c.inventory || []).map((i) => `<div>${this.esc(i)}</div>`).join("");
     const abil = (c.abilities || []).map((a) => `<div>${this.esc(a)}</div>`).join("");
     const hpPct = Math.max(0, Math.round(100 * c.hp / c.max_hp));
+    // уровень и опыт (источник истины — сервер; формула только для полосы)
+    const li = this.levelInfo(this.game.xp || 0);
+    const lvl = Math.max(1, parseInt(c.level || li.level, 10) || 1);
+    const pts = parseInt(c.stat_points || 0, 10) || 0;
+    const xpPct = Math.max(0, Math.min(100, Math.round(100 * li.cur / li.need)));
     const stepper = (kind) => `
       <span class="stepper">
         <button type="button" title="Убавить" aria-label="Убавить" data-onclick="patchSheet" data-arg="${kind}:-1">−</button>
@@ -837,7 +847,7 @@ const ui = {
                    : `<span class="ph">${ic("user", 72)}<span>Портрет героя</span><small>нажмите, чтобы нарисовать</small></span>`}
       </div>
       <div class="name">${this.esc(c.name)}</div>
-      <div class="sub">${this.esc(c.race)}${c.race && c.class ? " · " : ""}${this.esc(c.class)}</div>
+      <div class="sub">${this.esc(c.race)}${c.race && c.class ? " · " : ""}${this.esc(c.class)}${novel ? "" : ` <span class="lvl" title="Уровень героя">${ic("crown", 11)} ур. ${lvl}</span>`}</div>
       ${novel ? "" : `
       <div class="hpwrap">
         <div class="hpbar"><i class="${hpPct <= 30 ? "low" : ""}" style="width:${hpPct}%"></i></div>
@@ -846,13 +856,94 @@ const ui = {
           <span class="res">${ic("coin", 14)}<b>${c.gold}</b>${stepper("gold")}</span>
           <span class="res" title="Опыт">${ic("spark", 14)}<b>${this.game.xp || 0}</b></span>
         </div>
+        <div class="xpline" title="Опыт до следующего уровня"><i style="width:${xpPct}%"></i></div>
+        <div class="xpnum">${li.cur} / ${li.need} опыта до уровня ${lvl + 1}</div>
       </div>
-      ${Object.entries(c.stats).map(([k, v]) => `<div class="statline"><span>${STAT_RU[k]}</span><b>${v} <span class="muted">(${mod(v)})</span></b></div>`).join("")}
-      <h3>${ic("bag", 15)}Инвентарь</h3><div class="listplain">${inv || `<div class="none">пусто</div>`}</div>`}
+      ${Object.entries(c.stats).map(([k, v]) => `<div class="statline"><span>${STAT_RU[k]}</span><b>${v} <span class="muted">(${mod(v)})</span></b>${pts ? `<button type="button" class="statup" title="Повысить за очко уровня" aria-label="Повысить ${STAT_RU[k]}" data-onclick="spendStat" data-arg="${k}">+</button>` : ""}</div>`).join("")}
+      ${pts ? `<div class="xpnum">свободных очков характеристик: ${pts}</div>` : ""}
+      <h3>${ic("bag", 15)}Инвентарь <button type="button" class="qbtn" title="Редактировать инвентарь" aria-label="Редактировать инвентарь" data-onclick="editInventory">${ic("pencil", 12)}</button></h3><div class="listplain">${inv || `<div class="none">пусто</div>`}</div>`}
       <h3>${ic("users", 15)}Герои истории</h3>
       <div class="cast">${npcList || `<div class="none">${novel ? "пока никого не встретили" : "НПС появятся в истории сами"}</div>`}</div>
       ${novel ? "" : `<h3>${ic("star", 15)}Способности</h3><div class="listplain">${abil || `<div class="none">нет</div>`}</div>`}
-      <h3>${ic("scroll", 15)}Квесты</h3>${quests || `<div class="none">пока нет</div>`}`;
+      <h3>${ic("scroll", 15)}Квесты <button type="button" class="qbtn" title="Свой квест" aria-label="Добавить свой квест" data-onclick="addQuest">${ic("plus", 12)}</button></h3>${quests || `<div class="none">пока нет</div>`}`;
+  },
+
+  // уровень по опыту (зеркало _level_for_xp сервера — только для полосы)
+  levelInfo(xp) {
+    let level = 1, spent = 0;
+    while (xp >= spent + 100 * level) { spent += 100 * level; level += 1; }
+    return { level, cur: xp - spent, need: 100 * level };
+  },
+
+  async spendStat(k) {
+    try {
+      this.game.character = await api.req("POST", `/api/games/${this.game.id}/spend-stat`, { stat: k });
+      this.renderSheet();
+      this.toast(`${STAT_RU[k]} повышена`, "ok");
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  async editInventory() {
+    const c = this.game.character;
+    if (!c) return;
+    const text = await this.dialog({ title: "Инвентарь", ok: "Сохранить",
+      text: "По одному предмету на строку",
+      input: { value: (c.inventory || []).join("\n"), placeholder: "лук\nзелье лечения" } });
+    if (text === null) return;
+    const items = text.split("\n").map((s) => s.trim()).filter(Boolean);
+    try {
+      const r = await api.req("PUT", `/api/games/${this.game.id}/inventory`, { items });
+      c.inventory = r.items;
+      this.renderSheet();
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  async addQuest() {
+    const title = await this.dialog({ title: "Новый квест", ok: "Добавить",
+      input: { placeholder: "Название" } });
+    if (!title || !title.trim()) return;
+    try {
+      this.game.quests = await api.req("PUT", `/api/games/${this.game.id}/quests`,
+        { quests: [...(this.game.quests || []), { title: title.trim(), status: "active", note: "" }] });
+      this.renderSheet();
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  async renameQuest(i) {
+    i = +i;
+    const q = (this.game.quests || [])[i];
+    if (!q) return;
+    const title = await this.dialog({ title: "Квест", ok: "Сохранить", input: { value: q.title } });
+    if (!title || !title.trim()) return;
+    try {
+      this.game.quests = await api.req("PUT", `/api/games/${this.game.id}/quests`,
+        { quests: this.game.quests.map((x, j) => (j === i ? { ...x, title: title.trim() } : x)) });
+      this.renderSheet();
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  async cycleQuest(i) {
+    i = +i;
+    const order = ["active", "done", "failed"];
+    try {
+      this.game.quests = await api.req("PUT", `/api/games/${this.game.id}/quests`,
+        { quests: this.game.quests.map((x, j) => (j === i
+            ? { ...x, status: order[(order.indexOf(x.status) + 1) % 3] } : x)) });
+      this.renderSheet();
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  async delQuest(i) {
+    i = +i;
+    const q = (this.game.quests || [])[i];
+    if (!q) return;
+    const ok = await this.dialog({ title: "Удалить квест?", text: q.title, ok: "Удалить", danger: true });
+    if (!ok) return;
+    try {
+      this.game.quests = await api.req("PUT", `/api/games/${this.game.id}/quests`,
+        { quests: this.game.quests.filter((_, j) => j !== i) });
+      this.renderSheet();
+    } catch (e) { this.toast(e.message, "err"); }
   },
 
   // карточка знания по клику (имя НПС в тексте или «Герои истории»)
@@ -936,6 +1027,8 @@ const ui = {
           this.renderLore();
         } else if (event === "choices") {
           this._pendingChoices = p.choices;
+        } else if (event === "levelup") {
+          this._leveled = p.level;
         } else if (event === "death") {
           this._death = p.name;
         } else if (event === "error") {
@@ -957,6 +1050,10 @@ const ui = {
       if (this._death) {
         this.toast(`${this._death} пал. История окончена.`, "err");
         this._death = null;
+      }
+      if (this._leveled) {
+        this.toast(`Новый уровень: ${this._leveled}! Очко характеристики — в листе героя`, "ok");
+        this._leveled = null;
       }
       if (this.tts) this.speak(narrative);
     }

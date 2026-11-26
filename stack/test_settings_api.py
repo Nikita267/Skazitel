@@ -431,6 +431,53 @@ try:
         lambda a: a.get("lore", []) == [])
     check("запись, удалённая за время генерации, не воскрешается", gone_case, "")
 
+    # ---------- T14. прокачка: уровни и трата очков ----------
+    print("T14 прокачка")
+    from app.main import _level_for_xp
+    check("уровень 1 при 0 xp", _level_for_xp(0), 1)
+    check("уровень 2 ровно на 100", _level_for_xp(100), 2)
+    check("граница 299/300", (_level_for_xp(299), _level_for_xp(300)), (2, 3))
+    check("уровень 5 на 1000", _level_for_xp(1000), 5)
+    r = client.post(f"/api/games/{cid}/character", json={"character": hero_sheet})
+    check("герой создан в партии", r.status_code == 200 and r.json().get("name"), "Лэн")
+    g = storage.load(cid)
+    g["character"]["stat_points"] = 2
+    storage.save(g)
+    r = client.post(f"/api/games/{cid}/spend-stat", json={"stat": "str"})
+    j = r.json()
+    check("трата очка: стата выросла, очко списано",
+          r.status_code == 200 and j["stats"]["str"] == 11 and j["stat_points"] == 1, str(j)[:160])
+    r = client.post(f"/api/games/{cid}/spend-stat", json={"stat": "luck"})
+    check("неизвестная стата -> 400", r.status_code == 400, f"got {r.status_code}")
+    g = storage.load(cid)
+    g["character"]["stat_points"] = 0
+    storage.save(g)
+    r = client.post(f"/api/games/{cid}/spend-stat", json={"stat": "dex"})
+    check("нет очков -> 400", r.status_code == 400, f"got {r.status_code}")
+
+    # ---------- T15. управление квестами ----------
+    print("T15 квесты")
+    r = client.put(f"/api/games/{cid}/quests", json={"quests": [
+        {"title": "Найти маяк", "status": "done", "note": "найден"},
+        {"title": "", "status": "active"},
+        {"title": "Спастись", "status": "чушь"},
+        {"title": "  Спасти кота  ", "note": "x" * 500}]})
+    j = r.json()
+    check("квесты: пустой заголовок отброшен, статус нормализован, поля обрезаны",
+          len(j) == 3 and j[1]["status"] == "active" and j[2]["title"] == "Спасти кота"
+          and len(j[2]["note"]) <= 200, str(j)[:200])
+    check("квесты в партии после PUT", client.get(f"/api/games/{cid}").json()["quests"], j)
+
+    # ---------- T16. редактор инвентаря ----------
+    print("T16 инвентарь")
+    r = client.put(f"/api/games/{cid}/inventory", json={"items": [
+        "  лук ", "лук", "", "стрелы", "x" * 200, 5]})
+    j = r.json()
+    check("инвентарь: обрезка/дедуп/чистка",
+          j["items"][:3] == ["лук", "стрелы", "x" * 60], str(j)[:160])
+    check("инвентарь сохранён в партии",
+          (storage.load(cid)["character"]["inventory"] == j["items"]), True)
+
     print(f"\nИтог: ok={passed} FAIL={failed}")
 finally:
     restore_cfg()

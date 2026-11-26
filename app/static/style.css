@@ -366,6 +366,19 @@ input[type=number] { -moz-appearance: textfield; }
 .hero-card .hc-del { color: var(--muted); flex: none; cursor: pointer; }
 .hero-card .hc-del:hover { color: #c66; }
 
+/* уровень, опыт, очки характеристик */
+.lvl { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border-radius: 10px; background: var(--gold-soft); color: var(--gold); font-size: 11.5px; }
+.xpline { position: relative; display: block; height: 4px; border-radius: 2px; background: var(--bg3); margin: 6px 0 2px; overflow: hidden; }
+.xpline i { position: absolute; top: 0; bottom: 0; left: 0; border-radius: 2px; background: var(--gold-dim); }
+.xpnum { font-size: 10.5px; color: var(--muted); margin: 0 0 4px; }
+.statup { width: 20px; height: 18px; padding: 0; background: none; border: 1px solid var(--gold-dim); border-radius: 6px; color: var(--gold); font-size: 13px; line-height: 1; }
+
+/* кнопки квестов и правки инвентаря */
+.qbtn { width: 20px; height: 18px; padding: 0; background: none; border: none; color: var(--muted); vertical-align: middle; }
+.qbtn:hover { color: var(--gold); }
+.qbtns { float: right; display: inline-flex; gap: 2px; }
+h3 .qbtn { margin-left: 6px; }
+
 /* ---------- ввод ---------- */
 .notebar { padding: 2px 20px 0; border-top: 1px solid var(--border); background: rgba(13,15,20,.92); }
 .note-mark { font-size: 11px; color: var(--gold); border: 1px solid var(--gold-dim); border-radius: 9px; padding: 0 7px; margin-left: 6px; }
