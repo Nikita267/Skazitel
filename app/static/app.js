@@ -454,7 +454,9 @@ const ui = {
     $("#btn-send").disabled = on;
     $("#btn-regen").disabled = on;
     $("#btn-cont").disabled = on || !this._canContinue();
-    $$(".choices button, .sidebtns button, .dice-tools button").forEach((b) => { b.disabled = on; });
+    $("#vn-cont").disabled = on || !this._canContinue();
+    $("#vn-send").disabled = on;
+    $$(".choices button, .sidebtns button, .dice-tools button, .vn-input button").forEach((b) => { b.disabled = on; });
   },
 
   _canContinue() {
@@ -886,7 +888,8 @@ const ui = {
     this.setBusy(false);
     this.pinToBottom();
     this.updateVN();
-    $("#action").focus({ preventScroll: true });
+    // фокус — в поле того слоя, который сейчас виден (обычный чат или новелла)
+    (!$("#vn-overlay").hidden ? $("#vn-action") : $("#action")).focus({ preventScroll: true });
     if (narrative && this.autoImage) this.genImage("scene", null, true);
   },
 
@@ -922,6 +925,21 @@ const ui = {
     const last = this.game.messages.at(-1);
     if (!last || last.role !== "assistant") { this.toast("Последнее сообщение — не мастера", "info"); return; }
     await this.runTurn(`/api/games/${this.game.id}/regenerate`, {});
+  },
+
+  // ---------- управление внутри визуальной новеллы ----------
+  vnSend() {
+    const ta = $("#vn-action");
+    const text = ta.value.trim();
+    if (!text || this.busy) return;
+    ta.value = "";
+    fitVnAction();
+    this.sendAction(text);
+  },
+
+  vnCont() {
+    if (this.busy) return;
+    this.continueTurn();
   },
 
   async continueTurn() {
@@ -1167,7 +1185,9 @@ const ui = {
     $("#vn-bg").style.backgroundImage = img ? `url(${img})` : "linear-gradient(160deg,#151a26,#05060a)";
     const box = $("#vn-choices");
     box.innerHTML = "";
-    for (const b of $$(".choices button")) {
+    // только сами выборы (прямые дети .choices); инструменты чата заменяет
+    // постоянная панель ввода внизу новеллы (#vn-input)
+    for (const b of $$(".choices > button")) {
       const nb = document.createElement("button");
       nb.type = "button";
       nb.textContent = b.textContent;
@@ -1564,6 +1584,17 @@ function fitAction() {
 actionBox.addEventListener("input", fitAction);
 actionBox.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); ui.sendAction(); }
+});
+
+// поле ввода внутри визуальной новеллы
+const vnActionBox = $("#vn-action");
+function fitVnAction() {
+  vnActionBox.style.height = "auto";
+  vnActionBox.style.height = Math.min(120, vnActionBox.scrollHeight + 2) + "px";
+}
+vnActionBox.addEventListener("input", fitVnAction);
+vnActionBox.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); ui.vnSend(); }
 });
 
 // заметка мастеру: Enter/Ctrl+S — сохранить, Esc — закрыть

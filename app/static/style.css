@@ -467,10 +467,14 @@ input[type=number] { -moz-appearance: textfield; }
 .vn-text em { font-style: italic; }
 .vn-text strong { font-weight: 600; color: #ecd9a6; }
 .vn-text blockquote { margin: 0 0 .8em; padding: 4px 12px; font-style: italic; border-left: 2px solid var(--gold-dim); }
-.vn-choices { position: relative; z-index: 2; display: flex; flex-direction: column; gap: 8px; width: min(560px, 90vw); margin-bottom: 4vh; }
+.vn-choices { position: relative; z-index: 2; display: flex; flex-direction: column; gap: 8px; width: min(560px, 90vw); margin-bottom: 10px; }
 .vn-choices:empty { display: none; }
 .vn-choices button { justify-content: flex-start; text-align: left; padding: 10px 16px; background: rgba(28,32,43,.92); font-size: 14.5px; }
 .vn-choices button::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--gold); flex: none; }
+/* постоянная панель ввода новеллы: написать действие или продолжить рассказ */
+.vn-input { position: relative; z-index: 2; display: flex; gap: 8px; align-items: flex-end; width: min(560px, 90vw); margin-bottom: 4vh; }
+.vn-input textarea { flex: 1; resize: none; min-height: 40px; background: rgba(13,15,20,.82); border: 1px solid var(--border-strong); border-radius: 10px; padding: 10px 12px; font: inherit; font-size: 14.5px; line-height: 1.45; color: var(--text); }
+.vn-input textarea:focus { border-color: var(--gold-dim); outline: none; }
 
 /* ---------- просмотр картинки ---------- */
 .lightbox { position: fixed; inset: 0; z-index: 90; display: grid; place-items: center; padding: 24px; background: rgba(5,6,9,.94); cursor: zoom-out; animation: fade .15s ease; }

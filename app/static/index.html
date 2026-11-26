@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
-<link rel="stylesheet" href="style.css?v=31">
+<link rel="stylesheet" href="style.css?v=32">
 </head>
 <body>
 
@@ -339,6 +339,11 @@
   <button class="icon-btn vn-close" data-onclick="closeVN" title="Выйти"><span data-ic="close"></span></button>
   <div class="vn-text" id="vn-text"></div>
   <div class="vn-choices" id="vn-choices"></div>
+  <div class="vn-input" id="vn-input">
+    <textarea id="vn-action" rows="1" placeholder="Что делает ваш герой?  (Enter — отправить, Shift+Enter — новая строка)"></textarea>
+    <button class="icon-btn" id="vn-cont" data-onclick="vnCont" title="Продолжить обрезавшийся ответ"><span data-ic="play"></span></button>
+    <button class="primary send" id="vn-send" data-onclick="vnSend" title="Отправить"><span data-ic="send"></span></button>
+  </div>
 </div>
 
 <!-- ===== ПРОСМОТР КАРТИНКИ ===== -->
@@ -349,7 +354,7 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="icons.js?v=31"></script>
-<script src="app.js?v=31"></script>
+<script src="icons.js?v=32"></script>
+<script src="app.js?v=32"></script>
 </body>
 </html>
