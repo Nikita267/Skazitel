@@ -891,13 +891,14 @@ try:
         fake("z-image-Q8_0.gguf", 500)
         fake("pony-diffusion-v6-xl-Q8_0.gguf", 600)
         fake("Qwen3VL-8B-Instruct-Q4_K_M.gguf", 800)
+        fake("qwen-image-2.1-base-Q8_0.gguf", 700)
         fake("z_image_vae.safetensors", 100)
         fake("qwen_image_2.1_vae_bf16.safetensors", 100)
 
         scan = md.scan_models(mdir)
-        check("скан: 5 gguf, из них 2 диффузионных",
+        check("скан: 6 gguf, из них 3 диффузионных",
               (len(scan["ggufs"]), sum(1 for g in scan["ggufs"] if g["image"]), len(scan["vaes"]))
-              == (5, 2, 2), str(scan)[:160])
+              == (6, 3, 2), str(scan)[:160])
         pk = md.pick(mdir)
         check("мастер — крупнейший текстовый GGUF",
               pk["text"] == "qwen3-30b-a3b-q4_k_m.gguf", str(pk)[:160])
@@ -945,6 +946,16 @@ try:
         check("горячая смена: энкодер включается и крупнее мастера",
               (loose["text"], loose["encoder"]) == ("llama-mini.gguf", "qwen3-4b-instruct-2507-q4_k_m.gguf"),
               str(loose)[:140])
+        # мастер сам является нужным художнику энкодером (Qwen3VL + qwen-image):
+        # при запуске не грузим файл дважды, горячей смене — разрешаем
+        vl_pick = md.pick(mdir, prefer_text="Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+                          prefer_image="qwen-image-2.1-base-Q8_0.gguf")
+        check("мастер-энкодер: при запуске файл не грузится дважды",
+              vl_pick["encoder"] is None, str(vl_pick.get("encoder")))
+        vl_loose = md.pick(mdir, prefer_text="Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+                           prefer_image="qwen-image-2.1-base-Q8_0.gguf", strict_encoder=False)
+        check("мастер-энкодер: горячая смена совмещает роли",
+              vl_loose["encoder"] == "Qwen3VL-8B-Instruct-Q4_K_M.gguf", str(vl_loose.get("encoder")))
 
         # разбор заголовка GGUF (число слоёв) без загрузки весов
         import struct
@@ -1155,12 +1166,12 @@ try:
             def boom(prompt=""):
                 raise EOFError
 
-            sel = md.choose_models(scan, input_fn=scripted("3", "2"), say=quiet)
+            sel = md.choose_models(scan, input_fn=scripted("3", "3"), say=quiet)
             check("меню: выбраны конкретный мастер и конкретный художник",
                   (sel["text"], sel["image"], sel["no_sd"])
                   == ("qwen3-4b-instruct-2507-q4_k_m.gguf", "z-image-Q8_0.gguf", False),
                   str(sel)[:160])
-            sel = md.choose_models(scan, input_fn=scripted("", "3"), say=quiet)
+            sel = md.choose_models(scan, input_fn=scripted("", "4"), say=quiet)
             check("меню: Enter — автодетект мастера, «без художника» — no_sd",
                   (sel["text"], sel["image"], sel["no_sd"]) == ("", "", True), str(sel)[:160])
             sel = md.choose_models(scan, input_fn=scripted("", ""), say=quiet)
@@ -1169,12 +1180,12 @@ try:
             sel = md.choose_models(scan, input_fn=boom, say=quiet)
             check("меню: EOF (неинтерактивный запуск) — автодетект, без исключения",
                   (sel["text"], sel["image"], sel["no_sd"]) == ("", "", False), str(sel)[:120])
-            sel = md.choose_models(scan, input_fn=scripted("abc", "7", "1", "1"), say=quiet)
+            sel = md.choose_models(scan, input_fn=scripted("abc", "7", "1", "2"), say=quiet)
             check("меню: неверный ввод переспрашивает, затем принимает",
                   (sel["text"], sel["image"]) == ("qwen3-30b-a3b-q4_k_m.gguf",
                                                   "pony-diffusion-v6-xl-Q8_0.gguf"),
                   str(sel)[:160])
-            sel = md.choose_models(scan, input_fn=scripted("1"), say=quiet, ask_text=False)
+            sel = md.choose_models(scan, input_fn=scripted("2"), say=quiet, ask_text=False)
             check("меню: ask_text=False — про мастера не спрашивают",
                   (sel["text"], sel["image"]) == ("", "pony-diffusion-v6-xl-Q8_0.gguf"), str(sel)[:160])
             asks = {"n": 0}

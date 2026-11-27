@@ -356,6 +356,14 @@ def pick(models_dir: Path | None = None, prefer_image: str = "", prefer_text: st
                             and g["name"] != text["name"]), None)
             if encoder:
                 break
+        if encoder is None and not strict_encoder:
+            # единственный кандидат — сам мастер (Qwen3VL мастером при художнике
+            # qwen-image): горячей смене разрешаем совмещение ролей — движок
+            # грузит файл дважды, отдельной копией для текст-энкодера картинок
+            for hint in ENCODER_HINTS[style]:
+                encoder = next((g for g in texts if hint in g["name"].lower()), None)
+                if encoder:
+                    break
     if encoder and text and strict_encoder and encoder.get("size", 0) >= text.get("size", 0):
         # «энкодер» не меньше самого мастера: роли перепутаны (мастер явно мелкий) —
         # текст важнее картинок, энкодер не подключаем. Горячая смена (strict_encoder=False)
