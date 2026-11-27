@@ -96,6 +96,72 @@ def ext_reasoning_only(request):
                           content=sse(*events, "[DONE]"))
 
 
+def ext_reasoning_switchable(request):
+    """Думает в reasoning_content, пока в запросе нет параметра отключения."""
+    calls["external"] += 1
+    body = json.loads(request.content)
+    bodies.append(body)
+    if body.get("thinking") or body.get("reasoning"):
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              content=sse_tokens("чистый ответ"))
+    events = [json.dumps({"choices": [{"delta": {"reasoning_content": t}}]}) for t in ("дум", "дум")]
+    return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                          content=sse(*events, "[DONE]"))
+
+
+def ext_reasoning_picky(request):
+    """Понимает только reasoning:{enabled:false}; thinking отвергает с 400."""
+    calls["external"] += 1
+    body = json.loads(request.content)
+    bodies.append(body)
+    if "thinking" in body:
+        return httpx.Response(400, text='{"error": {"message": "Unrecognized request argument: thinking"}}')
+    if body.get("reasoning"):
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              content=sse_tokens("второй вариант"))
+    events = [json.dumps({"choices": [{"delta": {"reasoning_content": t}}]}) for t in ("дум", "дум")]
+    return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                          content=sse(*events, "[DONE]"))
+
+
+def ext_json_reasoning_switchable(request):
+    """JSON-вариант: думает, пока в запросе нет параметра отключения."""
+    calls["external"] += 1
+    body = json.loads(request.content)
+    bodies.append(body)
+    if body.get("thinking"):
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{\"ok\": 1}"}}]})
+    return httpx.Response(200, json={"choices": [{"message": {"content": "",
+                                                              "reasoning_content": "думаю"}}]})
+
+
+def ext_json_reasoning_picky(request):
+    """JSON-вариант привереды: thinking отвергает (400), reasoning принимает."""
+    calls["external"] += 1
+    body = json.loads(request.content)
+    if "thinking" in body:
+        return httpx.Response(400, text='{"error": {"message": "Unrecognized request argument: thinking"}}')
+    if body.get("reasoning"):
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{\"ok\": 2}"}}]})
+    return httpx.Response(200, json={"choices": [{"message": {"content": "", "reasoning_content": "дум"}}]})
+
+
+def ext_param_blind(request):
+    """Отвергает оба параметра отключения рассуждений (4xx); чистый запрос работает."""
+    calls["external"] += 1
+    body = json.loads(request.content)
+    if "thinking" in body or "reasoning" in body:
+        return httpx.Response(400, text='{"error": {"message": "Unrecognized request argument"}}')
+    return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                          content=sse_tokens("теперь чистый"))
+
+
+def local_json_reasoning_only(request):
+    """Локальная ветка отдала только рассуждения (thinking-GGUF в KoboldCpp)."""
+    calls["local"] += 1
+    return httpx.Response(200, json={"choices": [{"message": {"content": "", "reasoning_content": "дум"}}]})
+
+
 def ext_instream_error(request):
     """200, но внутри SSE-потока объект error (баланс, лимит — часть шлюзов так сигналят)."""
     calls["external"] += 1
@@ -157,6 +223,7 @@ async def main():
     saved_env = os.environ.get("SKAZITEL_TEST_LLM_KEY")
     saved_local, saved_ext = llm._local_session, llm._external_session
     saved_last = llm.last_provider
+    saved_reasoning = llm._reasoning_off
     try:
         os.environ.pop("SKAZITEL_TEST_LLM_KEY", None)
 
@@ -267,20 +334,86 @@ async def main():
         check("last_provider сброшен при неудачном запросе", llm.last_provider, None)
 
         # ---------- 2.5. thinking-модели и ошибки внутри потока ----------
+        # адаптивное выключение рассуждений: та же ветка повторяется с параметром
         set_chain("hybrid", "external")
+        llm._reasoning_off = None
+        calls.update(local=0, external=0); bodies.clear()
+        llm._local_session = lambda: fake_client(local_ok)
+        llm._external_session = lambda: fake_client(ext_reasoning_switchable)
+        out = "".join([t async for t in llm.chat_stream([{"role": "user", "content": "привет"}])])
+        check("рассуждения: ответ пришёл после повтора ветки", out, "чистый ответ")
+        check("рассуждения: у внешней было 2 попытки", calls["external"], 2)
+        check("рассуждения: вторая попытка с thinking off", bodies[-1].get("thinking"), {"type": "disabled"})
+        check("рассуждения: локальная не дёргалась", calls["local"], 0)
+        calls.update(external=0); bodies.clear()
+        out = "".join([t async for t in llm.chat_stream([{"role": "user", "content": "привет"}])])
+        check("рассуждения: сработавший параметр запомнен", bodies[0].get("thinking"), {"type": "disabled"})
+        check("рассуждения: повтор больше не нужен", calls["external"], 1)
+
+        # строгий сервер: thinking отвергает (400), reasoning принимает
+        llm._reasoning_off = None
+        calls.update(local=0, external=0); bodies.clear()
+        llm._external_session = lambda: fake_client(ext_reasoning_picky)
+        out = "".join([t async for t in llm.chat_stream([{"role": "user", "content": "привет"}])])
+        check("лестница: ответ через второй параметр", out, "второй вариант")
+        check("лестница: три попытки (чистый, 400, другой параметр)", calls["external"], 3)
+        check("лестница: запомнен работающий параметр", llm._reasoning_off, {"reasoning": {"enabled": False}})
+        calls.update(external=0)
+        out = "".join([t async for t in llm.chat_stream([{"role": "user", "content": "привет"}])])
+        check("лестница: следующий запрос сразу с ним", calls["external"], 1)
+
+        # рассуждения не выключаются ничем — фолбэк; память не отравляется
+        llm._reasoning_off = None
         calls.update(local=0, external=0)
         llm._local_session = lambda: fake_client(local_ok)
         llm._external_session = lambda: fake_client(ext_reasoning_only)
         out = "".join([t async for t in llm.chat_stream([{"role": "user", "content": "привет"}])])
-        check("фолбэк: только рассуждения -> локальная", out, "локальный ответ")
+        check("не выключается: фолбэк на локальную", out, "локальный ответ")
+        check("не выключается: перебраны оба параметра", calls["external"], 3)
+        calls.update(external=0)
+        out = "".join([t async for t in llm.chat_stream([{"role": "user", "content": "привет"}])])
+        check("не выключается: без пожизненной блокировки", calls["external"], 3)
+        check("не выключается: память чиста", llm._reasoning_off, None)
 
+        # транспортный сбой с запомненным параметром — сразу фолбэк, без лестницы
+        llm._reasoning_off = {"thinking": {"type": "disabled"}}
+        calls.update(local=0, external=0)
+        llm._local_session = lambda: fake_client(local_ok)
+        llm._external_session = lambda: fake_client(ext_500)
+        out = "".join([t async for t in llm.chat_stream([{"role": "user", "content": "привет"}])])
+        check("транспорт 500 с параметром: одна попытка", calls["external"], 1)
+        check("транспорт 500 с параметром: фолбэк на локальную", out, "локальный ответ")
+
+        llm._external_session = lambda: fake_client(ext_instream_error)
+        calls.update(external=0)
+        out = "".join([t async for t in llm.chat_stream([{"role": "user", "content": "привет"}])])
+        check("ошибка в потоке с параметром: одна попытка", calls["external"], 1)
+
+        # сервер стал отвергать оба параметра (4xx), чистый запрос работает:
+        # параметр забывается, следующая попытка — с чистого запроса
+        llm._reasoning_off = {"thinking": {"type": "disabled"}}
+        calls.update(local=0, external=0)
+        llm._local_session = lambda: fake_client(local_ok)
+        llm._external_session = lambda: fake_client(ext_param_blind)
+        out = "".join([t async for t in llm.chat_stream([{"role": "user", "content": "привет"}])])
+        check("отвергает параметры: фолбэк на локальную", out, "локальный ответ")
+        check("отвергает параметры: память очищена", llm._reasoning_off, None)
+        calls.update(local=0, external=0)
+        out = "".join([t async for t in llm.chat_stream([{"role": "user", "content": "привет"}])])
+        check("отвергает параметры: чистый запрос прошёл", out, "теперь чистый")
+
+        # обе ветки reasoning-only -> понятная ошибка
+        llm._reasoning_off = None
         llm._local_session = lambda: fake_client(ext_reasoning_only)
+        llm._external_session = lambda: fake_client(ext_reasoning_only)
         try:
             "".join([t async for t in llm.chat_stream([{"role": "user", "content": "x"}])])
             check("все ветки в рассуждениях -> LLMError", False, True)
         except LLMError as exc:
             check("все ветки в рассуждениях -> LLMError про thinking", "рассуждения" in str(exc), True)
 
+        # ошибки внутри SSE-потока
+        llm._reasoning_off = None
         calls.update(local=0, external=0)
         llm._local_session = lambda: fake_client(local_ok)
         llm._external_session = lambda: fake_client(ext_instream_error)
@@ -303,20 +436,6 @@ async def main():
         except LLMError as exc:
             check("токен затем ошибка: LLMError с причиной", "server overloaded" in str(exc), True)
         check("токен затем ошибка: локальная НЕ вызывалась (нет дублей)", calls["local"], 0)
-
-        # DeepSeek: thinking выключается в payload автоматически
-        set_chain("external")
-        config.external_base_url = "https://api.deepseek.com/v1"
-        calls.update(external=0); bodies.clear()
-        llm._external_session = lambda: fake_client(ext_ok)
-        out = "".join([t async for t in llm.chat_stream([{"role": "user", "content": "привет"}])])
-        check("deepseek: стрим работает", out, "внешний токен")
-        check("deepseek: в payload thinking отключён", bodies[-1].get("thinking"), {"type": "disabled"})
-
-        config.external_base_url = "https://api.example.com/v1"
-        calls.update(external=0); bodies.clear()
-        out = "".join([t async for t in llm.chat_stream([{"role": "user", "content": "привет"}])])
-        check("не-deepseek: thinking в payload не добавляется", "thinking" in bodies[-1], False)
 
         # ---------- 3. chat_json ----------
         set_chain("hybrid", "external")
@@ -359,21 +478,66 @@ async def main():
         except LLMError as exc:
             check("chat_json: все ветки брак -> LLMError со списком", "external" in str(exc), True)
 
-        # chat_json: не-стримовый ответ только с рассуждениями -> фолбэк
+        # chat_json: рассуждения выключаются повтором, параметр запомнен
+        llm._reasoning_off = None
+        set_chain("external")
+        calls.update(external=0); bodies.clear()
+        llm._external_session = lambda: fake_client(ext_json_reasoning_switchable)
+        res = await llm.chat_json([{"role": "user", "content": "hi"}])
+        check("chat_json: рассуждения выключены повтором", res, {"ok": 1})
+        check("chat_json: параметр запомнен", llm._reasoning_off, {"thinking": {"type": "disabled"}})
+
+        # chat_json: рассуждения не выключаются -> фолбэк на локальную
+        llm._reasoning_off = None
         set_chain("hybrid", "external")
         llm._local_session = lambda: fake_client(local_json({"choices": [{"message": {"content": "{\"ok\": 1}"}}]}))
         llm._external_session = lambda: fake_client(ext_json(
             {"choices": [{"message": {"content": "", "reasoning_content": "думаю"}}]}))
+        calls.update(local=0, external=0)
         res = await llm.chat_json([{"role": "user", "content": "hi"}])
         check("chat_json: только рассуждения -> фолбэк на локальную", res, {"ok": 1})
+        check("chat_json: у внешней было 3 попытки", calls["external"], 3)
+        llm._reasoning_off = None
 
-        # chat_json: DeepSeek тоже получает thinking off в payload
+        # chat_json: строгий сервер (4xx на thinking) — лестница работает и здесь
         set_chain("external")
-        config.external_base_url = "https://api.deepseek.com/v1"
-        llm._external_session = lambda: fake_client(ext_json({"choices": [{"message": {"content": "{\"ok\": 1}"}}]}))
-        bodies.clear()
-        await llm.chat_json([{"role": "user", "content": "hi"}])
-        check("deepseek: chat_json с thinking отключён", bodies[-1].get("thinking"), {"type": "disabled"})
+        calls.update(external=0)
+        llm._external_session = lambda: fake_client(ext_json_reasoning_picky)
+        res = await llm.chat_json([{"role": "user", "content": "hi"}])
+        check("chat_json: 4xx на параметр -> следующий параметр", res, {"ok": 2})
+        check("chat_json: три запроса (чистый, thinking, reasoning)", calls["external"], 3)
+        check("chat_json: запомнен reasoning", llm._reasoning_off, {"reasoning": {"enabled": False}})
+
+        # chat_json: локальная reasoning-only не отравляет память внешней ветки
+        llm._reasoning_off = None
+        set_chain("hybrid", "local")
+        calls.update(local=0, external=0)
+        llm._local_session = lambda: fake_client(local_json_reasoning_only)
+        llm._external_session = lambda: fake_client(ext_json_reasoning_switchable)
+        res = await llm.chat_json([{"role": "user", "content": "hi"}])
+        check("chat_json: локальные рассуждения -> внешняя с параметром", res, {"ok": 1})
+        check("chat_json: память выучена, не отравлена", llm._reasoning_off, {"thinking": {"type": "disabled"}})
+
+        # chat_json: ремонт JSON и лестница делят бюджет — максимум 3 запроса на ветку
+        seq = {"n": 0}
+
+        def ext_json_mixed(request):
+            seq["n"] += 1
+            calls["external"] += 1
+            if seq["n"] == 2:
+                return httpx.Response(200, json={"choices": [{"message": {"content": "",
+                                                                          "reasoning_content": "дум"}}]})
+            return httpx.Response(200, json={"choices": [{"message": {"content": "не JSON"}}]})
+
+        llm._reasoning_off = None
+        set_chain("hybrid", "external")
+        llm._local_session = lambda: fake_client(local_json({"choices": [{"message": {"content": "{\"ok\": 1}"}}]}))
+        llm._external_session = lambda: fake_client(ext_json_mixed)
+        calls.update(local=0, external=0)
+        res = await llm.chat_json([{"role": "user", "content": "hi"}])
+        check("chat_json: смешанный сбой -> фолбэк на локальную", res, {"ok": 1})
+        check("chat_json: бюджет ветки — 3 запроса", calls["external"], 3)
+        llm._reasoning_off = None
 
         # ---------- 4. сеттеры режимов ----------
         from app.llm import set_text_provider
@@ -404,6 +568,7 @@ async def main():
             os.environ["SKAZITEL_TEST_LLM_KEY"] = saved_env
         llm._local_session, llm._external_session = saved_local, saved_ext
         llm.last_provider = saved_last
+        llm._reasoning_off = saved_reasoning
 
 
 asyncio.run(main())

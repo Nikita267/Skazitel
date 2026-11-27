@@ -2,7 +2,7 @@
 
 Три режима (config.llm_provider):
   "local"    — только локальный KoboldCpp
-  "external" — только внешний API (OpenAI, OpenRouter, DeepSeek, LM Studio…)
+  "external" — только внешний OpenAI-совместимый API (любой сервис)
   "hybrid"   — цепочка из двух: сначала приоритетный (hybrid_text_primary),
                при сбое до первого токена запрос автоматически повторяется вторым.
 
@@ -64,13 +64,22 @@ def attribution_headers(kind: str) -> dict[str, str]:
     return {"HTTP-Referer": "http://127.0.0.1:8431", "X-Title": "Skazitel"}
 
 
-def _deepseek_tweaks(base_url: str) -> dict[str, Any]:
-    """DeepSeek V4 «думает» по умолчанию: рассуждения идут мимо content
-    (в delta.reasoning_content) и съедают весь лимит токенов — для игры они
-    не нужны, выключаем явно документированным параметром."""
-    if "deepseek.com" in (base_url or "").lower():
-        return {"thinking": {"type": "disabled"}}
-    return {}
+# Способы выключить режим рассуждений («thinking») у OpenAI-совместимых API.
+# Единого стандарта нет, поэтому применяем их по очереди и без привязки к
+# провайдеру — и только когда модель реально ушла в рассуждения: тогда токены
+# уходят в reasoning-поле мимо content и сжигают весь лимит.
+_REASONING_OFF: tuple[dict[str, Any], ...] = (
+    {"thinking": {"type": "disabled"}},   # DeepSeek, Anthropic-форма
+    {"reasoning": {"enabled": False}},    # OpenRouter
+)
+
+
+def _next_reasoning_param(current: dict[str, Any]) -> dict[str, Any] | None:
+    """Следующий способ выключения рассуждений после current ({} — первый)."""
+    for i, param in enumerate(_REASONING_OFF):
+        if param == current:
+            return _REASONING_OFF[i + 1] if i + 1 < len(_REASONING_OFF) else None
+    return _REASONING_OFF[0]
 
 
 class _InStreamError(Exception):
@@ -145,6 +154,11 @@ class LLMClient:
         )
         self._external: httpx.AsyncClient | None = None
         self._ext_kind: str = ""  # диалект, с которым создана внешняя сессия
+        # Параметр выключения рассуждений внешней ветки, подобранный на опыте:
+        # None — ещё не подобран (начинаем с чистого запроса), dict — проверенно
+        # сработавший. Поглощающего «запрета» нет: неработающий параметр
+        # забывается, в следующий раз подбор начнётся заново.
+        self._reasoning_off: dict[str, Any] | None = None
         self.last_provider: str | None = None  # кто ответил последним (для диагностики)
 
     # --- сессии ---
@@ -156,6 +170,7 @@ class LLMClient:
                 str(self._external.base_url).rstrip("/") != config.external_base_url
                 or self._ext_kind != config.external_kind):
             self._external = None  # адрес или диалект сменили — пересоздать на следующем обращении
+            self._reasoning_off = None  # опыт выключения рассуждений к новому адресу неприменим
         if self._external is None:
             key = os.environ.get(config.api_key_env, "")
             headers = {"Content-Type": "application/json"}
@@ -177,6 +192,7 @@ class LLMClient:
 
     async def reset_external(self) -> None:
         """Закрыть внешнюю сессию (после смены адреса/ключа или отката настроек)."""
+        self._reasoning_off = None
         if self._external is not None:
             old, self._external = self._external, None
             await old.aclose()
@@ -219,82 +235,109 @@ class LLMClient:
 
         Фолбэк срабатывает, если ветка упала ДО первого токена (нет связи,
         таймаут, ошибка HTTP, битый адрес), прислала ошибку внутри SSE-потока
-        или ответила без текста: пусто либо все токены ушли в рассуждения
-        (thinking-модели отдают их мимо content). Если поток оборвался
+        или ответила без текста: пусто либо все токены ушли в рассуждения.
+        Рассуждения («thinking» любой модели любого провайдера) пробуем
+        выключить точечным повтором той же ветки — параметр подбирается из
+        _REASONING_OFF; сработавший запоминается, переставший работать —
+        забывается (поглощающего «запрета» нет). Транспортные сбои (таймаут,
+        5xx) параметром не лечатся — сразу фолбэк. Если поток оборвался
         посреди ответа — повторять нельзя (двойной текст), поднимаем ошибку.
         """
         chain = provider_chain("text")
         last_error: Exception | None = None
         self.last_provider = None
         for prov in chain:
-            got_token = False
-            got_reasoning = False
-            try:
-                session, model = self._session_for(prov)
-                payload: dict[str, Any] = {
-                    "model": model,
-                    "messages": messages,
-                    "stream": True,
-                    "temperature": config.llm_temperature if temperature is None else temperature,
-                    "max_tokens": max_tokens,
-                }
-                if top_p is not None:
-                    payload["top_p"] = top_p
-                if prov == "external":
-                    payload.update(_deepseek_tweaks(config.external_base_url))
-                async with session.stream("POST", "/chat/completions", json=payload) as resp:
-                    resp.raise_for_status()
-                    async for line in resp.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
-                            break
-                        try:
-                            chunk = json.loads(data)
-                        except json.JSONDecodeError:
-                            continue
-                        if not isinstance(chunk, dict):
-                            continue
-                        err = chunk.get("error")
-                        if err is not None:
-                            msg = err.get("message") if isinstance(err, dict) else str(err)
-                            raise _InStreamError(f"{prov}: {_short_error(str(msg or 'ошибка в потоке'))}")
-                        try:
-                            delta = chunk["choices"][0]["delta"]
-                            text = delta.get("content") or ""
-                        except (KeyError, IndexError, AttributeError):
-                            continue
-                        if not text and (delta.get("reasoning_content") or delta.get("reasoning")):
-                            got_reasoning = True  # модель рассуждает — текста ещё нет
-                        if text:
-                            got_token = True
-                            self.last_provider = prov
-                            yield text
-                if not got_token:
+            # Стартовое состояние ветки: сработавший раньше параметр идёт сразу,
+            # иначе — чистый запрос (ничего не отправляем «на всякий случай»).
+            extra: dict[str, Any] = dict(self._reasoning_off or {}) if prov == "external" else {}
+            while True:
+                got_token = False
+                got_reasoning = False
+                try:
+                    session, model = self._session_for(prov)
+                    payload: dict[str, Any] = {
+                        "model": model,
+                        "messages": messages,
+                        "stream": True,
+                        "temperature": config.llm_temperature if temperature is None else temperature,
+                        "max_tokens": max_tokens,
+                    }
+                    if top_p is not None:
+                        payload["top_p"] = top_p
+                    payload.update(extra)
+                    async with session.stream("POST", "/chat/completions", json=payload) as resp:
+                        resp.raise_for_status()
+                        async for line in resp.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            data = line[5:].strip()
+                            if data == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(data)
+                            except json.JSONDecodeError:
+                                continue
+                            if not isinstance(chunk, dict):
+                                continue
+                            err = chunk.get("error")
+                            if err is not None:
+                                msg = err.get("message") if isinstance(err, dict) else str(err)
+                                raise _InStreamError(f"{prov}: {_short_error(str(msg or 'ошибка в потоке'))}")
+                            try:
+                                delta = chunk["choices"][0]["delta"]
+                                text = delta.get("content") or ""
+                            except (KeyError, IndexError, AttributeError):
+                                continue
+                            if not text and (delta.get("reasoning_content") or delta.get("reasoning")):
+                                got_reasoning = True  # модель рассуждает — текста ещё нет
+                            if text:
+                                got_token = True
+                                self.last_provider = prov
+                                yield text
+                    if got_token:
+                        if extra and prov == "external" and not got_reasoning:
+                            self._reasoning_off = extra  # параметр сработал — запомнить
+                        return
+                    if got_reasoning and prov == "external":
+                        nxt = _next_reasoning_param(extra)
+                        if nxt is not None:
+                            extra = nxt
+                            continue  # та же ветка, другой способ выключить рассуждения
+                        self._reasoning_off = None  # не выключается — в следующий раз с чистого
                     # 200 без единого токена контента — считаем ветку сбойной.
-                    # Отдельный случай: токены были, но ушли в рассуждения
-                    # (thinking-модели) — не маскируем это под «пустой ответ».
-                    if got_reasoning:
-                        last_error = RuntimeError(
-                            f"{prov}: модель потратила лимит на рассуждения (thinking) — "
-                            f"отключите режим рассуждений или увеличьте лимит токенов")
-                    else:
-                        last_error = RuntimeError(f"{prov}: пустой ответ")
-                    continue
-                return
-            except _InStreamError as exc:
-                if got_token:
-                    # часть текста уже ушла в SSE игроку — повтор даст дубликат
-                    raise LLMError(f"ошибка потока {prov} посреди генерации: {exc}") from exc
-                last_error = exc
-                continue  # ошибка до первого токена — фолбэк на следующую ветку
-            except (httpx.HTTPError, httpx.InvalidURL) as exc:
-                if got_token:
-                    raise LLMError(f"обрыв ответа от {prov} посреди генерации: "
-                                   f"{_short_error(str(exc)) or type(exc).__name__}") from exc
-                last_error = exc
-                continue  # фолбэк на следующую ветку цепочки
+                    # Отдельный случай: токены были, но ушли в рассуждения —
+                    # не маскируем это под «пустой ответ».
+                    last_error = RuntimeError(
+                        f"{prov}: модель потратила лимит на рассуждения (thinking) — "
+                        f"выберите модель без режима рассуждений или увеличьте лимит токенов"
+                        if got_reasoning else f"{prov}: пустой ответ")
+                    break
+                except _InStreamError as exc:
+                    if got_token:
+                        # часть текста уже ушла в SSE игроку — повтор даст дубликат
+                        raise LLMError(f"ошибка потока {prov} посреди генерации: {exc}") from exc
+                    last_error = exc
+                    break  # ошибка до первого токена — сразу фолбэк на следующую ветку
+                except httpx.HTTPStatusError as exc:
+                    if got_token:
+                        raise LLMError(f"обрыв ответа от {prov} посреди генерации: "
+                                       f"{_short_error(str(exc)) or type(exc).__name__}") from exc
+                    last_error = exc
+                    # 4xx при отправленном параметре — сервер мог его отвергнуть:
+                    # пробуем следующий; оба отвергнуты — забываем и начнём с чистого.
+                    if prov == "external" and extra and 400 <= exc.response.status_code < 500:
+                        nxt = _next_reasoning_param(extra)
+                        if nxt is not None:
+                            extra = nxt
+                            continue
+                        self._reasoning_off = None
+                    break  # прочие статусы — фолбэк на следующую ветку цепочки
+                except (httpx.HTTPError, httpx.InvalidURL) as exc:
+                    if got_token:
+                        raise LLMError(f"обрыв ответа от {prov} посреди генерации: "
+                                       f"{_short_error(str(exc)) or type(exc).__name__}") from exc
+                    last_error = exc
+                    break  # транспорт (таймаут, обрыв связи, 5xx) — сразу фолбэк
         raise LLMError(f"ни один провайдер не ответил ({', '.join(chain)}): "
                        f"{_short_error(str(last_error)) if last_error else 'нет веток'}")
 
@@ -306,44 +349,75 @@ class LLMClient:
         max_tokens: int = 400,
         top_p: float | None = None,
     ) -> dict[str, Any]:
-        """JSON-вызов по цепочке провайдеров. Повтор со строгим напоминанием при браке."""
+        """JSON-вызов по цепочке провайдеров. Повтор со строгим напоминанием при браке.
+
+        Ответ из одних рассуждений (thinking-модель сожгла лимит) — та же
+        ветка повторяется с параметром их отключения, как в chat_stream.
+        Ремонт JSON и подбор параметра делят один бюджет: максимум 3 запроса
+        на ветку.
+        """
         chain = provider_chain("text")
         last_error: Exception | None = None
         self.last_provider = None
         for prov in chain:
+            # как в chat_stream: сработавший параметр идёт сразу, иначе чистый запрос
+            extra: dict[str, Any] = dict(self._reasoning_off or {}) if prov == "external" else {}
+            strict = False
+            requests = 0
             try:
                 session, model = self._session_for(prov)
-                payload: dict[str, Any] = {
-                    "model": model,
-                    "messages": messages,
-                    "stream": False,
-                    "temperature": temperature,
-                    "max_tokens": max_tokens,
-                }
-                if top_p is not None:
-                    payload["top_p"] = top_p
-                if prov == "external":
-                    payload.update(_deepseek_tweaks(config.external_base_url))
-                for attempt in (1, 2):
+                while requests < 3:
+                    payload: dict[str, Any] = {
+                        "model": model,
+                        "messages": messages + ([{"role": "system",
+                                                  "content": "ОТВЕТ — строго валидный JSON одной строкой, "
+                                                             "без пояснений и без висячих запятых."}] if strict else []),
+                        "stream": False,
+                        "temperature": 0.1 if strict else temperature,
+                        "max_tokens": max_tokens,
+                    }
+                    if top_p is not None:
+                        payload["top_p"] = top_p
+                    payload.update(extra)
+                    requests += 1
                     try:
                         resp = await session.post("/chat/completions", json=payload)
                         resp.raise_for_status()
                         msg = resp.json()["choices"][0]["message"]
                         # content может быть None (отказ по политике у OpenAI-формы)
                         text = msg.get("content") or ""
-                        if not text and (msg.get("reasoning_content") or msg.get("reasoning")):
-                            raise ValueError("ответ состоит только из рассуждений (thinking) — "
-                                             "отключите режим рассуждений или увеличьте лимит токенов")
+                        reasoned = bool(msg.get("reasoning_content") or msg.get("reasoning"))
+                        if not text and reasoned:
+                            if prov == "external":
+                                nxt = _next_reasoning_param(extra)
+                                if nxt is not None:
+                                    extra = nxt
+                                    continue  # та же ветка, рассуждения выключаем иначе
+                                self._reasoning_off = None  # не выключается — начнём с чистого
+                            last_error = ValueError("ответ состоит только из рассуждений (thinking) — "
+                                                    "выберите модель без режима рассуждений или увеличьте лимит токенов")
+                            break
                         result = _extract_json(text)
+                        if extra and prov == "external" and not reasoned:
+                            self._reasoning_off = extra  # параметр сработал — запомнить
                         self.last_provider = prov
                         return result
+                    except httpx.HTTPStatusError as exc:
+                        last_error = exc
+                        # 4xx при отправленном параметре — могли отвергнуть его:
+                        # пробуем следующий; оба отвергнуты — забываем параметр.
+                        if prov == "external" and extra and 400 <= exc.response.status_code < 500:
+                            nxt = _next_reasoning_param(extra)
+                            if nxt is not None:
+                                extra = nxt
+                                continue
+                            self._reasoning_off = None
+                        break  # прочие статусы — эта ветка не справилась, фолбэк
                     except (httpx.HTTPError, httpx.InvalidURL, KeyError, IndexError, ValueError) as exc:
                         last_error = exc
-                        if attempt == 2:
-                            break  # эта ветка не справилась — фолбэк к следующей
-                        payload = {**payload, "temperature": 0.1,
-                                   "messages": messages + [{"role": "system",
-                                     "content": "ОТВЕТ — строго валидный JSON одной строкой, без пояснений и без висячих запятых."}]}
+                        if strict:
+                            break  # повтор уже был — эта ветка не справилась, фолбэк
+                        strict = True
             except (httpx.HTTPError, httpx.InvalidURL) as exc:
                 last_error = exc
                 continue  # ветка не смогла даже открыть сессию — фолбэк к следующей
