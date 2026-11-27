@@ -302,11 +302,14 @@ def _style_of(image_name: str) -> str | None:
     return None
 
 
-def pick(models_dir: Path | None = None, prefer_image: str = "", prefer_text: str = "") -> dict:
+def pick(models_dir: Path | None = None, prefer_image: str = "", prefer_text: str = "",
+         strict_encoder: bool = True) -> dict:
     """Собрать конфигурацию запуска из найденных файлов. None-поля — не нашли.
 
     Для каждой выбранной модели есть и имя (для отображения), и абсолютный
-    путь (для движка): у ярлыка/симлинка путь ведёт к цели.
+    путь (для движка): у ярлыка/симлинка путь ведёт к цели. strict_encoder —
+    эвристика запуска «энкодер крупнее мастера не подключаем»: при горячей
+    смене моделей (kcpps) художнику энкодер нужен всегда, там передают False.
     """
     scan = scan_models(models_dir)
     ggufs = scan["ggufs"]
@@ -353,9 +356,10 @@ def pick(models_dir: Path | None = None, prefer_image: str = "", prefer_text: st
                             and g["name"] != text["name"]), None)
             if encoder:
                 break
-    if encoder and text and encoder.get("size", 0) >= text.get("size", 0):
+    if encoder and text and strict_encoder and encoder.get("size", 0) >= text.get("size", 0):
         # «энкодер» не меньше самого мастера: роли перепутаны (мастер явно мелкий) —
-        # текст важнее картинок, энкодер не подключаем
+        # текст важнее картинок, энкодер не подключаем. Горячая смена (strict_encoder=False)
+        # энкодер оставляет: без него диффузионному художнику не с чем работать
         encoder = None
 
     vae = None
@@ -447,7 +451,9 @@ def build_kcpps(pk: dict, ctx: int = CONTEXT) -> dict:
         "model": pk.get("text_path") or pk["text"],
         "gpulayers": int(pk.get("gpul", 12)),
         "contextsize": ctx or CONTEXT,
-        "usecuda": True,
+        # usecuda — список строк: движок делает "lowvram" in usecuda,
+        # булеан роняет разбор конфига и экземпляр поднимается без моделей
+        "usecuda": ["normal"],
         "quantkv": "q8_0",
     }
     if pk.get("image"):

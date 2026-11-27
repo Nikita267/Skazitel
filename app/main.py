@@ -230,8 +230,13 @@ async def engine_models_status() -> dict[str, Any]:
         try:
             rm = await c.get(config.llm_base_url.rstrip("/") + "/model")
             if rm.status_code == 200:
-                name = str((rm.json() or {}).get("result") or "")
-                out["model"] = name.replace("\\", "/").split("/")[-1] or None
+                # koboldcpp отвечает "koboldcpp/<имя-без-.gguf>"; без моделей — "inactive"
+                name = str((rm.json() or {}).get("result") or "").replace("\\", "/").split("/")[-1]
+                for ext in (".gguf", ".kcpps", ".kcppt"):
+                    if name.lower().endswith(ext):
+                        name = name[: -len(ext)]
+                        break
+                out["model"] = name or None
         except (httpx.HTTPError, ValueError):
             pass
     return out
@@ -286,10 +291,12 @@ async def engine_models(req: EngineModelsReq) -> dict[str, Any]:
     ресурсы держат только активные модели. Неизменный выбор — no-op.
     """
     from . import models_detect
-    # скан/подбор могут резолвить ярлыки и читать заголовки GGUF — не в event loop
+    # скан/подбор могут резолвить ярлыки и читать заголовки GGUF — не в event loop;
+    # strict_encoder=False: при горячей смене художнику нужен его энкодер,
+    # даже если тот крупнее выбранного мастера (иначе диффузия не поднимется)
     new_pk = await asyncio.to_thread(
         models_detect.pick, prefer_text=req.text,
-        prefer_image="" if req.no_sd else req.image)
+        prefer_image="" if req.no_sd else req.image, strict_encoder=False)
     if req.no_sd:
         # пустой prefer_image в pick() — это автоподбор, а не «без художника»
         new_pk["image"] = None
@@ -303,6 +310,11 @@ async def engine_models(req: EngineModelsReq) -> dict[str, Any]:
     if req.no_sd:
         same = same and not current.get("image")
     if same:
+        # модели те же, но стиль настроек мог разъехаться (например, после ручной
+        # смены через консоль) — применяем выбор значит и примиряем стиль
+        if new_pk.get("style") in images.STYLES and config.image_style != new_pk["style"]:
+            config.image_style = new_pk["style"]  # type: ignore[assignment]
+            save_config(config)
         return {"changed": False, "text": new_pk["text"], "image": new_pk.get("image")}
 
     prev_pick = models_detect.PICK_PATH.read_text(encoding="utf-8") \

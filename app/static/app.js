@@ -1029,17 +1029,33 @@ const ui = {
       return;
     }
     out.textContent = "Перезагружаю модель в движке…";
-    const want = (r.text || "").toLowerCase();
+    // движок отдаёт имя без расширения ("koboldcpp/имя") — сравниваем по стволу
+    const want = (r.text || "").toLowerCase().replace(/\.(gguf|kcpps|kcppt)$/i, "");
     const t0 = Date.now();
+    let mismatch = 0;
     for (;;) {
       await new Promise((res) => setTimeout(res, 3000));
       let st;
       try { st = await api.req("GET", "/api/engine/models/status"); }
       catch (e) { st = null; }
-      if (st && st.up && st.model && st.model.toLowerCase() === want) {
-        out.textContent = `Готово: мастер ${st.model}` + (r.image ? `, художник ${r.image}` : "");
-        this._renderModelsInfo();
-        return;
+      if (st && st.up && st.model) {
+        const got = String(st.model).toLowerCase();
+        if (got === want) {
+          out.textContent = `Готово: мастер ${st.model}` + (r.image ? `, художник ${r.image}` : "");
+          this._renderModelsInfo();
+          return;
+        }
+        mismatch += 1;   // движок жив, но модель другая: не принята либо откат
+        if (mismatch >= 3) {
+          out.className = "diag-out err";
+          out.textContent = got === "inactive"
+            ? "Движок поднялся без моделей — конфигурация не принята, причина в консоли движка"
+            : `Движок вернулся с прежней моделью (${st.model}) — новая не поднялась, подробности в консоли движка`;
+          this._renderModelsInfo();
+          return;
+        }
+      } else {
+        mismatch = 0;   // порт лежит — модель грузится, это нормально
       }
       if (Date.now() - t0 > 180000) {
         out.className = "diag-out err";

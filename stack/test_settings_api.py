@@ -54,7 +54,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, ["skazitel.kcpps"])
             return
         if self.path.endswith("/model"):
-            self._json(200, {"result": "C:/models/" + ENG["model"]})
+            # реальный формат koboldcpp: "koboldcpp/<имя-без-.gguf>"
+            self._json(200, {"result": "koboldcpp/" + ENG["model"].rsplit(".", 1)[0]})
             return
         if self.path.endswith("/models"):
             # каталог в духе OpenRouter: у моделей есть output_modalities
@@ -939,6 +940,11 @@ try:
         small = md.pick(mdir, prefer_text="llama-mini.gguf")
         check("мелкий мастер: энкодер крупнее него не подключается",
               (small["text"], small["encoder"]) == ("llama-mini.gguf", None), str(small)[:140])
+        # но горячей смене энкодер нужен художнику независимо от размера мастера
+        loose = md.pick(mdir, prefer_text="llama-mini.gguf", strict_encoder=False)
+        check("горячая смена: энкодер включается и крупнее мастера",
+              (loose["text"], loose["encoder"]) == ("llama-mini.gguf", "qwen3-4b-instruct-2507-q4_k_m.gguf"),
+              str(loose)[:140])
 
         # разбор заголовка GGUF (число слоёв) без загрузки весов
         import struct
@@ -1283,6 +1289,7 @@ try:
         def fake27(name, size):
             (mdir27 / name).write_bytes(b"\0" * size)
         fake27("qwen3-30b-a3b-q4_k_m.gguf", 3000)
+        fake27("qwen3-4b-instruct-2507-q4_k_m.gguf", 400)
         fake27("llama-mini.gguf", 100)
         fake27("z-image-Q8_0.gguf", 500)
         fake27("pony-diffusion-v6-xl-Q8_0.gguf", 600)
@@ -1296,11 +1303,14 @@ try:
         check("kcpps: мастер/слои/квант по pick",
               (ks["model"].endswith("qwen3-30b-a3b-q4_k_m.gguf"), ks["gpulayers"], ks["quantkv"])
               == (True, pk27["gpul"], "q8_0"), str(ks)[:160])
-        check("kcpps: художник/VAE/флеш-внимание на месте",
+        check("kcpps: художник/VAE/энкодер/флеш-внимание на месте",
               (ks["sdmodel"].endswith("z-image-Q8_0.gguf"), ks["sdvae"].endswith("z_image_vae.safetensors"),
-               ks.get("sdflashattention")) == (True, True, True), str(ks)[:160])
+               ks.get("sdllm", "").endswith("qwen3-4b-instruct-2507-q4_k_m.gguf"), ks.get("sdflashattention"))
+              == (True, True, True, True), str(ks)[:160])
         check("kcpps: host/port не входят (движок при смене их не трогает)",
               not any(k in ks for k in ("host", "port")), str(sorted(ks))[:120])
+        check("kcpps: usecuda — список строк (движок делает 'in' по нему)",
+              ks.get("usecuda") == ["normal"], repr(ks.get("usecuda")))
         ks_nosd = md27.build_kcpps({**pk27, "image": None, "image_path": None})
         check("kcpps: без художника sd-полей нет",
               not any(k.startswith("sd") for k in ks_nosd), str(sorted(ks_nosd))[:120])
@@ -1317,9 +1327,9 @@ try:
         md27.save_pick(pk27)
 
         st = client.get("/api/engine/models/status").json()
-        check("статус: up/admin/model",
+        check("статус: up/admin/model (нормализован без koboldcpp/ и .gguf)",
               (st.get("up"), st.get("admin"), st.get("model"))
-              == (True, True, "qwen3-30b-a3b-q4_k_m.gguf"), str(st))
+              == (True, True, "qwen3-30b-a3b-q4_k_m"), str(st))
         ENG["admin"] = False
         st = client.get("/api/engine/models/status").json()
         check("статус: без админ-API честно видно", (st.get("up"), st.get("admin")) == (True, False), str(st))
@@ -1330,6 +1340,11 @@ try:
         j = r.json()
         check("тот же выбор: changed=False", (r.status_code, j.get("changed")) == (200, False), str(j)[:160])
         check("тот же выбор: движок не дёргался", ENG["reloads"] == [], str(ENG["reloads"]))
+        cfg.config.image_style = "pony"   # стиль разъехался при том же выборе
+        r = client.put("/api/engine/models", json={"text": "", "image": ""})
+        check("тот же выбор: рассинхрон стиля всё равно примиряется",
+              cfg.config.image_style == "zimage" and r.json().get("changed") is False,
+              cfg.config.image_style)
 
         # смена мастера и художника -> reload_config с kcpps, pick и стиль обновлены
         r = client.put("/api/engine/models",
@@ -1350,7 +1365,7 @@ try:
         check("смена: стиль настроек синхронизирован с художником",
               cfg.config.image_style == "pony", cfg.config.image_style)
         st = client.get("/api/engine/models/status").json()
-        check("смена: статус видит новую модель", st.get("model") == "llama-mini.gguf", str(st))
+        check("смена: статус видит новую модель", st.get("model") == "llama-mini", str(st))
 
         # без художника: kcpps без sd-полей, pick без image
         ENG.update(reloads=[])
