@@ -17,6 +17,7 @@ stack/koboldcpp.exe
 
 # Локальные заметки и спеки разработки
 docs/
+CLAUDE.md
 
 # рантайм-артефакты запуска движка
 stack/kobold_launch.log
