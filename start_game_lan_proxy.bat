@@ -50,7 +50,7 @@ REM KoboldCpp uzhe zapushchen? Esli net - podnimaem v otdel'nom okne
 powershell -NoProfile -Command "exit [int](-not (Test-NetConnection -ComputerName 127.0.0.1 -Port 5001 -InformationLevel Quiet -WarningAction SilentlyContinue))" >nul 2>&1
 if errorlevel 1 (
     echo KoboldCpp ne zapushchen - startuju dvizhok...
-    start "KoboldCpp" cmd /c "stack\run_kobold.bat"
+    start "KoboldCpp" cmd /c "stack\run_kobold.bat --auto"
     timeout /t 40 /nobreak >nul
 )
 

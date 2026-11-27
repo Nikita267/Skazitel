@@ -1114,6 +1114,62 @@ try:
             check("художник отключён -> style_mismatch не горит",
                   j2["style_mismatch"] is False and j2["picked"].get("image_disabled") is True, "")
             md.PICK_PATH = pick_file
+
+            # интерактивный выбор моделей (--choose в run_kobold.bat)
+            def scripted(*answers):
+                it = iter(answers)
+                return lambda prompt="": next(it)
+
+            def quiet(*a, **k):
+                return None  # меню в лог теста не пишем
+
+            def boom(prompt=""):
+                raise EOFError
+
+            sel = md.choose_models(scan, input_fn=scripted("3", "2"), say=quiet)
+            check("меню: выбраны конкретный мастер и конкретный художник",
+                  (sel["text"], sel["image"], sel["no_sd"])
+                  == ("qwen3-4b-instruct-2507-q4_k_m.gguf", "z-image-Q8_0.gguf", False),
+                  str(sel)[:160])
+            sel = md.choose_models(scan, input_fn=scripted("", "3"), say=quiet)
+            check("меню: Enter — автодетект мастера, «без художника» — no_sd",
+                  (sel["text"], sel["image"], sel["no_sd"]) == ("", "", True), str(sel)[:160])
+            sel = md.choose_models(scan, input_fn=scripted("", ""), say=quiet)
+            check("меню: Enter везде — чистый автодетект",
+                  (sel["text"], sel["image"], sel["no_sd"]) == ("", "", False), "")
+            sel = md.choose_models(scan, input_fn=boom, say=quiet)
+            check("меню: EOF (неинтерактивный запуск) — автодетект, без исключения",
+                  (sel["text"], sel["image"], sel["no_sd"]) == ("", "", False), str(sel)[:120])
+            sel = md.choose_models(scan, input_fn=scripted("abc", "7", "1", "1"), say=quiet)
+            check("меню: неверный ввод переспрашивает, затем принимает",
+                  (sel["text"], sel["image"]) == ("qwen3-30b-a3b-q4_k_m.gguf",
+                                                  "pony-diffusion-v6-xl-Q8_0.gguf"),
+                  str(sel)[:160])
+            sel = md.choose_models(scan, input_fn=scripted("1"), say=quiet, ask_text=False)
+            check("меню: ask_text=False — про мастера не спрашивают",
+                  (sel["text"], sel["image"]) == ("", "pony-diffusion-v6-xl-Q8_0.gguf"), str(sel)[:160])
+            asks = {"n": 0}
+
+            def counting(prompt=""):
+                asks["n"] += 1
+                return "1"
+
+            scan_one = {"ggufs": [g for g in scan["ggufs"]
+                                  if g["name"] in ("qwen3-30b-a3b-q4_k_m.gguf",
+                                                   "pony-diffusion-v6-xl-Q8_0.gguf")],
+                        "vaes": [], "dir": scan["dir"], "exists": True}
+            sel = md.choose_models(scan_one, input_fn=counting, say=quiet)
+            check("меню: единственный кандидат мастера — вопрос не задаётся",
+                  (asks["n"], sel["text"], sel["image"])
+                  == (1, "", "pony-diffusion-v6-xl-Q8_0.gguf"), str(sel)[:160])
+
+            root = Path(__file__).resolve().parent.parent
+            rk = (root / "stack" / "run_kobold.bat").read_text(encoding="utf-8", errors="replace")
+            check("run_kobold.bat вызывает --choose", "--choose" in rk, "")
+            for bname in ("start_game.bat", "start_game_lan.bat",
+                          "start_game_proxy.bat", "start_game_lan_proxy.bat"):
+                btxt = (root / bname).read_text(encoding="utf-8", errors="replace")
+                check(f"{bname}: движок с --auto", "run_kobold.bat --auto" in btxt, "")
         finally:
             md.MODELS_DIR, md.PICK_PATH = saved_md
     finally:

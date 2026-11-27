@@ -4,6 +4,9 @@ title KoboldCpp - avtodetekt modelej (master + hudozhnik)
 cd /d %~dp0
 
 REM ================================================================
+REM  Pri zapuske skript predlozhit vybrat modeli mastera i hudozhnika
+REM  (prostoj Enter - avtomaticheskij podbor). Polnyj stack (start_game.bat)
+REM  zapuskaet dvizhok s --auto, bez voprosov.
 REM  Prosto zapustite etot fajl - ostal'noe sdelaet skript:
 REM   - modeli opredeljajutsja avtomaticheski po soderzhimomu stack\models
 REM     (krupnejshij tekstovyj GGUF - master, diffuzionnyj - hudozhnik);
@@ -22,5 +25,5 @@ if errorlevel 1 (
     exit /b 1
 )
 
-python "%~dp0..\app\models_detect.py" --launch %*
+python "%~dp0..\app\models_detect.py" --launch --choose %*
 pause

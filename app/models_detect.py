@@ -666,9 +666,74 @@ def _say(msg: str) -> None:
     print(msg)
 
 
+def _menu(title: str, entries: list[str], input_fn, say) -> int:
+    """Показать нумерованный список и вернуть индекс; 0 — «автоматически».
+
+    Пустой ввод (Enter) и неинтерактивный stdin (EOF) дают автодетект;
+    пять неверных вводов подряд — тоже, чтобы не зацикливать запуск.
+    """
+    say("")
+    say(title)
+    for i, e in enumerate(entries):
+        say(f"  {i}. {e}")
+    for _ in range(5):
+        try:
+            raw = (input_fn("Ваш выбор [0]: ") or "").strip()
+        except (EOFError, OSError):
+            return 0
+        if not raw:
+            return 0
+        if raw.isdigit() and int(raw) < len(entries):
+            return int(raw)
+        say(f"Введите число от 0 до {len(entries) - 1} или просто Enter.")
+    return 0
+
+
+def choose_models(scan: dict | None = None, input_fn=input, say=_say,
+                  ask_text: bool = True, ask_image: bool = True) -> dict | None:
+    """Интерактивный выбор мастера и художника из найденных моделей.
+
+    Возвращает {"text": имя, "image": имя, "no_sd": bool} — пустые поля
+    означают автодетект (так же, как флаги --text/--image без значения).
+    None — выбирать не из чего. Явные переопределения (--text/--image/--no-sd)
+    гасят соответствующий вопрос: пользователь уже решил.
+    """
+    scan = scan if scan is not None else scan_models()
+    ggufs = scan.get("ggufs") or []
+    if not ggufs:
+        return None
+    texts = [g for g in ggufs if not g["image"]]
+    images = [g for g in ggufs if g["image"]]
+    out = {"text": "", "image": "", "no_sd": False}
+
+    say("")
+    say("Выбор моделей (Enter — автоматический подбор)")
+    if ask_text and len(texts) >= 2:
+        entries = [f"автоматически (крупнейший GGUF: {texts[0]['name']})"]
+        entries += [f"{g['name']} ({g['size_gb']} ГБ)" for g in texts]
+        idx = _menu("Мастер (текстовая модель):", entries, input_fn, say)
+        if idx > 0:
+            out["text"] = texts[idx - 1]["name"]
+    if ask_image and images:
+        entries = ["автоматически (zimage -> qwen -> pony -> прочие)"]
+        entries += [f"{g['name']} ({g['size_gb']} ГБ, стиль {_style_of(g['name']) or 'неизвестен'})"
+                    for g in images]
+        entries.append("без художника (только текст)")
+        idx = _menu("Художник (модель картинок):", entries, input_fn, say)
+        if idx == len(entries) - 1:
+            out["no_sd"] = True
+        elif idx > 0:
+            out["image"] = images[idx - 1]["name"]
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Автодетект моделей KoboldCpp для «Сказителя»")
     ap.add_argument("--launch", action="store_true", help="запустить koboldcpp.exe (иначе только показать)")
+    ap.add_argument("--choose", action="store_true",
+                    help="спросить у пользователя модели мастера и художника (меню)")
+    ap.add_argument("--auto", action="store_true",
+                    help="без вопросов даже при --choose (для запуска полного стека)")
     ap.add_argument("--text", default="", help="переопределить модель мастера (имя файла)")
     ap.add_argument("--image", default="", help="переопределить модель художника (имя файла)")
     ap.add_argument("--gpul", type=int, default=0, help="переопределить число слоёв LLM в VRAM")
@@ -678,11 +743,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=PORT)
     a = ap.parse_args(argv)
 
-    pk = pick(prefer_text=a.text, prefer_image="" if a.no_sd else a.image)
+    # выбор моделей: явные флаги важнее меню, меню включается только в живом
+    # терминале (start_game*.bat передаёт --auto — полный стек не спрашивает)
+    prefer_text, prefer_image, no_sd = a.text, "" if a.no_sd else a.image, a.no_sd
+    if a.choose and not a.auto and sys.stdin and sys.stdin.isatty():
+        sel = choose_models(ask_text=not a.text, ask_image=not (a.image or a.no_sd))
+        if sel:
+            prefer_text = sel["text"] or prefer_text
+            if sel["no_sd"]:
+                no_sd, prefer_image = True, ""
+            elif sel["image"]:
+                prefer_image = sel["image"]
+    pk = pick(prefer_text=prefer_text, prefer_image=prefer_image)
     if a.gpul:
         pk["gpul"] = a.gpul
     pk["port"] = a.port
-    if a.no_sd:
+    if no_sd:
         pk["image"] = None
         pk["image_path"] = None
         pk["image_gb"] = 0
