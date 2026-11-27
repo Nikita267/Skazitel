@@ -946,6 +946,22 @@ try:
         check("железо определяется без падений, RAM видна",
               isinstance(hw_real, dict) and hw_real.get("ram_gb", 0) > 0, str(hw_real)[:120])
         check("в выборе есть блок железа", isinstance(pk.get("hw"), dict), "")
+        # prefer_* терпим к регистру и пути
+        up = md.pick(mdir, prefer_text="LLAMA-MINI.GGUF")
+        check("prefer без учёта регистра находит модель", up["text"] == "llama-mini.gguf", str(up)[:120])
+        pathed = md.pick(mdir, prefer_text="C:/any/dir/llama-mini.gguf")
+        check("prefer с путём берёт базовое имя", pathed["text"] == "llama-mini.gguf", "")
+        # VAE-подсказка понимает написание «zimage» (без классического z_image_vae рядом)
+        mdir2 = Path(tempfile.mkdtemp(prefix="sk_models_zv_"))
+        try:
+            (mdir2 / "qwen3-30b.gguf").write_bytes(b"\0" * 3000)
+            (mdir2 / "zimage-model.gguf").write_bytes(b"\0" * 550)
+            (mdir2 / "zimage_vae.safetensors").write_bytes(b"\0" * 90)
+            zv = md.pick(mdir2, prefer_image="zimage-model.gguf")
+            check("vae подбирается и по написанию zimage", zv["vae"] == "zimage_vae.safetensors", str(zv)[:140])
+        finally:
+            shutil.rmtree(mdir2, ignore_errors=True)
+
 
         # лестница автоперебора конфигураций запуска
         ladder = md.retry_ladder({})
@@ -974,17 +990,51 @@ try:
         saved_stack = md.STACK_DIR
         md.STACK_DIR = Path(tempfile.mkdtemp(prefix="sk_fake_stack_"))
         try:
-            proc, rc, tail = md._run_until_ready([sys.executable, "-c", fake_ok],
-                                                 free_port, md.STACK_DIR / "t.log")
+            lf = (md.STACK_DIR / "t.log").open("a", encoding="utf-8")
+            try:
+                proc, rc, tail = md._run_until_ready([sys.executable, "-c", fake_ok],
+                                                     free_port, lf, [False])
+            finally:
+                lf.close()
             check("движок поднял порт — процесс жив, кода выхода нет",
                   (proc is not None, rc is None, "loaded" in "".join(tail)) == (True, True, True), "")
             if proc:
                 proc.kill(); proc.wait()
             fake_fail = "import sys\nprint('ERROR: unknown model architecture: x', flush=True)\nsys.exit(3)\n"
-            proc2, rc2, tail2 = md._run_until_ready([sys.executable, "-c", fake_fail],
-                                                    free_port, md.STACK_DIR / "t.log")
+            lf2 = (md.STACK_DIR / "t.log").open("a", encoding="utf-8")
+            try:
+                proc2, rc2, tail2 = md._run_until_ready([sys.executable, "-c", fake_fail],
+                                                        free_port, lf2, [False])
+            finally:
+                lf2.close()
             check("упавший движок: процесс None, код и хвост лога на месте",
                   (proc2 is None, rc2, "unknown model architecture" in "".join(tail2)) == (True, 3, True), "")
+            # «порт поднялся и сразу умер» -> hold не залипает, следующая попытка видит вывод
+            NL = chr(92) + 'n'
+            fake_die = ('import socket,time,sys' + NL +
+                        f"s=socket.socket(); s.bind(('127.0.0.1',{free_port})); s.listen()" + NL +
+                        "print('PORTUP', flush=True)" + NL +
+                        'time.sleep(2.5)' + NL + 'sys.exit(1)' + NL)
+            shared_hold = [False]
+            lf3 = (md.STACK_DIR / "t.log").open("a", encoding="utf-8")
+            try:
+                p1, r1, t1 = md._run_until_ready([sys.executable, "-c", fake_die],
+                                                 free_port, lf3, shared_hold)
+                if p1 is not None:
+                    p1.kill(); p1.wait()
+                lf4 = (md.STACK_DIR / "t.log").open("a", encoding="utf-8")
+                try:
+                    p2, r2, t2 = md._run_until_ready([sys.executable, "-c", fake_fail],
+                                                     free_port, lf4, shared_hold)
+                    if p2 is not None:
+                        p2.kill(); p2.wait()
+                finally:
+                    pass
+                check("после неудачи с портом следующая попытка не слепа",
+                      ("unknown model architecture" in "".join(t2)
+                       and md._looks_fatal(t2) is not None) is True, str(t2)[:120])
+            finally:
+                lf3.close()
         finally:
             md.STACK_DIR = saved_stack
 
@@ -1036,6 +1086,14 @@ try:
             cfg.config.image_style = "zimage"
             j = client.get("/api/models-info").json()
             check("совпавший стиль не ругается", j["style_mismatch"] is False, "")
+            # без художника (не найден/--no-sd) сверять стиль не с чем
+            noimg = dict(j["picked"]); noimg["image"] = None; noimg["image_disabled"] = True
+            md.PICK_PATH = mdir / "pick_noimg.json"
+            md.save_pick(noimg, md.PICK_PATH)
+            j2 = client.get("/api/models-info").json()
+            check("художник отключён -> style_mismatch не горит",
+                  j2["style_mismatch"] is False and j2["picked"].get("image_disabled") is True, "")
+            md.PICK_PATH = pick_file
         finally:
             md.MODELS_DIR, md.PICK_PATH = saved_md
     finally:

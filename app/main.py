@@ -165,11 +165,16 @@ async def models_info() -> dict[str, Any]:
     from . import models_detect
     picked = models_detect.load_pick()
     style = (picked or {}).get("style")
+    # скан может резолвить ярлыки через PowerShell — уводим из event loop,
+    # чтобы один запрос настроек не подвешивал всю игру
+    available = await asyncio.to_thread(models_detect.scan_models)
     return {"picked": picked,
-            "available": models_detect.scan_models(),
+            "available": available,
             "current_style": config.image_style,
-            # стиль приложения должен совпадать с художником движка (steps/cfg/промпты)
-            "style_mismatch": bool(picked and style in images.STYLES and style != config.image_style)}
+            # стиль приложения должен совпадать с художником движка (steps/cfg/промпты);
+            # без художника (не найден/отключён) сверять не с чем
+            "style_mismatch": bool(picked and picked.get("image")
+                                   and style in images.STYLES and style != config.image_style)}
 
 
 @app.get("/api/settings-list")

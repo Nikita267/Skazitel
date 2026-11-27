@@ -954,7 +954,10 @@ const ui = {
     let text = `Мастер: ${pk.text}${pk.text_gb ? ` (${pk.text_gb} ГБ)` : ""}`;
     text += pk.image
       ? ` · Художник: ${pk.image}${pk.image_gb ? ` (${pk.image_gb} ГБ)` : ""}${pk.style ? `, стиль ${pk.style}` : ", стиль неизвестен"}`
-      : " · Художник: не найден";
+      : pk.image_disabled
+        ? " · Художник: отключён при запуске (движок поднялся только с текстом)"
+        : " · Художник: не найден";
+    if (pk.last_error) text += ` · последний запуск не удался: ${pk.last_error}`;
     const hw = pk.hw || {};
     if (hw.vram_gb) {
       const layers = hw.layers_total ? `, слоёв ${pk.gpul}/${hw.layers_total} в VRAM` : "";

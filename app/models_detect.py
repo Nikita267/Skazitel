@@ -48,7 +48,7 @@ PRESET = {  # style -> (gpulayers, steps) — как в прежнем run_kobol
 # какой мелкий текст-энкодер (--sdllm) нужен семейству
 ENCODER_HINTS = {"zimage": ("qwen3-4b", "qwen3_4b", "4b-instruct"),
                  "qwen": ("qwen3vl", "vl-8b", "2.5-vl")}
-VAE_HINTS = {"zimage": ("z_image", "z-image"), "qwen": ("qwen_image", "qwen-image")}
+VAE_HINTS = {"zimage": ("z_image", "z-image", "zimage"), "qwen": ("qwen_image", "qwen-image")}
 
 # калибровка автотюна: пресеты выше настроены на 16 ГБ VRAM и модель ~17.3 ГБ;
 # относительно этой точки и масштабируем (koboldcpp стримит часть весов,
@@ -59,6 +59,9 @@ _TUNE_ANCHOR_MODEL_GB = 17.28
 
 def _gb(size: int) -> float:
     return round(size / 1024 ** 3, 2)
+
+
+_LNK_CACHE: dict = {}   # (путь, mtime, размер) -> Path | False: резолв ярлыков недёшев
 
 
 # ---------- железо: VRAM/RAM ----------
@@ -213,18 +216,35 @@ def autotune_gpul(preset_gpul: int, text_gb: float, hw: dict | None,
 
 
 def _resolve_lnk(lnk: Path) -> Path | None:
-    """Куда указывает ярлык Windows (None — не ярлык/цель недоступна/нет PowerShell)."""
+    """Куда указывает ярлык Windows (None — не ярлык/цель недоступна/нет PowerShell).
+
+    Резолв через PowerShell небыстрый, поэтому кэшируется по пути+mtime ярлыка
+    (скан папки вызывается и настройками игры в браузере).
+    """
     if lnk.suffix.lower() != ".lnk":
         return None
     try:
+        st = lnk.stat()
+        key = (str(lnk), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    hit = _LNK_CACHE.get(key)
+    if isinstance(hit, Path):
+        if hit.exists():
+            return hit
+        _LNK_CACHE.pop(key, None)   # цель исчезла — ярлык пересматриваем заново
+        # отрицательный результат не кэшируем: цель может появиться позже
+    try:
+        ps_path = str(lnk).replace("'", "''")   # апостроф в имени не ломает команду
         out = subprocess.run(
             ["powershell", "-NoProfile", "-Command",
-             f"(New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}').TargetPath"],
+             f"(New-Object -ComObject WScript.Shell).CreateShortcut('{ps_path}').TargetPath"],
             capture_output=True, text=True, timeout=20)
         target = (out.stdout or "").strip().strip('"')
         if out.returncode == 0 and target:
             t = Path(target)
             if t.exists():
+                _LNK_CACHE[key] = t
                 return t
     except Exception:
         pass
@@ -261,13 +281,16 @@ def scan_models(models_dir: Path | None = None) -> dict:
                 continue                    # битый ярлык — пропускаем молча
             display = p.name[:-4]           # «модель.gguf.lnk» -> «модель.gguf»
             low = display.lower()
-        size = real.stat().st_size          # симлинки и ярлыки: размер цели
+        try:
+            size = real.stat().st_size      # симлинки и ярлыки: размер цели
+        except OSError:
+            continue                        # цель исчезла между взглядами — пропускаем
         if low.endswith(".gguf"):
             add(out["ggufs"], p, display, None if real is p else real, size,
                 any(t in low for t in IMAGE_TOKENS))
         elif low.endswith(".safetensors") and "vae" in low:
             add(out["vaes"], p, display, None if real is p else real, size, False)
-    out["ggufs"].sort(key=lambda x: -x["size_gb"])
+    out["ggufs"].sort(key=lambda x: -x["size"])   # по байтам: округление ГБ давало бы ничьи
     return out
 
 
@@ -295,10 +318,15 @@ def pick(models_dir: Path | None = None, prefer_image: str = "", prefer_text: st
             return None
         return entry.get("target") or str(Path(scan["dir"]) / entry["name"])
 
+    def _norm(name: str) -> str:
+        return name.replace(chr(92), "/").split("/")[-1].lower()
+
+    want_image = _norm(prefer_image) if prefer_image else ""
+    want_text = _norm(prefer_text) if prefer_text else ""
     image = None
-    if prefer_image:
-        image = next((g for g in images if g["name"] == prefer_image), None) \
-            or next((g for g in ggufs if g["name"] == prefer_image), None)
+    if want_image:
+        image = next((g for g in images if _norm(g["name"]) == want_image), None) \
+            or next((g for g in ggufs if _norm(g["name"]) == want_image), None)
     if not image:
         # приоритет семейств как в прежнем батнике: zimage -> qwen -> pony -> прочие
         for style, _ in STYLE_BY_TOKEN:
@@ -309,8 +337,8 @@ def pick(models_dir: Path | None = None, prefer_image: str = "", prefer_text: st
             image = images[0]
 
     text = None
-    if prefer_text:
-        text = next((g for g in ggufs if g["name"] == prefer_text), None)
+    if want_text:
+        text = next((g for g in ggufs if _norm(g["name"]) == want_text), None)
     if not text and texts:
         text = texts[0]  # крупнейший не-диффузионный GGUF — мастер
 
@@ -385,7 +413,8 @@ def build_args(pk: dict, no_sd: bool = False, no_quantkv: bool = False,
     no_sd — только текстовый мастер; no_quantkv — без квантования KV-кэша
     (часть архитектур с ним не поднимается).
     """
-    args = ["koboldcpp.exe", "--model", pk.get("text_path") or pk["text"]]
+    args = [str(STACK_DIR / "koboldcpp.exe"),   # абсолютный путь: cwd запуска любой
+            "--model", pk.get("text_path") or pk["text"]]
     if pk.get("image") and not no_sd:
         args += ["--sdmodel", pk.get("image_path") or pk["image"]]
         if pk.get("vae"):
@@ -451,7 +480,7 @@ def _ladder_desc(flags: dict, base_gpul: int) -> str:
     if flags.get("gpul_zero"):
         bits.append("без GPU (медленно, но запустится)")
     elif flags.get("gpul_halve"):
-        bits.append(f"половина слоёв в VRAM ({max(2, base_gpul // 2)})")
+        bits.append(f"половина слоёв в VRAM ({max(1, base_gpul // 2)})")
     if flags.get("ctx"):
         bits.append(f"контекст {flags['ctx']}")
     return "как сконфигурировано" if not bits else ", ".join(bits)
@@ -475,10 +504,13 @@ def _advice() -> None:
     _say("  полный лог всех попыток: stack/kobold_launch.log")
 
 
-def _run_until_ready(cmd: list[str], port: int, log_path: Path):
+def _run_until_ready(cmd: list[str], port: int, lf, hold: list):
     """Крутить процесс, пока не поднимется порт (успех) или он не выйдет (провал).
 
-    Лог льётся в консоль и в файл. Возвращает (процесс|None, код|None, хвост_лога).
+    Лог с старта льётся в консоль и файл; после успеха (hold[0]=True) читатель
+    продолжает сливать вывод движка в файл — иначе пайп забьётся и работающий
+    koboldcpp зависнет на первом же логе. Возвращает (процесс|None, код|None,
+    хвост_лога).
     """
     import queue as _q
     import threading
@@ -491,50 +523,59 @@ def _run_until_ready(cmd: list[str], port: int, log_path: Path):
         _say(f"Не удалось запустить koboldcpp.exe: {exc}")
         return None, 1, []
 
+    hold[0] = False   # каждая попытка стартует с чистого hold: прошлая не должна слепить нас
     lines: _q.Queue = _q.Queue()
 
     def _reader() -> None:
         assert proc.stdout is not None
         for line in proc.stdout:
-            lines.put(line)
+            try:
+                lf.write(line)
+                lf.flush()
+            except Exception:
+                pass
+            if not hold[0]:
+                lines.put(line)
         lines.put(None)  # вывод закрыт
 
     threading.Thread(target=_reader, daemon=True).start()
     tail: deque[str] = deque(maxlen=40)
     started = time.time()
-    lf = log_path.open("a", encoding="utf-8")
-    try:
+
+    def _drain() -> None:
         while True:
             try:
-                line = lines.get(timeout=1.5)
+                rest = lines.get(timeout=0.5)
             except _q.Empty:
-                line = None
-            if line is not None:
-                sys.stdout.write(line)
-                sys.stdout.flush()
-                lf.write(line)
-                lf.flush()
-                tail.append(line)
-            if _port_ready(port):
-                time.sleep(1.0)  # дать HTTP-серверу осесть
-                return proc, None, list(tail)
-            if proc.poll() is not None:
-                while True:  # добираем остатки вывода
-                    try:
-                        rest = lines.get(timeout=0.5)
-                    except _q.Empty:
-                        break
-                    if rest is None:
-                        break
-                    sys.stdout.write(rest)
-                    lf.write(rest)
-                    tail.append(rest)
+                return
+            if rest is None:
+                return
+            sys.stdout.write(rest)
+            sys.stdout.flush()
+            tail.append(rest)
+
+    while True:
+        try:
+            line = lines.get(timeout=1.5)
+        except _q.Empty:
+            line = None
+        if line is not None:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            tail.append(line)
+        if _port_ready(port):
+            time.sleep(2.0)  # дать серверу осесть: некоторые сборки открывают порт до полной загрузки
+            if proc.poll() is not None:  # поднялся и тут же умер — это провал
+                _drain()   # hold не поднимаем: лестница должна видеть вывод следующих попыток
                 return None, proc.returncode or 1, list(tail)
-            if time.time() - started > _LOAD_TIMEOUT:  # зависание без прогресса
-                proc.kill()
-                return None, 124, list(tail)
-    finally:
-        lf.close()
+            hold[0] = True   # дальше вывод только в файл, консоль не спамим
+            return proc, None, list(tail)
+        if proc.poll() is not None:
+            _drain()
+            return None, proc.returncode or 1, list(tail)
+        if time.time() - started > _LOAD_TIMEOUT:  # зависание без прогресса
+            proc.kill()
+            return None, 124, list(tail)
 
 
 def launch_auto(pk: dict, base: dict, ctx_default: int) -> int:
@@ -543,6 +584,7 @@ def launch_auto(pk: dict, base: dict, ctx_default: int) -> int:
     Для не разбирающегося в настройках пользователя: одного запуска батника
     достаточно — скрипт сам отключит KV-квант/художника/слои, если мешают.
     """
+    import copy
     exe = STACK_DIR / "koboldcpp.exe"
     if not exe.is_file():
         _say("Не найден stack/koboldcpp.exe — положите движок в папку stack.")
@@ -555,47 +597,64 @@ def launch_auto(pk: dict, base: dict, ctx_default: int) -> int:
     except Exception:
         pass
 
-    base_gpul = pk["gpul"]
+    original_pk = copy.deepcopy(pk)   # если все попытки провалятся — веб не должен
+    base_gpul = pk["gpul"]            # думать, что художника нет: откатим выбор
     ladder = retry_ladder(base)
     rc, tail = 1, []
-    for i, flags in enumerate(ladder, 1):
-        pk["gpul"] = (0 if flags.get("gpul_zero")
-                      else max(2, base_gpul // 2) if flags.get("gpul_halve") else base_gpul)
-        if flags.get("no_sd"):
-            pk["image"] = None
-            pk["image_path"] = None
-            pk["image_gb"] = 0
-        save_pick(pk)  # веб сразу видит актуальный режим
-        _say("")
-        _say(f"== Попытка {i} из {len(ladder)}: {_ladder_desc(flags, base_gpul)}")
-        cmd = build_args(pk, no_sd=bool(flags.get("no_sd")),
-                         no_quantkv=bool(flags.get("no_quantkv")),
-                         ctx=int(flags.get("ctx") or ctx_default))
-        _say("Запуск: " + " ".join(cmd))
-        proc, rc, tail = _run_until_ready(cmd, pk["port"], STACK_DIR / _LAUNCH_LOG)
-        if proc is not None:
+    lf = (STACK_DIR / _LAUNCH_LOG).open("a", encoding="utf-8")
+    hold = [False]
+    try:
+        for i, flags in enumerate(ladder, 1):
+            pk["gpul"] = (0 if flags.get("gpul_zero")
+                          else max(1, base_gpul // 2) if flags.get("gpul_halve") else base_gpul)
+            if flags.get("no_sd"):
+                pk["image"] = None
+                pk["image_path"] = None
+                pk["image_gb"] = 0
+                pk["image_disabled"] = True
+            save_pick(pk)  # веб сразу видит актуальный режим
             _say("")
-            _say(f"Движок поднялся на порту {pk['port']}. "
-                 f"Режим: {_ladder_desc(flags, base_gpul)}.")
-            _say("Окно можно оставить открытым; остановка — закрыть окно или Ctrl+C.")
-            try:
-                return proc.wait()
-            except KeyboardInterrupt:
-                proc.terminate()
-                return 0
-        fatal = _looks_fatal(tail)
-        if fatal:
-            _say(f"Попытки бессмысленны: {fatal}.")
-            _say("Последние строки лога:")
-            for line in tail:
-                _say("  " + line.rstrip())
-            return rc or 1
-        _say("-- не поднялся, пробую более безопасную конфигурацию --")
+            _say(f"== Попытка {i} из {len(ladder)}: {_ladder_desc(flags, base_gpul)}")
+            cmd = build_args(pk, no_sd=bool(flags.get("no_sd")),
+                             no_quantkv=bool(flags.get("no_quantkv")),
+                             ctx=int(flags.get("ctx") or ctx_default))
+            _say("Запуск: " + " ".join(cmd))
+            proc, rc, tail = _run_until_ready(cmd, pk["port"], lf, hold)
+            if proc is not None:
+                _say("")
+                _say(f"Движок поднялся на порту {pk['port']}. "
+                     f"Режим: {_ladder_desc(flags, base_gpul)}.")
+                _say("Окно можно оставить открытым; остановка — закрыть окно или Ctrl+C.")
+                try:
+                    return proc.wait()
+                except KeyboardInterrupt:
+                    proc.terminate()
+                    return 0
+                # lf не закрываем: нить-читатель дописывает хвост, каждая строка
+                # уже во flush; файл закроет ОС при выходе процесса
+            fatal = _looks_fatal(tail)
+            if fatal:
+                _say(f"Попытки бессмысленны: {fatal}.")
+                _say("Последние строки лога:")
+                for line in tail:
+                    _say("  " + line.rstrip())
+                original_pk["last_error"] = fatal
+                save_pick(original_pk)
+                return rc or 1
+            _say("-- не поднялся, пробую более безопасную конфигурацию --")
+    except KeyboardInterrupt:
+        # прервали посреди лестницы: веб не должен думать, что художник отключён навсегда
+        original_pk["last_error"] = "запуск прерван пользователем"
+        save_pick(original_pk)
+        _say("Остановлено пользователем; конфигурация в вебе возвращена к исходной.")
+        return 130
     _say("")
     _say("Все варианты исчерпаны. Последние строки лога:")
     for line in tail:
         _say("  " + line.rstrip())
     _advice()
+    original_pk["last_error"] = "движок не поднялся ни в одном режиме"
+    save_pick(original_pk)
     return rc or 1
 
 
