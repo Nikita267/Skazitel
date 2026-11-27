@@ -282,6 +282,9 @@ async def _sync_engine_load() -> None:
         models_detect.save_pick({**pick, "unloaded": all_external})
 
 
+_engine_reload_at: dict[str, float] = {"ts": 0.0}   # предохранитель от двойного применения
+
+
 @app.put("/api/engine/models")
 async def engine_models(req: EngineModelsReq) -> dict[str, Any]:
     """Горячая смена локальных моделей KoboldCpp без перезапуска консоли.
@@ -333,6 +336,14 @@ async def engine_models(req: EngineModelsReq) -> dict[str, Any]:
     kcpps_path.write_text(json.dumps(models_detect.build_kcpps(new_pk), ensure_ascii=False,
                                      indent=1), encoding="utf-8")
     models_detect.save_pick(new_pk)
+    import time as _time
+    now = _time.time()
+    if now - _engine_reload_at["ts"] < 20.0:
+        # лаунчер koboldcpp не переживает вторую перезагрузку посреди рестарта
+        # от первой (молча умирает) — быстрый повтор не отправляем в движок
+        return {"changed": True, "accepted": True, "reloading": True,
+                "text": new_pk["text"], "image": new_pk.get("image"),
+                "style": new_pk.get("style")}
     try:
         async with httpx.AsyncClient(timeout=15.0) as c:
             r = await c.post(_engine_root() + "/api/admin/reload_config",
@@ -344,6 +355,7 @@ async def engine_models(req: EngineModelsReq) -> dict[str, Any]:
         raise rollback_pick("движок запущен без админ-API смены моделей: закройте и откройте "
                             "консоль движка (run_kobold.bat) один раз — дальше модели можно "
                             "менять отсюда без перезапусков", 409)
+    _engine_reload_at["ts"] = now   # отправлена — отсчёт предохранителя
     body: dict = {}
     try:
         body = r.json() or {}

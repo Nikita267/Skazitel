@@ -1015,17 +1015,26 @@ const ui = {
          { value: "__none__", label: "без художника (только текст)" });
   },
 
-  async applyEngineModels() {
+  async applyEngineModels(ev) {
     const out = $("#enginemodels-out");
+    if (this._engineReloading) {
+      this.toast("Модели уже перезагружаются — дождитесь завершения", "info");
+      return;
+    }
+    const btn = ev && ev.target ? ev.target.closest("button") : null;
+    const disarm = () => { this._engineReloading = false; if (btn) btn.disabled = false; };
+    this._engineReloading = true;
+    if (btn) btn.disabled = true;
     const body = { text: $("#set-engine-text").value, image: $("#set-engine-image").value };
     if (body.image === "__none__") { body.image = ""; body.no_sd = true; }
     out.className = "diag-out";
     out.textContent = "Применяю…";
     let r;
     try { r = await api.req("PUT", "/api/engine/models", body); }
-    catch (e) { out.className = "diag-out err"; out.textContent = "Не вышло: " + e.message; return; }
+    catch (e) { out.className = "diag-out err"; out.textContent = "Не вышло: " + e.message; disarm(); return; }
     if (!r.changed) {
       out.textContent = "Уже загружены эти модели — ничего не менял";
+      disarm();
       return;
     }
     out.textContent = "Перезагружаю модель в движке…";
@@ -1043,6 +1052,7 @@ const ui = {
         if (got === want) {
           out.textContent = `Готово: мастер ${st.model}` + (r.image ? `, художник ${r.image}` : "");
           this._renderModelsInfo();
+          disarm();
           return;
         }
         mismatch += 1;   // движок жив, но модель другая: не принята либо откат
@@ -1052,6 +1062,7 @@ const ui = {
             ? "Движок поднялся без моделей — конфигурация не принята, причина в консоли движка"
             : `Движок вернулся с прежней моделью (${st.model}) — новая не поднялась, подробности в консоли движка`;
           this._renderModelsInfo();
+          disarm();
           return;
         }
       } else {
@@ -1060,6 +1071,7 @@ const ui = {
       if (Date.now() - t0 > 180000) {
         out.className = "diag-out err";
         out.textContent = "Движок не вернулся за 3 минуты — посмотрите консоль движка (лог загрузки там)";
+        disarm();
         return;
       }
     }

@@ -1379,6 +1379,15 @@ try:
         st = client.get("/api/engine/models/status").json()
         check("смена: статус видит новую модель", st.get("model") == "llama-mini", str(st))
 
+        # предохранитель: мгновенный повтор не отправляется в движок повторно
+        calls_now = len(ENG["reloads"])
+        r = client.put("/api/engine/models", json={"text": "qwen3-30b-a3b-q4_k_m.gguf"})
+        j = r.json()
+        check("предохранитель: быстрый повтор не дёргает движок",
+              r.status_code == 200 and j.get("reloading") is True and len(ENG["reloads"]) == calls_now,
+              f"{r.status_code} {j} reloads={len(ENG['reloads'])}")
+        main_mod._engine_reload_at["ts"] = 0.0   # следующие сценарии — с чистым предохранителем
+
         # без художника: kcpps без sd-полей, pick без image
         ENG.update(reloads=[])
         r = client.put("/api/engine/models", json={"text": "llama-mini.gguf", "no_sd": True})
@@ -1387,6 +1396,7 @@ try:
               r.status_code == 200 and "sdmodel" not in ks_disk, str(ks_disk)[:120])
         check("без художника: pick без image", not md27.load_pick().get("image"), "")
 
+        main_mod._engine_reload_at["ts"] = 0.0
         # движок без админ-API (404) -> 409 и откат pick
         ENG.update(admin=False, reloads=[])
         r = client.put("/api/engine/models", json={"text": "qwen3-30b-a3b-q4_k_m.gguf"})
@@ -1398,6 +1408,7 @@ try:
               (p["text"], p.get("image")) == ("llama-mini.gguf", None), str(p)[:120])
         ENG["admin"] = True
 
+        main_mod._engine_reload_at["ts"] = 0.0
         # движок выключен -> 503 и откат
         cfg.config.sd_base_url = DEAD
         r = client.put("/api/engine/models", json={"text": "qwen3-30b-a3b-q4_k_m.gguf"})
