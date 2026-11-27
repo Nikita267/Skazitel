@@ -15,6 +15,9 @@ stack/koboldcpp.exe
 # Состояние инструментов разработки
 .zcode/
 
+# Локальные заметки и спеки разработки
+docs/
+
 # рантайм-артефакты запуска движка
 stack/kobold_launch.log
 stack/models_pick.json
