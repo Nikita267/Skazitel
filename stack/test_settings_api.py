@@ -897,6 +897,47 @@ try:
         check("мелкий мастер: энкодер крупнее него не подключается",
               (small["text"], small["encoder"]) == ("llama-mini.gguf", None), str(small)[:140])
 
+        # лестница автоперебора конфигураций запуска
+        ladder = md.retry_ladder({})
+        check("лестница от дефолта к CPU-минимуму, без дублей",
+              (len(ladder), ladder[0] == {}, ladder[-1].get("gpul_zero") is True,
+               ladder[-1].get("no_sd") is True, ladder[-1].get("ctx")) == (6, True, True, True, 8192),
+              str(ladder)[:160])
+        ladder2 = md.retry_ladder({"no_sd": True})
+        check("флаги пользователя — стартовая точка, назад не откатываемся",
+              (all(st.get("no_sd") for st in ladder2), ladder2[0] == {"no_sd": True}) == (True, True),
+              str(ladder2)[:160])
+        check("фатальная ошибка архитектуры распознаётся (перебор бессмыслен)",
+              md._looks_fatal(["blah", "ERROR: unknown model architecture: foo"]) is not None
+              and md._looks_fatal(["out of memory"]) is None, "")
+
+        # живой прогон механики ожидания: фейковый «движок» поднимает порт
+        import socket as _sock
+        s_probe = _sock.socket()
+        s_probe.bind(("127.0.0.1", 0))
+        free_port = s_probe.getsockname()[1]
+        s_probe.close()
+        fake_ok = (f"import socket,time,sys\n"
+                   f"s=socket.socket(); s.bind(('127.0.0.1',{free_port})); s.listen()\n"
+                   f"print('loaded', flush=True)\n"
+                   f"time.sleep(30)\n")
+        saved_stack = md.STACK_DIR
+        md.STACK_DIR = Path(tempfile.mkdtemp(prefix="sk_fake_stack_"))
+        try:
+            proc, rc, tail = md._run_until_ready([sys.executable, "-c", fake_ok],
+                                                 free_port, md.STACK_DIR / "t.log")
+            check("движок поднял порт — процесс жив, кода выхода нет",
+                  (proc is not None, rc is None, "loaded" in "".join(tail)) == (True, True, True), "")
+            if proc:
+                proc.kill(); proc.wait()
+            fake_fail = "import sys\nprint('ERROR: unknown model architecture: x', flush=True)\nsys.exit(3)\n"
+            proc2, rc2, tail2 = md._run_until_ready([sys.executable, "-c", fake_fail],
+                                                    free_port, md.STACK_DIR / "t.log")
+            check("упавший движок: процесс None, код и хвост лога на месте",
+                  (proc2 is None, rc2, "unknown model architecture" in "".join(tail2)) == (True, 3, True), "")
+        finally:
+            md.STACK_DIR = saved_stack
+
         # ярлыки Windows на модели в другом месте
         elsewhere = Path(tempfile.mkdtemp(prefix="sk_models_elsewhere_"))
         try:

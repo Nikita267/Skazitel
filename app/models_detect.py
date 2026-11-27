@@ -235,55 +235,198 @@ def build_args(pk: dict, no_sd: bool = False, no_quantkv: bool = False,
 
 
 _LAUNCH_LOG = "kobold_launch.log"
+_LOAD_TIMEOUT = 900  # секунд на загрузку моделей одной попытки (40 ГБ грузятся долго)
 
 
-def _launch(cmd: list[str]) -> int:
-    """Поднять koboldcpp: лог льётся в консоль и в stack/kobold_launch.log.
-
-    Возвращает код выхода; при неудаче печатает хвост лога и подсказки —
-    «просто не стартует» без объяснений больше не бывает.
-    """
-    from collections import deque
-    exe = STACK_DIR / "koboldcpp.exe"
-    if not exe.is_file():
-        _say("Не найден stack/koboldcpp.exe — положите движок рядом с моделями.")
-        return 1
-    log = STACK_DIR / _LAUNCH_LOG
-    _say("Лог запуска: " + str(log))
-    tail: deque[str] = deque(maxlen=40)
+def _port_ready(port: int, timeout: float = 1.0) -> bool:
+    """Отвечает ли порт движка (koboldcpp открывает его только после загрузки моделей)."""
+    import socket
     try:
-        proc = subprocess.Popen(
-            cmd, cwd=str(STACK_DIR), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace", bufsize=1)
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def retry_ladder(base: dict) -> list[dict]:
+    """Лестница попыток запуска: от конфигурации пользователя к самым безопасным.
+
+    Каждая следующая ступень только ужесточает предыдущую (KV-квант, художник,
+    слои в VRAM, контекст) — перебираем, пока движок не поднимется.
+    """
+    steps: list[dict] = [
+        {},                                                    # как сконфигурировано
+        {"no_quantkv": True},                                  # архитектура не любит KV-квант
+        {"no_sd": True},                                       # освободить VRAM: только мастер
+        {"no_quantkv": True, "no_sd": True},
+        {"no_quantkv": True, "no_sd": True, "gpul_halve": True},
+        {"no_quantkv": True, "no_sd": True, "gpul_zero": True, "ctx": 8192},  # минимум: CPU
+    ]
+    out, seen = [], []
+    for st in steps:
+        merged = {**base, **st}
+        key = tuple(sorted(merged.items()))
+        if key not in seen:
+            seen.append(key)
+            out.append(merged)
+    return out
+
+
+def _ladder_desc(flags: dict, base_gpul: int) -> str:
+    bits = []
+    if flags.get("no_quantkv"):
+        bits.append("без KV-квантования")
+    if flags.get("no_sd"):
+        bits.append("без художника (только текст)")
+    if flags.get("gpul_zero"):
+        bits.append("без GPU (медленно, но запустится)")
+    elif flags.get("gpul_halve"):
+        bits.append(f"половина слоёв в VRAM ({max(2, base_gpul // 2)})")
+    if flags.get("ctx"):
+        bits.append(f"контекст {flags['ctx']}")
+    return "как сконфигурировано" if not bits else ", ".join(bits)
+
+
+def _looks_fatal(lines: list[str]) -> str | None:
+    """Ошибка, которую перебор флагов не исправит (возвращаемая строка — подсказка)."""
+    low = "\n".join(lines).lower()
+    if any(t in low for t in ("unknown model architecture", "unknown architecture",
+                              "unrecognized", "arch this")):
+        return "модель новее движка — обновите stack/koboldcpp.exe (koboldcpp releases)"
+    if "chat template" in low and "not found" in low:
+        return "у модели нет чат-шаблона (base-модель) — нужен instruct-вариант"
+    return None
+
+
+def _advice() -> None:
+    _say("Что чаще всего помогает:")
+    _say("  обновите stack/koboldcpp.exe — если архитектура модели движку незнакома")
+    _say("  положите в stack/models/ менее требовательную модель мастера")
+    _say("  полный лог всех попыток: stack/kobold_launch.log")
+
+
+def _run_until_ready(cmd: list[str], port: int, log_path: Path):
+    """Крутить процесс, пока не поднимется порт (успех) или он не выйдет (провал).
+
+    Лог льётся в консоль и в файл. Возвращает (процесс|None, код|None, хвост_лога).
+    """
+    import queue as _q
+    import threading
+    from collections import deque
+    try:
+        proc = subprocess.Popen(cmd, cwd=str(STACK_DIR), stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True,
+                                encoding="utf-8", errors="replace", bufsize=1)
     except OSError as exc:
         _say(f"Не удалось запустить koboldcpp.exe: {exc}")
-        return 1
-    with log.open("w", encoding="utf-8") as lf:
+        return None, 1, []
+
+    lines: _q.Queue = _q.Queue()
+
+    def _reader() -> None:
         assert proc.stdout is not None
         for line in proc.stdout:
-            sys.stdout.write(line)
-            sys.stdout.flush()
-            lf.write(line)
-            lf.flush()
-            tail.append(line)
-    rc = proc.wait()
-    if rc != 0:
+            lines.put(line)
+        lines.put(None)  # вывод закрыт
+
+    threading.Thread(target=_reader, daemon=True).start()
+    tail: deque[str] = deque(maxlen=40)
+    started = time.time()
+    lf = log_path.open("a", encoding="utf-8")
+    try:
+        while True:
+            try:
+                line = lines.get(timeout=1.5)
+            except _q.Empty:
+                line = None
+            if line is not None:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                lf.write(line)
+                lf.flush()
+                tail.append(line)
+            if _port_ready(port):
+                time.sleep(1.0)  # дать HTTP-серверу осесть
+                return proc, None, list(tail)
+            if proc.poll() is not None:
+                while True:  # добираем остатки вывода
+                    try:
+                        rest = lines.get(timeout=0.5)
+                    except _q.Empty:
+                        break
+                    if rest is None:
+                        break
+                    sys.stdout.write(rest)
+                    lf.write(rest)
+                    tail.append(rest)
+                return None, proc.returncode or 1, list(tail)
+            if time.time() - started > _LOAD_TIMEOUT:  # зависание без прогресса
+                proc.kill()
+                return None, 124, list(tail)
+    finally:
+        lf.close()
+
+
+def launch_auto(pk: dict, base: dict, ctx_default: int) -> int:
+    """Запустить koboldcpp, перебирая безопасные конфигурации, пока не поднимется.
+
+    Для не разбирающегося в настройках пользователя: одного запуска батника
+    достаточно — скрипт сам отключит KV-квант/художника/слои, если мешают.
+    """
+    exe = STACK_DIR / "koboldcpp.exe"
+    if not exe.is_file():
+        _say("Не найден stack/koboldcpp.exe — положите движок в папку stack.")
+        return 1
+    if _port_ready(pk["port"]):
+        _say(f"Порт {pk['port']} уже отвечает — KoboldCpp, похоже, уже запущен. Ничего не делаю.")
+        return 0
+    try:  # лог каждой сессии запуска — с чистого листа
+        (STACK_DIR / _LAUNCH_LOG).write_text("", encoding="utf-8")
+    except Exception:
+        pass
+
+    base_gpul = pk["gpul"]
+    ladder = retry_ladder(base)
+    rc, tail = 1, []
+    for i, flags in enumerate(ladder, 1):
+        pk["gpul"] = (0 if flags.get("gpul_zero")
+                      else max(2, base_gpul // 2) if flags.get("gpul_halve") else base_gpul)
+        if flags.get("no_sd"):
+            pk["image"] = None
+            pk["image_path"] = None
+            pk["image_gb"] = 0
+        save_pick(pk)  # веб сразу видит актуальный режим
         _say("")
-        _say(f"== koboldcpp завершился с кодом {rc}. Последние строки лога: ==")
-        for line in tail:
-            _say("  " + line.rstrip())
-        _say("")
-        _say("Что чаще всего помогает:")
-        _say("  «unknown model architecture»/«unrecognized» — модель новее движка:")
-        _say("      обновите stack/koboldcpp.exe (https://github.com/LostRuins/koboldcpp/releases)")
-        _say("  ошибка CUDA/памяти (OOM) — модели не влезли в VRAM:")
-        _say("      run_kobold.bat --gpul 6   (меньше слоёв мастера в VRAM)")
-        _say("      run_kobold.bat --no-sd    (запуск без художника — освободить VRAM)")
-        _say("  падение при загрузке KV-квантования:")
-        _say("      run_kobold.bat --no-quantkv")
-        _say("  модель без чат-шаблона (base) — мастер не умеет диалог, нужен")
-        _say("      instruct/Qwen/Llama-chat-вариант модели")
-    return rc
+        _say(f"== Попытка {i} из {len(ladder)}: {_ladder_desc(flags, base_gpul)}")
+        cmd = build_args(pk, no_sd=bool(flags.get("no_sd")),
+                         no_quantkv=bool(flags.get("no_quantkv")),
+                         ctx=int(flags.get("ctx") or ctx_default))
+        _say("Запуск: " + " ".join(cmd))
+        proc, rc, tail = _run_until_ready(cmd, pk["port"], STACK_DIR / _LAUNCH_LOG)
+        if proc is not None:
+            _say("")
+            _say(f"Движок поднялся на порту {pk['port']}. "
+                 f"Режим: {_ladder_desc(flags, base_gpul)}.")
+            _say("Окно можно оставить открытым; остановка — закрыть окно или Ctrl+C.")
+            try:
+                return proc.wait()
+            except KeyboardInterrupt:
+                proc.terminate()
+                return 0
+        fatal = _looks_fatal(tail)
+        if fatal:
+            _say(f"Попытки бессмысленны: {fatal}.")
+            _say("Последние строки лога:")
+            for line in tail:
+                _say("  " + line.rstrip())
+            return rc or 1
+        _say("-- не поднялся, пробую более безопасную конфигурацию --")
+    _say("")
+    _say("Все варианты исчерпаны. Последние строки лога:")
+    for line in tail:
+        _say("  " + line.rstrip())
+    _advice()
+    return rc or 1
 
 
 def _say(msg: str) -> None:
@@ -335,10 +478,14 @@ def main(argv: list[str] | None = None) -> int:
                                                    no_quantkv=a.no_quantkv, ctx=a.ctx)))
         return 0
 
-    save_pick(pk)
-    cmd = build_args(pk, no_sd=a.no_sd, no_quantkv=a.no_quantkv, ctx=a.ctx)
-    _say("Запускаю: " + " ".join(cmd))
-    return _launch(cmd)
+    # автоматика: перебираем безопасные конфигурации, пока движок не поднимется;
+    # флаги пользователя — стартовая точка (их не включаем обратно)
+    _say("Лог всех попыток: " + str(STACK_DIR / _LAUNCH_LOG))
+    try:
+        return launch_auto(pk, {"no_sd": a.no_sd, "no_quantkv": a.no_quantkv}, a.ctx)
+    except KeyboardInterrupt:
+        _say("Остановлено пользователем.")
+        return 0
 
 
 if __name__ == "__main__":
