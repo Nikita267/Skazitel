@@ -88,6 +88,32 @@ def ext_invalid_url_session():
     raise httpx.InvalidURL("malformed base url")
 
 
+def ext_reasoning_only(request):
+    """200 + SSE, где все токены ушли в reasoning_content (thinking-модель)."""
+    calls["external"] += 1
+    events = [json.dumps({"choices": [{"delta": {"reasoning_content": t}}]}) for t in ("дум", "дум")]
+    return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                          content=sse(*events, "[DONE]"))
+
+
+def ext_instream_error(request):
+    """200, но внутри SSE-потока объект error (баланс, лимит — часть шлюзов так сигналят)."""
+    calls["external"] += 1
+    return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                          content=sse(json.dumps({"error": {"message": "Insufficient Balance",
+                                                           "type": "billing"}}),
+                                      "[DONE]"))
+
+
+def ext_token_then_error(request):
+    """Сначала токен контента, затем ошибка в потоке — повтор дал бы дубль."""
+    calls["external"] += 1
+    return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                          content=sse(json.dumps({"choices": [{"delta": {"content": "нача"}}]}),
+                                      json.dumps({"error": {"message": "server overloaded"}}),
+                                      "[DONE]"))
+
+
 async def ext_stream_break(request):
     calls["external"] += 1
 
@@ -240,6 +266,58 @@ async def main():
             pass
         check("last_provider сброшен при неудачном запросе", llm.last_provider, None)
 
+        # ---------- 2.5. thinking-модели и ошибки внутри потока ----------
+        set_chain("hybrid", "external")
+        calls.update(local=0, external=0)
+        llm._local_session = lambda: fake_client(local_ok)
+        llm._external_session = lambda: fake_client(ext_reasoning_only)
+        out = "".join([t async for t in llm.chat_stream([{"role": "user", "content": "привет"}])])
+        check("фолбэк: только рассуждения -> локальная", out, "локальный ответ")
+
+        llm._local_session = lambda: fake_client(ext_reasoning_only)
+        try:
+            "".join([t async for t in llm.chat_stream([{"role": "user", "content": "x"}])])
+            check("все ветки в рассуждениях -> LLMError", False, True)
+        except LLMError as exc:
+            check("все ветки в рассуждениях -> LLMError про thinking", "рассуждения" in str(exc), True)
+
+        calls.update(local=0, external=0)
+        llm._local_session = lambda: fake_client(local_ok)
+        llm._external_session = lambda: fake_client(ext_instream_error)
+        out = "".join([t async for t in llm.chat_stream([{"role": "user", "content": "привет"}])])
+        check("фолбэк: ошибка в потоке до токена -> локальная", out, "локальный ответ")
+
+        llm._local_session = lambda: fake_client(ext_instream_error)
+        try:
+            "".join([t async for t in llm.chat_stream([{"role": "user", "content": "x"}])])
+            check("все ветки с ошибкой потока -> LLMError", False, True)
+        except LLMError as exc:
+            check("ошибка потока: причина сервера видна", "Insufficient Balance" in str(exc), True)
+
+        calls.update(local=0, external=0)
+        llm._local_session = lambda: fake_client(local_ok)
+        llm._external_session = lambda: fake_client(ext_token_then_error)
+        try:
+            "".join([t async for t in llm.chat_stream([{"role": "user", "content": "привет"}])])
+            check("токен затем ошибка потока -> LLMError", False, True)
+        except LLMError as exc:
+            check("токен затем ошибка: LLMError с причиной", "server overloaded" in str(exc), True)
+        check("токен затем ошибка: локальная НЕ вызывалась (нет дублей)", calls["local"], 0)
+
+        # DeepSeek: thinking выключается в payload автоматически
+        set_chain("external")
+        config.external_base_url = "https://api.deepseek.com/v1"
+        calls.update(external=0); bodies.clear()
+        llm._external_session = lambda: fake_client(ext_ok)
+        out = "".join([t async for t in llm.chat_stream([{"role": "user", "content": "привет"}])])
+        check("deepseek: стрим работает", out, "внешний токен")
+        check("deepseek: в payload thinking отключён", bodies[-1].get("thinking"), {"type": "disabled"})
+
+        config.external_base_url = "https://api.example.com/v1"
+        calls.update(external=0); bodies.clear()
+        out = "".join([t async for t in llm.chat_stream([{"role": "user", "content": "привет"}])])
+        check("не-deepseek: thinking в payload не добавляется", "thinking" in bodies[-1], False)
+
         # ---------- 3. chat_json ----------
         set_chain("hybrid", "external")
         llm._local_session = lambda: fake_client(local_json({"choices": [{"message": {"content": "{\"ok\": 1}"}}]}))
@@ -280,6 +358,22 @@ async def main():
             check("chat_json: все ветки брак -> LLMError", False, True)
         except LLMError as exc:
             check("chat_json: все ветки брак -> LLMError со списком", "external" in str(exc), True)
+
+        # chat_json: не-стримовый ответ только с рассуждениями -> фолбэк
+        set_chain("hybrid", "external")
+        llm._local_session = lambda: fake_client(local_json({"choices": [{"message": {"content": "{\"ok\": 1}"}}]}))
+        llm._external_session = lambda: fake_client(ext_json(
+            {"choices": [{"message": {"content": "", "reasoning_content": "думаю"}}]}))
+        res = await llm.chat_json([{"role": "user", "content": "hi"}])
+        check("chat_json: только рассуждения -> фолбэк на локальную", res, {"ok": 1})
+
+        # chat_json: DeepSeek тоже получает thinking off в payload
+        set_chain("external")
+        config.external_base_url = "https://api.deepseek.com/v1"
+        llm._external_session = lambda: fake_client(ext_json({"choices": [{"message": {"content": "{\"ok\": 1}"}}]}))
+        bodies.clear()
+        await llm.chat_json([{"role": "user", "content": "hi"}])
+        check("deepseek: chat_json с thinking отключён", bodies[-1].get("thinking"), {"type": "disabled"})
 
         # ---------- 4. сеттеры режимов ----------
         from app.llm import set_text_provider

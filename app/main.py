@@ -1862,7 +1862,7 @@ async def diag_llm() -> dict[str, Any]:
         parts: list[str] = []
         async for tok in llm.chat_stream(
                 [{"role": "user", "content": "Ответь одним словом: связь есть?"}],
-                temperature=0.1, max_tokens=12):
+                temperature=0.1, max_tokens=48):
             parts.append(tok)
             if sum(len(x) for x in parts) > 60:
                 break

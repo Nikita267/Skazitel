@@ -64,6 +64,19 @@ def attribution_headers(kind: str) -> dict[str, str]:
     return {"HTTP-Referer": "http://127.0.0.1:8431", "X-Title": "Skazitel"}
 
 
+def _deepseek_tweaks(base_url: str) -> dict[str, Any]:
+    """DeepSeek V4 «думает» по умолчанию: рассуждения идут мимо content
+    (в delta.reasoning_content) и съедают весь лимит токенов — для игры они
+    не нужны, выключаем явно документированным параметром."""
+    if "deepseek.com" in (base_url or "").lower():
+        return {"thinking": {"type": "disabled"}}
+    return {}
+
+
+class _InStreamError(Exception):
+    """Сервер вернул 200, но внутри SSE-потока прислал объект error."""
+
+
 def set_text_provider(provider: str, base_url: str = "", model: str = "",
                       api_key: str | None = None, hybrid_primary: str | None = None,
                       kind: str | None = None) -> None:
@@ -205,15 +218,17 @@ class LLMClient:
         """Стриминг текста по цепочке провайдеров.
 
         Фолбэк срабатывает, если ветка упала ДО первого токена (нет связи,
-        таймаут, ошибка HTTP, битый адрес) или ответила пусто — ни одного
-        токена контента. Если поток оборвался посреди ответа — повторять
-        нельзя (двойной текст), поднимаем ошибку.
+        таймаут, ошибка HTTP, битый адрес), прислала ошибку внутри SSE-потока
+        или ответила без текста: пусто либо все токены ушли в рассуждения
+        (thinking-модели отдают их мимо content). Если поток оборвался
+        посреди ответа — повторять нельзя (двойной текст), поднимаем ошибку.
         """
         chain = provider_chain("text")
         last_error: Exception | None = None
         self.last_provider = None
         for prov in chain:
             got_token = False
+            got_reasoning = False
             try:
                 session, model = self._session_for(prov)
                 payload: dict[str, Any] = {
@@ -225,6 +240,8 @@ class LLMClient:
                 }
                 if top_p is not None:
                     payload["top_p"] = top_p
+                if prov == "external":
+                    payload.update(_deepseek_tweaks(config.external_base_url))
                 async with session.stream("POST", "/chat/completions", json=payload) as resp:
                     resp.raise_for_status()
                     async for line in resp.aiter_lines():
@@ -235,18 +252,43 @@ class LLMClient:
                             break
                         try:
                             chunk = json.loads(data)
-                            text = chunk["choices"][0]["delta"].get("content") or ""
-                        except (json.JSONDecodeError, KeyError, IndexError):
+                        except json.JSONDecodeError:
                             continue
+                        if not isinstance(chunk, dict):
+                            continue
+                        err = chunk.get("error")
+                        if err is not None:
+                            msg = err.get("message") if isinstance(err, dict) else str(err)
+                            raise _InStreamError(f"{prov}: {_short_error(str(msg or 'ошибка в потоке'))}")
+                        try:
+                            delta = chunk["choices"][0]["delta"]
+                            text = delta.get("content") or ""
+                        except (KeyError, IndexError, AttributeError):
+                            continue
+                        if not text and (delta.get("reasoning_content") or delta.get("reasoning")):
+                            got_reasoning = True  # модель рассуждает — текста ещё нет
                         if text:
                             got_token = True
                             self.last_provider = prov
                             yield text
                 if not got_token:
-                    # 200 без единого токена (пустой ответ) — считаем ветку сбойной
-                    last_error = RuntimeError(f"{prov}: пустой ответ")
+                    # 200 без единого токена контента — считаем ветку сбойной.
+                    # Отдельный случай: токены были, но ушли в рассуждения
+                    # (thinking-модели) — не маскируем это под «пустой ответ».
+                    if got_reasoning:
+                        last_error = RuntimeError(
+                            f"{prov}: модель потратила лимит на рассуждения (thinking) — "
+                            f"отключите режим рассуждений или увеличьте лимит токенов")
+                    else:
+                        last_error = RuntimeError(f"{prov}: пустой ответ")
                     continue
                 return
+            except _InStreamError as exc:
+                if got_token:
+                    # часть текста уже ушла в SSE игроку — повтор даст дубликат
+                    raise LLMError(f"ошибка потока {prov} посреди генерации: {exc}") from exc
+                last_error = exc
+                continue  # ошибка до первого токена — фолбэк на следующую ветку
             except (httpx.HTTPError, httpx.InvalidURL) as exc:
                 if got_token:
                     raise LLMError(f"обрыв ответа от {prov} посреди генерации: "
@@ -280,12 +322,18 @@ class LLMClient:
                 }
                 if top_p is not None:
                     payload["top_p"] = top_p
+                if prov == "external":
+                    payload.update(_deepseek_tweaks(config.external_base_url))
                 for attempt in (1, 2):
                     try:
                         resp = await session.post("/chat/completions", json=payload)
                         resp.raise_for_status()
+                        msg = resp.json()["choices"][0]["message"]
                         # content может быть None (отказ по политике у OpenAI-формы)
-                        text = resp.json()["choices"][0]["message"]["content"] or ""
+                        text = msg.get("content") or ""
+                        if not text and (msg.get("reasoning_content") or msg.get("reasoning")):
+                            raise ValueError("ответ состоит только из рассуждений (thinking) — "
+                                             "отключите режим рассуждений или увеличьте лимит токенов")
                         result = _extract_json(text)
                         self.last_provider = prov
                         return result
