@@ -1198,7 +1198,8 @@ try:
             for bname in ("start_game.bat", "start_game_lan.bat",
                           "start_game_proxy.bat", "start_game_lan_proxy.bat"):
                 btxt = (root / bname).read_text(encoding="utf-8", errors="replace")
-                check(f"{bname}: движок с --auto", "run_kobold.bat --auto" in btxt, "")
+                check(f"{bname}: без --auto — меню выбора показывается и из полного стека",
+                      'cmd /c "stack\\run_kobold.bat"' in btxt and "--auto" not in btxt, "")
         finally:
             md.MODELS_DIR, md.PICK_PATH = saved_md
     finally:
