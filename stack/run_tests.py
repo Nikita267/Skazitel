@@ -21,6 +21,7 @@ COMMANDS = [
     ("цепочка провайдеров", [sys.executable, "stack/test_providers.py"]),
     ("цепочка художника", [sys.executable, "stack/test_images_chain.py"]),
     ("эндпоинты настроек", [sys.executable, "stack/test_settings_api.py"]),
+    ("редактор промптов", [sys.executable, "stack/test_prompts.py"]),
     ("самопроверка тестов (портит и чинит статику)", ["node", "stack/test_static_selfcheck.js"]),
 ]
 

@@ -1049,6 +1049,151 @@ const ui = {
     }
   },
 
+  // ---------- редактор промптов: варианты ролей, импорт/экспорт ----------
+  async openPrompts() {
+    $("#prompts-modal").hidden = false;
+    $("#pr-out").textContent = ""; $("#pr-out").className = "diag-out";
+    try { this._pr = await api.req("GET", "/api/prompts"); }
+    catch (e) { this.toast(e.message, "err"); return; }
+    const sel = $("#pr-role");
+    sel.innerHTML = "";
+    for (const r of this._pr.roles) {
+      const o = document.createElement("option");
+      o.value = r.id; o.textContent = r.name;
+      sel.appendChild(o);
+    }
+    this._prShow();
+  },
+
+  closePrompts() { $("#prompts-modal").hidden = true; },
+
+  _prShow() {
+    const j = this._pr;
+    if (!j) return;
+    const role = $("#pr-role").value;
+    const sel = $("#pr-variant");
+    sel.innerHTML = "";
+    const names = [j.standard].concat(Object.keys((j.variants && j.variants[role]) || {}));
+    for (const n of names) {
+      const o = document.createElement("option");
+      o.value = n; o.textContent = n;
+      sel.appendChild(o);
+    }
+    sel.value = (j.active && j.active[role]) || j.standard;
+    this._prVariantShow();
+  },
+
+  _prVariantShow() {
+    const j = this._pr;
+    if (!j) return;
+    const role = $("#pr-role").value;
+    const name = $("#pr-variant").value;
+    const entry = j.roles.find(r => r.id === role) || {};
+    let parts = {};
+    if (name === j.standard) parts = entry.parts_default || {};
+    else parts = (j.variants && j.variants[role] && j.variants[role][name]) || {};
+    $("#pr-system").value = parts.system || "";
+    const hasUser = !!(entry.parts_default && "user" in entry.parts_default);
+    $("#pr-user-row").hidden = !hasUser;
+    $("#pr-user").value = parts.user || "";
+    const bits = [];
+    for (const [part, list] of Object.entries(entry.vars || {})) {
+      if (list && list.length) bits.push(part + ": " + list.map(v => "${" + v + "}").join(" "));
+    }
+    $("#pr-vars").textContent = bits.length
+      ? "Переменные шаблона (подставляются сами): " + bits.join(" · ")
+      : "В этой роли переменных нет — текст целиком ваш.";
+  },
+
+  prRoleSwitch() { this._prShow(); },
+  prVariantSwitch() { this._prVariantShow(); },
+
+  _prParts() {
+    const parts = { system: $("#pr-system").value };
+    if (!$("#pr-user-row").hidden) parts.user = $("#pr-user").value;
+    return parts;
+  },
+
+  async prSave() {
+    const out = $("#pr-out");
+    const j = this._pr;
+    if (!j) return;
+    const role = $("#pr-role").value;
+    const name = $("#pr-variant").value;
+    if (name === j.standard) {
+      out.className = "diag-out err";
+      out.textContent = "Стандартный вариант неизменяем — нажмите «Новый вариант» и сохраните копию";
+      return;
+    }
+    try {
+      const r = await api.req("PUT", `/api/prompts/${encodeURIComponent(role)}/variant`,
+                              { name, parts: this._prParts() });
+      out.className = "diag-out ok";
+      out.textContent = r.updated ? "Вариант обновлён и активирован" : "Вариант сохранён и активирован";
+      await this.openPrompts();
+    } catch (e) {
+      out.className = "diag-out err";
+      out.textContent = "Не вышло: " + e.message;
+    }
+  },
+
+  async prNewVariant() {
+    const name = await this.dialog({ title: "Новый вариант промпта", ok: "Создать",
+                                     input: { value: "", placeholder: "имя варианта, до 60 символов" } });
+    if (!name || !name.trim()) return;
+    const role = $("#pr-role").value;
+    try {
+      await api.req("PUT", `/api/prompts/${encodeURIComponent(role)}/variant`,
+                    { name: name.trim(), parts: this._prParts() });
+      const out = $("#pr-out");
+      out.className = "diag-out ok";
+      out.textContent = "Вариант создан из текущего текста редактора";
+      await this.openPrompts();
+    } catch (e) { this.toast("Не вышло: " + e.message, "err"); }
+  },
+
+  async prDeleteVariant() {
+    const j = this._pr;
+    if (!j) return;
+    const role = $("#pr-role").value;
+    const name = $("#pr-variant").value;
+    if (name === j.standard) { this.toast("Стандартный вариант удалить нельзя", "info"); return; }
+    const ok = await this.dialog({ title: `Удалить вариант «${name}»?`, ok: "Удалить", danger: true });
+    if (!ok) return;
+    try {
+      await api.req("DELETE", `/api/prompts/${encodeURIComponent(role)}/variant/${encodeURIComponent(name)}`);
+      await this.openPrompts();
+    } catch (e) { this.toast("Не вышло: " + e.message, "err"); }
+  },
+
+  prExport() {
+    const a = document.createElement("a");
+    a.href = "/api/prompts/export";
+    a.download = "skazitel-prompts.json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    const out = $("#pr-out");
+    out.className = "diag-out";
+    out.textContent = "Файл skazitel-prompts.json скачивается";
+  },
+
+  prImport() { $("#pr-file").click(); },
+
+  async prImportFile() {
+    const f = $("#pr-file").files && $("#pr-file").files[0];
+    $("#pr-file").value = "";
+    if (!f) return;
+    let data;
+    try { data = JSON.parse(await f.text()); }
+    catch (e) { this.toast("Это не JSON: " + e.message, "err"); return; }
+    try {
+      const r = await api.req("POST", "/api/prompts/import", { data });
+      this.toast(`Импортировано: добавлено ${r.added}, обновлено ${r.updated}`, "ok");
+      await this.openPrompts();
+    } catch (e) { this.toast("Импорт не прошёл: " + e.message, "err"); }
+  },
+
   // ---------- генератор находок (идеи предметов от мастера) ----------
   async genLoot() {
     if (this.busy) return;

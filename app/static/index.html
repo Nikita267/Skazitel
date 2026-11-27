@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
-<link rel="stylesheet" href="style.css?v=40">
+<link rel="stylesheet" href="style.css?v=41">
 </head>
 <body>
 
@@ -404,12 +404,52 @@
     </label>
     <label class="checkline"><input type="checkbox" id="set-autoscroll">Автопрокрутка чата</label>
     <div class="btn-row">
+      <button data-onclick="openPrompts"><span data-ic="pencil"></span>Редактор промптов…</button>
       <button class="mini" data-onclick="resetBrowserSettings"><span data-ic="refresh"></span>Сбросить настройки браузера</button>
     </div>
 
     <footer class="modal-foot">
       <button data-onclick="closeSettings">Закрыть</button>
       <button class="primary" data-onclick="saveSettings"><span data-ic="check"></span>Сохранить</button>
+    </footer>
+  </div>
+</div>
+
+<!-- ===== МОДАЛКА: РЕДАКТОР ПРОМПТОВ ===== -->
+<div id="prompts-modal" class="modal" hidden>
+  <div class="modal-box wide" role="dialog" aria-modal="true">
+    <header class="modal-head">
+      <h2><span data-ic="pencil"></span>Редактор промптов</h2>
+      <button class="icon-btn" data-onclick="closePrompts" title="Закрыть"><span data-ic="close"></span></button>
+    </header>
+    <label class="field"><span>Роль промпта</span>
+      <select id="pr-role" data-onchange="prRoleSwitch"><option value="">загружаю…</option></select>
+    </label>
+    <label class="field"><span>Вариант</span>
+      <select id="pr-variant" data-onchange="prVariantSwitch"><option value="">стандартный</option></select>
+    </label>
+    <div class="notehint" id="pr-vars">Переменные шаблона появятся здесь</div>
+    <div class="pr-edit">
+      <label class="field"><span>Системный текст</span>
+        <textarea id="pr-system" rows="12" spellcheck="false"></textarea>
+      </label>
+      <label class="field" id="pr-user-row" hidden><span>Текст игрока (user)</span>
+        <textarea id="pr-user" rows="4" spellcheck="false"></textarea>
+      </label>
+    </div>
+    <div class="btn-row">
+      <button class="primary" data-onclick="prSave"><span data-ic="check"></span>Сохранить</button>
+      <button data-onclick="prNewVariant"><span data-ic="plus"></span>Новый вариант</button>
+      <button data-onclick="prDeleteVariant"><span data-ic="trash"></span>Удалить</button>
+    </div>
+    <div class="btn-row">
+      <button class="mini" data-onclick="prExport"><span data-ic="download"></span>Экспорт в файл</button>
+      <button class="mini" data-onclick="prImport"><span data-ic="upload"></span>Импорт из файла</button>
+      <input type="file" id="pr-file" accept=".json,application/json" hidden data-onchange="prImportFile">
+    </div>
+    <span class="diag-out" id="pr-out"></span>
+    <footer class="modal-foot">
+      <button data-onclick="closePrompts">Закрыть</button>
     </footer>
   </div>
 </div>
@@ -467,7 +507,7 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="icons.js?v=40"></script>
-<script src="app.js?v=40"></script>
+<script src="icons.js?v=41"></script>
+<script src="app.js?v=41"></script>
 </body>
 </html>

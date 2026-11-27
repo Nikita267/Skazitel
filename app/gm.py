@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 from .llm import llm
+from .prompts import get_parts, render
 
 # --- Режимы игры ---
 MODES: dict[str, dict[str, str]] = {
@@ -123,119 +124,64 @@ def build_system_prompt(game: dict[str, Any]) -> str:
     q_text = "\n".join(f"- {q['title']} [{q['status']}]" for q in quests) or "—"
 
     if mode == "novel":
-        rules = (
-            "РЕЖИМ: НОВЕЛЛА. Никаких кубиков, проверок и чисел урона — только повествование.\n"
-            "ПРАВИЛА:\n"
-            f"1. Пиши ТОЛЬКО на русском, художественной прозой, {length}. "
-            "Не играй за героя и не описывай его мысли и решения.\n"
-            "2. Судьба решается драматургией: успехи и провалы вытекают из логики истории, "
-            "а не из бросков. Последствия выборов — необратимы и значимы.\n"
-            "3. Не упоминай числа (здоровье, золото) вообще. Инвентарь и отношения помни по тексту.\n"
-            "4. Мир живой: у второстепенных героев свои мотивы, они действуют между сценами.\n"
-            "5. Каждый ответ заканчивай зацепкой — моментом, требующим решения игрока.\n"
-            "6. Без выхода из роли и упоминаний ИИ."
-        )
+        rules_role = "rules_novel"
     elif mode == "hardcore":
-        rules = (
-            "РЕЖИМ: ХАРДКОР. Мир жесток и не прощает ошибок.\n"
-            "ПРАВИЛА:\n"
-            f"1. Пиши ТОЛЬКО на русском, {length}. Не играй за героя.\n"
-            "2. Назначай проверки чаще (см. протокол), сложность выше. "
-            "Результат броска приходит сообщением [БРОСОК: ...] — отыгрывай честно, включая смерть.\n"
-            "3. Урон значителен. Если здоровье героя падает до 0 — опиши его гибель ярко и окончательно.\n"
-            "4. Ресурсы конечны: еда, свет, время. Помечай траты («−1 факел», «−2 здоровья»). "
-            "Враги умнее и не ждут по очереди.\n"
-            "5. Награда соответствует риску. Отступление — тоже выход.\n"
-            "6. Без выхода из роли и упоминаний ИИ."
-        )
+        rules_role = "rules_hardcore"
     else:
-        rules = (
-            "РЕЖИМ: КЛАССИКА.\n"
-            "ПРАВИЛА:\n"
-            f"1. Пиши ТОЛЬКО на русском, живым художественным стилем, {length}. "
-            "Заканчивай моментом, где игрок принимает решение. Не играй за героя.\n"
-            "2. Если исход действия неочевиден — назначь проверку (см. протокол). "
-            "Результат броска приходит сообщением [БРОСОК: ...] — отыграй честно.\n"
-            "3. Броски урона в бою делай сам и честно называй числа.\n"
-            "4. Потери/находки помечай в тексте как «−4 здоровья», «+15 золотых».\n"
-            "5. Мир живой: НПС помнят героя, у него свои цели, действия имеют последствия.\n"
-            "6. Без выхода из роли и упоминаний ИИ."
-        )
+        rules_role = "rules_classic"
+    rules = render(get_parts(rules_role)["system"], length=length)
 
-    return (
-        "Ты — Мастер Подземелий в текстовой ролевой игре для одного игрока.\n"
-        f"СЕТТИНГ: {setting.get('name', 'свободный')}. {setting.get('description', '')}\n"
-        f"{sheet}\n"
-        f"КВЕСТЫ:\n{q_text}\n\n"
-        f"{rules}\n"
+    return render(
+        get_parts("narrator")["system"],
+        setting_name=setting.get('name', 'свободный'),
+        setting_desc=setting.get('description', ''),
+        hero_sheet=sheet,
+        quests=q_text,
+        rules=rules,
     )
 
 
 def character_generation_messages(answers: str, setting: dict[str, str]) -> list[dict[str, str]]:
+    parts = get_parts("hero_gen")
     return [
-        {"role": "system", "content": (
-            "Ты генератор персонажей для ролевой игры. Верни ТОЛЬКО JSON без пояснений по схеме:\n"
-            '{"name": "", "race": "", "class": "", "appearance": "", "personality": "", '
-            '"stats": {"str": 10, "dex": 10, "con": 10, "int": 10, "wis": 10, "cha": 10}, '
-            '"max_hp": 20, "inventory": ["..."], "abilities": ["..."], "gold": 10}\n'
-            "Характеристики 8–16, сумма ~66. max_hp = 15 + телосложение. 3–5 предметов, 1–2 способности. "
-            "Всё на русском. Персонаж должен вписываться в сеттинг."
-        )},
-        {"role": "user", "content": f"Сеттинг: {setting.get('name')}. {setting.get('description')}\n"
-                                    f"Пожелания игрока: {answers or 'создай сам на свой вкус'}"},
+        {"role": "system", "content": parts["system"]},
+        {"role": "user", "content": render(
+            parts["user"],
+            setting_name=setting.get('name'),
+            setting_desc=setting.get('description'),
+            answers=answers or 'создай сам на свой вкус')},
     ]
 
 
 def check_decision_messages(history: list[dict[str, str]], action: str) -> list[dict[str, str]]:
+    parts = get_parts("judge")
     return [
-        {"role": "system", "content": (
-            "Ты арбитр ролевой игры. Игрок описал действие. Реши, нужна ли проверка "
-            "характеристики для исхода. Верни ТОЛЬКО JSON:\n"
-            '{"needs_check": true/false, "stat": "str|dex|con|int|wis|cha", "dc": 12, "reason": "кратко"}\n'
-            "Проверка нужна, если исход неочевиден и важен (риск, сопротивление, тайна). "
-            "dc: 10 легко, 13 средне, 16 сложно, 19 очень сложно."
-        )},
+        {"role": "system", "content": parts["system"]},
         *history[-8:],
-        {"role": "user", "content": f"Действие игрока: {action}"},
+        {"role": "user", "content": render(parts["user"], action=action)},
     ]
 
 
 def state_extraction_messages(narrative: str) -> list[dict[str, str]]:
     return [
-        {"role": "system", "content": (
-            "Ты бухгалтер ролевой игры. Прочти отрывок нарратива мастера и верни ТОЛЬКО JSON:\n"
-            '{"hp_change": 0, "gold_change": 0, "xp_award": 0, "inventory_add": [], '
-            '"inventory_remove": [], "quest_updates": [{"title": "", "status": "active|done|failed", "note": ""}], '
-            '"npc_updates": [{"name": "", "note": ""}], '
-            '"scene_en": "english image prompt for this scene, 1-2 sentences, no names"}\n'
-            "ВАЖНО: ВСЕ поля на русском языке, КРОМЕ scene_en (оно всегда на английском). "
-            "Названия квестов и заметки — строго по-русски. "
-            "Учитывай только ЯВНЫЕ изменения («−4 здоровья» и т.п.). Если ничего не менялось — нули и пустые списки. "
-            "npc_updates — встреченные в отрывке второстепенные персонажи (имя + краткая роль/отношение к герою). "
-            "scene_en — короткое описание финальной сцены на английском для генерации картинки."
-        )},
+        {"role": "system", "content": get_parts("state")["system"]},
         {"role": "user", "content": narrative},
     ]
 
 
 def translate_prompt_messages(scene: str) -> list[dict[str, str]]:
     return [
-        {"role": "system", "content": "Переведи описание сцены в короткий промпт для image-модели на английском. Ответ — только промпт."},
+        {"role": "system", "content": get_parts("translator")["system"]},
         {"role": "user", "content": scene},
     ]
 
 
 # --- Летопись: сжатие старых событий ---
 def chronicle_messages(prev: str, chunk: str) -> list[dict[str, str]]:
+    parts = get_parts("chronicle")
     return [
-        {"role": "system", "content": (
-            "Ты летописец ролевой игры. Сожми события в компактную сводку-хронику "
-            "(до 200 слов): ключевые события, встреченные НПС и их отношение к герою, "
-            "полученные/потерянные предметы, обещания, тайны, текущие цели. "
-            "Пиши телеграфным списком на русском. Если дана прежняя хроника — объедини с новыми событиями. "
-            "Ответ — только текст хроники."
-        )},
-        {"role": "user", "content": f"Прежняя хроника:\n{prev or '—'}\n\nНовые события:\n{chunk}"},
+        {"role": "system", "content": parts["system"]},
+        {"role": "user", "content": render(parts["user"], prev=prev or '—', chunk=chunk)},
     ]
 
 
@@ -293,15 +239,10 @@ async def generate_character(answers: str, setting: dict[str, str]) -> dict[str,
 
 
 def choices_messages(narrative: str, context: str) -> list[dict[str, str]]:
+    parts = get_parts("choices")
     return [
-        {"role": "system", "content": (
-            "Ты помощник игрового мастера. По текущему моменту истории предложи игроку "
-            "3 варианта дальнейших действий. Верни ТОЛЬКО JSON:\n"
-            '{"choices": ["действие 1", "действие 2", "действие 3"]}\n'
-            "Варианты — от первого лица героя («Спросить у трактирщика…»), короткие (до 8 слов), "
-            "существенно разные: активный / осторожный / неочевидный. Всё на русском."
-        )},
-        {"role": "user", "content": f"Контекст (сеттинг и ситуация): {context}\n\nОтрывок истории:\n{narrative[-900:]}"},
+        {"role": "system", "content": parts["system"]},
+        {"role": "user", "content": render(parts["user"], context=context, narrative=narrative[-900:])},
     ]
 
 
@@ -334,17 +275,10 @@ def companion_messages(recent: str, companion: dict[str, Any]) -> list[dict[str,
     who = (f"Спутник: {companion.get('name', '')}. "
            f"Внешность: {companion.get('appearance', 'не описана')}. "
            f"Характер: {companion.get('personality', 'не описан')}")
+    parts = get_parts("companion")
     return [
-        {"role": "system", "content": (
-            "Ты играешь роль спутника героя в ролевой игре. Прочти последние события "
-            "и реши, что спутник делает в этот момент — короткое действие или реплику "
-            "от третьего лица. Верни ТОЛЬКО JSON:\n"
-            '{"action": "1–2 предложения на русском"}\n'
-            "Спутник — живой со своим характером: помогает, спорит, шутит, боится, "
-            "иногда ошибается. НО: он никогда не решает за героя игрока, не отдаёт ему "
-            "приказов и не двигает сюжет вместо него. Действие должно быть уместно сцене."
-        )},
-        {"role": "user", "content": f"{who}\n\nПоследние события:\n{recent[-1500:]}"},
+        {"role": "system", "content": parts["system"]},
+        {"role": "user", "content": render(parts["user"], who=who, recent=recent[-1500:])},
     ]
 
 
@@ -360,15 +294,11 @@ async def companion_action(recent: str, companion: dict[str, Any]) -> str:
 
 # --- Генератор находок: идеи предметов для мастера и игрока ---
 def loot_messages(setting: str, hint: str) -> list[dict[str, str]]:
+    parts = get_parts("loot")
     return [
-        {"role": "system", "content": (
-            "Ты генератор находок для ролевой игры. Верни ТОЛЬКО JSON:\n"
-            '{"items": [{"name": "", "rarity": "обычный|необычный|редкий|легендарный", '
-            '"note": "что это и зачем, одно предложение"}], "gold": 0}\n'
-            "3–5 предметов, уместных сеттингу и ситуации, без повторов. gold — целое 0–250. "
-            "Всё на русском, названия короткие (до 40 символов)."
-        )},
-        {"role": "user", "content": f"Сеттинг: {setting}\nСитуация: {hint or 'на усмотрение мастера'}"},
+        {"role": "system", "content": parts["system"]},
+        {"role": "user", "content": render(parts["user"], setting=setting,
+                                           hint=hint or 'на усмотрение мастера')},
     ]
 
 
