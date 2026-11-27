@@ -6,6 +6,7 @@ __pycache__/
 saves/
 backups/
 config.json
+proxy SOCKS5.txt
 
 # Тяжёлые локальные ассеты движка (~40 ГБ)
 stack/models/

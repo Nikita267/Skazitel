@@ -3,6 +3,13 @@ chcp 65001 >nul
 title Сказитель
 cd /d %~dp0
 
+where python >nul 2>&1
+if errorlevel 1 (
+    echo Python ne najden v PATH - ustanovite ego, sm. README - Bystryj start.
+    pause
+    exit /b 1
+)
+
 echo ==========================================
 echo  Сказитель на порту 8431
 echo ==========================================
