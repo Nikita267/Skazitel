@@ -1390,6 +1390,49 @@ try:
         cfg.config.sd_base_url, cfg.config.llm_base_url, cfg.config.image_style = saved_cfg27
         shutil.rmtree(mdir27, ignore_errors=True)
 
+    # ---------- T28. выгрузка моделей, когда обе ветки на внешних API ----------
+    print("T28 выгрузка моделей движка")
+    from app import models_detect as md28
+    mdir28 = Path(tempfile.mkdtemp(prefix="sk_unload_"))
+    saved28 = (md28.MODELS_DIR, md28.PICK_PATH)
+    try:
+        (mdir28 / "qwen3-30b-a3b-q4_k_m.gguf").write_bytes(b"\0" * 3000)
+        (mdir28 / "z-image-Q8_0.gguf").write_bytes(b"\0" * 500)
+        md28.MODELS_DIR = mdir28
+        md28.PICK_PATH = mdir28 / "models_pick.json"
+        md28.save_pick(md28.pick(mdir28))
+
+        ENG.update(admin=True, reloads=[], next_model="qwen3-30b-a3b-q4_k_m.gguf")
+        cfg.config.llm_provider = "local"   # детерминизм: прошлые секции могли оставить внешние ветки
+        cfg.config.image_provider = "local"
+        r = client.put("/api/settings/llm", json={"provider": "external", "base_url": FAKE, "model": "good-model"})
+        check("выгрузка: мастер внешний применён", r.json().get("applied") is True, str(r.json())[:160])
+        check("выгрузка: одна внешняя ветка — выгрузки ещё нет", ENG["reloads"] == [], str(ENG["reloads"]))
+        r = client.put("/api/settings/image", json={"provider": "external", "base_url": FAKE, "model": "gpt-image-1"})
+        check("выгрузка: художник внешний применён", r.json().get("applied") is True, str(r.json())[:160])
+        check("выгрузка: обе внешние -> unload_model в движок",
+              len(ENG["reloads"]) == 1 and ENG["reloads"][0].get("filename") == "unload_model",
+              str(ENG["reloads"]))
+        check("выгрузка: pick помечен", md28.load_pick().get("unloaded") is True, "")
+
+        ENG["reloads"] = []
+        r = client.put("/api/settings/llm", json={"provider": "external", "base_url": FAKE, "model": "good-model"})
+        check("выгрузка: повторное применение — движок не дёргается", ENG["reloads"] == [], str(ENG["reloads"]))
+
+        r = client.put("/api/settings/llm", json={"provider": "local"})
+        check("возврат: локальный мастер применён", r.json().get("applied") is True, str(r.json())[:160])
+        check("возврат: модели грузятся обратно (kcpps)",
+              len(ENG["reloads"]) == 1 and ENG["reloads"][0].get("filename") == "skazitel.kcpps",
+              str(ENG["reloads"]))
+        ks28 = json.loads((mdir28 / "skazitel.kcpps").read_text(encoding="utf-8"))
+        check("возврат: kcpps с прежним мастером и художником",
+              ks28["model"].endswith("qwen3-30b-a3b-q4_k_m.gguf")
+              and ks28["sdmodel"].endswith("z-image-Q8_0.gguf"), str(ks28)[:140])
+        check("возврат: пометка выгрузки снята", not md28.load_pick().get("unloaded"), "")
+    finally:
+        md28.MODELS_DIR, md28.PICK_PATH = saved28
+        shutil.rmtree(mdir28, ignore_errors=True)
+
     print(f"\nИтог: ok={passed} FAIL={failed}")
 finally:
     restore_cfg()

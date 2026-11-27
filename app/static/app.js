@@ -952,6 +952,12 @@ const ui = {
       return;
     }
     let text = `Мастер: ${pk.text}${pk.text_gb ? ` (${pk.text_gb} ГБ)` : ""}`;
+    if (pk.unloaded) {
+      line.className = "diag-out";
+      line.title = "";
+      line.textContent = "Модели движка выгружены: обе ветки на внешних API — ресурсы свободны, процесс жив; переключение обратно вернёт модели без перезапуска";
+      return;
+    }
     text += pk.image
       ? ` · Художник: ${pk.image}${pk.image_gb ? ` (${pk.image_gb} ГБ)` : ""}${pk.style ? `, стиль ${pk.style}` : ", стиль неизвестен"}`
       : pk.image_disabled

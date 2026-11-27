@@ -222,6 +222,46 @@ async def engine_models_status() -> dict[str, Any]:
     return out
 
 
+async def _sync_engine_load() -> None:
+    """Выгрузить модели движка, когда обе ветки ушли на внешние API, и вернуть при возврате.
+
+    Локальный движок больше никому не нужен (цепочки мастера и художника —
+    только external) — просим KoboldCpp выгрузить модели специальной целью
+    unload_model: VRAM/RAM освобождаются, процесс и консоль живут, обратное
+    переключение мгновенное. Возврат локальной/смешанной ветки грузит модели
+    обратно тем же kcpps-механизмом. Лучшее усилие: движок выключен или без
+    админ-API — молча пропускаем, смене провайдера это не мешает.
+    """
+    from . import models_detect
+    all_external = provider_chain("text") == ["external"] and provider_chain("image") == ["external"]
+    pick = models_detect.load_pick() or {}
+    if not pick.get("text") or bool(pick.get("unloaded")) == all_external:
+        return  # движком не пользовались или менять нечего
+    ok = False
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as c:
+            if all_external:
+                r = await c.post(_engine_root() + "/api/admin/reload_config",
+                                 json={"filename": "unload_model"})
+            else:
+                kcpps_path = models_detect.MODELS_DIR / "skazitel.kcpps"
+                kcpps_path.parent.mkdir(parents=True, exist_ok=True)
+                kcpps_path.write_text(json.dumps(models_detect.build_kcpps(pick),
+                                                 ensure_ascii=False, indent=1), encoding="utf-8")
+                r = await c.post(_engine_root() + "/api/admin/reload_config",
+                                 json={"filename": kcpps_path.name})
+        ok = r.status_code == 200
+        if ok:
+            try:
+                ok = bool((r.json() or {}).get("success"))
+            except ValueError:
+                ok = False
+    except Exception:
+        return
+    if ok:
+        models_detect.save_pick({**pick, "unloaded": all_external})
+
+
 @app.put("/api/engine/models")
 async def engine_models(req: EngineModelsReq) -> dict[str, Any]:
     """Горячая смена локальных моделей KoboldCpp без перезапуска консоли.
@@ -1890,6 +1930,10 @@ async def _apply_provider(kind: str, provider: str, base_url: str, model: str,
             report["error"] = "внешняя ветка не прошла проверку: " + _friendly_api_error(ext_health.get("error", ""))
     if report["applied"]:
         save_config(config)  # ключи в файл не попадают: их там просто нет
+        try:
+            await _sync_engine_load()  # обе ветки внешние -> модели выгрузить, вернулись -> грузить
+        except Exception:
+            pass  # управление моделями движка — лучшее усилие, режим это не ломает
     return report
 
 
