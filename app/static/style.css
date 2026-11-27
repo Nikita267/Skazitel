@@ -485,6 +485,9 @@ h3 .qbtn { margin-left: 6px; }
 .prov-switch { display: flex; flex-direction: column; gap: 8px; }
 .prov-switch b { color: var(--text); font-weight: 600; }
 .prov-external { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.ext-kind-row { display: flex; gap: 6px; }
+.ext-kind-row select { flex: 1; min-width: 0; }
+.ext-kind-row button { flex: none; }
 .keyrow { display: flex; gap: 6px; }
 .keyrow input { flex: 1; }
 .keyrow .icon-btn { height: auto; }

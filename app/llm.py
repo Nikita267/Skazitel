@@ -52,13 +52,28 @@ def _norm_primary(value: str) -> str:
     return value if value in ("local", "external") else "external"
 
 
+def _norm_kind(value: str | None) -> str:
+    """Диалект внешнего API: openai (по умолчанию) или openrouter."""
+    return value if value in ("openai", "openrouter") else "openai"
+
+
+def attribution_headers(kind: str) -> dict[str, str]:
+    """Заголовки атрибуции OpenRouter (необязательные, но рекомендуемые)."""
+    if kind != "openrouter":
+        return {}
+    return {"HTTP-Referer": "http://127.0.0.1:8431", "X-Title": "Skazitel"}
+
+
 def set_text_provider(provider: str, base_url: str = "", model: str = "",
-                      api_key: str | None = None, hybrid_primary: str | None = None) -> None:
+                      api_key: str | None = None, hybrid_primary: str | None = None,
+                      kind: str | None = None) -> None:
     """Настроить режим мастера. Ключ — только в память процесса."""
     provider = _norm_provider(provider)
     if provider in ("external", "hybrid") and (base_url or model):
         config.external_base_url = base_url.rstrip("/")
         config.external_model = model
+    if kind is not None:
+        config.external_kind = _norm_kind(kind)
     if api_key:
         os.environ[config.api_key_env] = api_key
     if hybrid_primary:
@@ -68,12 +83,14 @@ def set_text_provider(provider: str, base_url: str = "", model: str = "",
 
 def set_image_provider(provider: str, base_url: str = "", model: str = "",
                        api_key: str | None = None, size: str | None = None,
-                       hybrid_primary: str | None = None) -> None:
+                       hybrid_primary: str | None = None, kind: str | None = None) -> None:
     """Настроить режим художника (внешний API — OpenAI-совместимый /images)."""
     provider = _norm_provider(provider)
     if provider in ("external", "hybrid") and (base_url or model):
         config.image_ext_base_url = base_url.rstrip("/")
         config.image_ext_model = model
+    if kind is not None:
+        config.image_ext_kind = _norm_kind(kind)
     if size:
         config.image_ext_size = size
     if api_key:
@@ -114,6 +131,7 @@ class LLMClient:
             headers={"Content-Type": "application/json"},
         )
         self._external: httpx.AsyncClient | None = None
+        self._ext_kind: str = ""  # диалект, с которым создана внешняя сессия
         self.last_provider: str | None = None  # кто ответил последним (для диагностики)
 
     # --- сессии ---
@@ -121,13 +139,17 @@ class LLMClient:
         return self._local
 
     def _external_session(self) -> httpx.AsyncClient:
-        if self._external is not None and str(self._external.base_url).rstrip("/") != config.external_base_url:
-            self._external = None  # адрес сменили — пересоздать на следующем обращении
+        if self._external is not None and (
+                str(self._external.base_url).rstrip("/") != config.external_base_url
+                or self._ext_kind != config.external_kind):
+            self._external = None  # адрес или диалект сменили — пересоздать на следующем обращении
         if self._external is None:
             key = os.environ.get(config.api_key_env, "")
             headers = {"Content-Type": "application/json"}
             if key:
                 headers["Authorization"] = f"Bearer {key}"
+            headers.update(attribution_headers(config.external_kind))
+            self._ext_kind = config.external_kind
             self._external = httpx.AsyncClient(
                 base_url=config.external_base_url,
                 timeout=httpx.Timeout(config.external_text_timeout, connect=10.0),

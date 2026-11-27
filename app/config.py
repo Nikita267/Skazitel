@@ -34,6 +34,7 @@ class Config:
     hybrid_text_primary: str = "external"    # кто первый в hybrid: local | external
     external_base_url: str = ""              # напр. "https://api.openai.com/v1"
     external_model: str = ""                 # напр. "gpt-4o-mini"
+    external_kind: str = "openai"            # openai | openrouter — диалект внешнего API
     api_key_env: str = "SKAZITEL_LLM_KEY"
     external_text_timeout: float = 180.0     # сек: дольше — считаем сбоем и делаем фолбэк
 
@@ -41,6 +42,7 @@ class Config:
     hybrid_image_primary: str = "external"   # кто первый в hybrid
     image_ext_base_url: str = ""             # OpenAI-совместимый /images/generations
     image_ext_model: str = ""                # напр. "gpt-image-1", "dall-e-3"
+    image_ext_kind: str = "openai"           # openai | openrouter
     image_ext_size: str = "1024x1024"        # размер у внешнего API
     image_ext_key_env: str = "SKAZITEL_IMG_KEY"
     external_image_timeout: float = 240.0

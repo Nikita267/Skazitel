@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
-<link rel="stylesheet" href="style.css?v=38">
+<link rel="stylesheet" href="style.css?v=39">
 </head>
 <body>
 
@@ -304,8 +304,16 @@
       <label class="radioline"><input type="radio" name="prov" value="hybrid" data-onchange="provSwitch" data-arg="text:hybrid"><span><b>Смешанный</b> — при сбое запрос уходит запасному</span></label>
     </div>
     <div id="prov-external" class="prov-external" hidden>
+      <div class="ext-kind-row">
+        <select id="set-ext-kind" data-onchange="extKindSwitch" data-arg="text" aria-label="Сервис внешнего API">
+          <option value="openai">Свой OpenAI-совместимый</option>
+          <option value="openrouter">OpenRouter</option>
+        </select>
+        <button type="button" data-onclick="loadExtModels" data-arg="text" title="Загрузить каталог моделей сервиса"><span data-ic="book"></span>Каталог моделей</button>
+      </div>
       <input id="set-base-url" placeholder="Base URL, напр. https://api.openai.com/v1">
-      <input id="set-model" placeholder="Модель, напр. gpt-4o-mini">
+      <input id="set-model" list="dl-text-models" placeholder="Модель, напр. gpt-4o-mini">
+      <datalist id="dl-text-models"></datalist>
       <label class="keyrow"><input id="set-api-key" type="password" placeholder="API-ключ"><button class="icon-btn" id="btn-key-eye" title="Показать ключ" tabindex="-1"><span data-ic="eye"></span></button></label>
       <div class="notehint">ключ хранится только в памяти сервера и не попадает в config.json; после перезапуска введите снова или задайте переменную окружения SKAZITEL_LLM_KEY</div>
     </div>
@@ -330,8 +338,16 @@
       <label class="radioline"><input type="radio" name="imgprov" value="hybrid" data-onchange="provSwitch" data-arg="image:hybrid"><span><b>Смешанный</b> — при сбое или цензуре рисует запасной</span></label>
     </div>
     <div id="img-external" class="prov-external" hidden>
+      <div class="ext-kind-row">
+        <select id="set-img-ext-kind" data-onchange="extKindSwitch" data-arg="image" aria-label="Сервис внешнего API художника">
+          <option value="openai">Свой OpenAI-совместимый</option>
+          <option value="openrouter">OpenRouter</option>
+        </select>
+        <button type="button" data-onclick="loadExtModels" data-arg="image" title="Загрузить каталог моделей художника"><span data-ic="book"></span>Каталог моделей</button>
+      </div>
       <input id="set-img-base-url" placeholder="Base URL, напр. https://api.openai.com/v1">
-      <input id="set-img-model" placeholder="Модель, напр. gpt-image-1 или dall-e-3">
+      <input id="set-img-model" list="dl-img-models" placeholder="Модель, напр. gpt-image-1 или dall-e-3">
+      <datalist id="dl-img-models"></datalist>
       <label class="field inline"><span>Размер</span>
         <input id="set-img-size" placeholder="1024x1024" maxlength="12">
       </label>
@@ -438,7 +454,7 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="icons.js?v=38"></script>
-<script src="app.js?v=38"></script>
+<script src="icons.js?v=39"></script>
+<script src="app.js?v=39"></script>
 </body>
 </html>

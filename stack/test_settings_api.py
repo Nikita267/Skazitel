@@ -43,17 +43,36 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b"data: [DONE]\n\n")
 
     def do_GET(self):
+        if self.path.endswith("/models"):
+            # каталог в духе OpenRouter: у моделей есть output_modalities
+            self._json(200, {"data": [
+                {"id": "fake-model", "name": "Fake Model",
+                 "architecture": {"output_modalities": ["text"]}},
+                {"id": "vendor/img-model", "name": "Vendor Image",
+                 "architecture": {"output_modalities": ["text", "image"]}},
+            ]})
+            return
         self._json(200, {"data": [{"id": "fake-model"}]})
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(n) or b"{}")
+        SEEN["last_headers"] = {k: self.headers.get(k) for k in
+                                ("Authorization", "HTTP-Referer", "X-Title")}
+        SEEN["last_path"] = self.path
+        SEEN["last_body_keys"] = sorted(body.keys())
         if self.path.endswith("/chat/completions"):
             model = body.get("model", "")
             if model == "fail-model":
                 self._json(400, {"error": {"message": "rejected by safety system"}})
                 return
             self._sse(model)
+        elif self.path.endswith("/images"):
+            # диалект OpenRouter: собственный POST /images
+            if body.get("model") == "path-model":
+                self._json(404, {"error": {"message": "no such route"}})
+            else:
+                self._json(200, {"data": [{"b64_json": _PNG}]})
         elif self.path.endswith("/images/generations"):
             if body.get("model") == "fail-model":
                 self._json(400, {"error": {"message": "Content policy violation"}})
@@ -70,6 +89,7 @@ PORT = srv.server_address[1]
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 FAKE = f"http://127.0.0.1:{PORT}"
 DEAD = "http://127.0.0.1:9"  # порт без слушателя
+SEEN = {"last_headers": {}, "last_path": "", "last_body_keys": []}  # что фейк получил последним POST-ом
 
 import app.config as cfg  # noqa: E402
 import app.main as main_mod  # noqa: E402
@@ -87,8 +107,8 @@ _real_save_config = main_mod.save_config
 main_mod.save_config = lambda c: _save_calls.update(n=_save_calls["n"] + 1)  # noqa: E731
 
 SNAP_KEYS = ["llm_provider", "hybrid_text_primary", "external_base_url", "external_model",
-             "llm_model", "image_provider", "hybrid_image_primary", "image_ext_base_url",
-             "image_ext_model", "image_ext_size"]
+             "external_kind", "llm_model", "image_provider", "hybrid_image_primary",
+             "image_ext_base_url", "image_ext_model", "image_ext_size", "image_ext_kind"]
 SNAP = {k: getattr(cfg.config, k) for k in SNAP_KEYS}
 SNAP_ENV = {cfg.config.api_key_env: os.environ.get(cfg.config.api_key_env),
             cfg.config.image_ext_key_env: os.environ.get(cfg.config.image_ext_key_env)}
@@ -1098,6 +1118,81 @@ try:
             md.MODELS_DIR, md.PICK_PATH = saved_md
     finally:
         shutil.rmtree(mdir, ignore_errors=True)
+
+    # ---------- T26. OpenRouter: диалект внешнего API ----------
+    print("T26 OpenRouter")
+    # каталог моделей: всем и только image-модели художнику
+    cfg.config.external_base_url, cfg.config.external_model = FAKE + "/v1", "good-model"
+    cfg.config.external_kind = "openrouter"
+    cfg.config.llm_provider = "external"
+    r_cat = client.get("/api/external/models?kind=text")
+    jm = r_cat.json()
+    check("каталог: ok", r_cat.status_code == 200 and jm.get("ok") is True, str(jm)[:160])
+    check("каталог текста: обе модели",
+          sorted(m["id"] for m in jm.get("models", [])) == ["fake-model", "vendor/img-model"],
+          str(jm.get("models"))[:160])
+    cfg.config.image_ext_base_url, cfg.config.image_ext_model = FAKE, "vendor/img-model"
+    cfg.config.image_ext_kind = "openrouter"
+    ji = client.get("/api/external/models?kind=image").json()
+    check("каталог художника: только image-модели",
+          [m["id"] for m in ji.get("models", [])] == ["vendor/img-model"], str(ji)[:160])
+    cfg.config.external_base_url = ""
+    r = client.get("/api/external/models")
+    check("без Base URL -> 400", r.status_code == 400, f"got {r.status_code}")
+
+    # сеттер: kind доезжает и сохраняется в конфиге
+    r = client.put("/api/settings/llm", json={
+        "provider": "external", "base_url": FAKE + "/v1", "model": "good-model",
+        "api_key": "OR1", "ext_kind": "openrouter"})
+    j = r.json()
+    check("llm: applied с ext_kind=openrouter", j.get("applied") is True, str(j)[:160])
+    check("llm: диалект сохранён", cfg.config.external_kind == "openrouter")
+    s = client.get("/api/settings").json()
+    check("GET /api/settings отдаёт external_kind", s.get("external_kind") == "openrouter")
+    d = client.post("/api/diag/llm").json()
+    check("diag по-прежнему отвечает", d.get("ok") is True, str(d)[:160])
+    hdr = SEEN["last_headers"]
+    check("заголовки атрибуции HTTP-Referer/X-Title уходят в API",
+          hdr.get("HTTP-Referer") == "http://127.0.0.1:8431" and hdr.get("X-Title") == "Skazitel",
+          str(hdr))
+    check("ключ уходит как Bearer", hdr.get("Authorization") == "Bearer OR1", str(hdr))
+
+    # картинки: POST идёт на /images (диалект openrouter), не на /images/generations
+    r = client.put("/api/settings/image", json={
+        "provider": "external", "base_url": FAKE, "model": "vendor/img-model",
+        "size": "1024x1024", "ext_kind": "openrouter"})
+    j = r.json()
+    check("image: applied с ext_kind=openrouter", j.get("applied") is True, str(j)[:160])
+    check("image: диалект сохранён", cfg.config.image_ext_kind == "openrouter")
+    meta = asyncio.run(images.generate("apitest000026", "a lantern", "scene"))
+    check("картинка от OpenRouter нарисована", meta.get("origin") == "external", str(meta))
+    check("путь запроса — их собственный /images", SEEN["last_path"].endswith("/images")
+          and not SEEN["last_path"].endswith("/images/generations"), SEEN["last_path"])
+    check("response_format не шлётся диалекту openrouter",
+          "response_format" not in (SEEN["last_body_keys"] or []), str(SEEN["last_body_keys"]))
+    shutil.rmtree(SAVES / "apitest000026", ignore_errors=True)
+
+    # их /images недоступен (404) -> фолбэк на общий /images/generations
+    cfg.config.image_ext_model = "path-model"
+    meta = asyncio.run(images.generate("apitest000026", "a lantern", "scene"))
+    check("404 на /images -> сработал /images/generations",
+          meta.get("origin") == "external" and SEEN["last_path"].endswith("/images/generations"),
+          SEEN["last_path"])
+    shutil.rmtree(SAVES / "apitest000026", ignore_errors=True)
+
+    # парсер ответов: chat-формат (choices[].message.images) и data:-URL
+    chat = {"choices": [{"message": {"images": [{"image_url": {"url": "data:image/png;base64," + _PNG}}]}}]}
+    ref = images._extract_image_ref(chat)
+    check("парсер: chat-формат отдаёт data:-URL", ref.startswith("data:image/png;base64,"), str(ref)[:60])
+    raw = images._decode_image_ref(ref)
+    check("парсер: data:-URL декодируется в PNG", isinstance(raw, bytes) and raw[:4] == b"\x89PNG", str(type(raw)))
+    check("парсер: url-ссылка помечается на скачивание",
+          images._decode_image_ref("https://x/img.png") is None)
+    try:
+        images._extract_image_ref({"data": [{}]})
+        check("парсер: пустой ответ кидает понятную ошибку", False)
+    except RuntimeError as exc:
+        check("парсер: пустой ответ кидает понятную ошибку", "не вернул" in str(exc), str(exc))
 
     print(f"\nИтог: ok={passed} FAIL={failed}")
 finally:

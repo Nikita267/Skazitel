@@ -2,9 +2,10 @@
 
 Ветки:
   local    — KoboldCpp, A1111-совместимый /sdapi/v1/txt2img (стили zimage|qwen|pony)
-  external — OpenAI-совместимый /images/generations (OpenAI gpt-image-1 / dall-e-3,
-             OpenRouter и другие шлюзы). Негатив и «стилевые» префиксы Pony
-             внешнему API не отправляются — только промпт.
+  external — OpenAI-совместимый /images/generations (OpenAI gpt-image-1 / dall-e-3),
+             диалект OpenRouter (config.image_ext_kind='openrouter') шлёт в их
+             собственный POST /images и понимает оба формата ответа. Негатив и
+             «стилевые» префиксы Pony внешнему API не отправляются — только промпт.
 
 Режимы config.image_provider: local | external | hybrid (фолбэк при сбое
 приоритетной ветки: нет ответа, ошибка, отказ по политике — например, цензура).
@@ -20,7 +21,7 @@ from typing import Any
 import httpx
 
 from .config import config
-from .llm import provider_chain
+from .llm import attribution_headers, provider_chain
 
 STYLES: dict[str, dict[str, Any]] = {
     "zimage": {"steps": 8, "cfg": 1.0, "prefix": "", "sampler": "Euler a",
@@ -71,45 +72,93 @@ async def _gen_local(game_id: str, prompt_en: str, mode: str) -> dict[str, Any]:
     return meta
 
 
+def _extract_image_ref(data: dict[str, Any]) -> str:
+    """Вытащить из ответа внешнего API картинку: base64, data:-URL или ссылку.
+
+    Поддерживаются оба диалекта:
+      OpenAI /images      — data[0].b64_json | data[0].url | data[0].image_url.url
+      OpenRouter (chat)   — choices[0].message.images[].image_url.url
+    """
+    for item in data.get("data") or []:
+        for key in ("b64_json", "url"):
+            val = item.get(key)
+            if isinstance(val, str) and val:
+                return val
+        ref = item.get("image_url")
+        if isinstance(ref, dict) and isinstance(ref.get("url"), str) and ref["url"]:
+            return ref["url"]
+    for choice in data.get("choices") or []:
+        for img in (choice.get("message") or {}).get("images") or []:
+            ref = img.get("image_url") if isinstance(img, dict) else None
+            if isinstance(ref, dict) and isinstance(ref.get("url"), str) and ref["url"]:
+                return ref["url"]
+    raise RuntimeError("API не вернул изображение (нет b64_json, url и image_url)")
+
+
+def _decode_image_ref(ref: str) -> bytes | None:
+    """data:-URL или чистый base64 → байты PNG; http(s)-ссылка → None (скачать)."""
+    if ref.startswith("data:"):
+        payload = ref.split(",", 1)[1] if "," in ref else ""
+        try:
+            return base64.b64decode(payload)
+        except Exception:
+            return None
+    if ref.startswith("http://") or ref.startswith("https://"):
+        return None
+    try:  # голый base64 без префикса
+        return base64.b64decode(ref)
+    except Exception:
+        return None
+
+
 async def _gen_external(game_id: str, prompt_en: str, mode: str) -> dict[str, Any]:
-    """Внешний OpenAI-совместимый API картинок: POST /images/generations."""
+    """Внешний API картинок: OpenAI-совместимый POST /images/generations,
+    у OpenRouter — POST /images (их собственный путь) с фолбэком на общий."""
+    kind = config.image_ext_kind
     key = os.environ.get(config.image_ext_key_env, "")
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
+    headers.update(attribution_headers(kind))
     body: dict[str, Any] = {
         "model": config.image_ext_model,
         "prompt": prompt_en,
         "n": 1,
         "size": config.image_ext_size,
     }
-    # gpt-image-1 всегда возвращает b64; dall-e-3 просит явный формат
-    if "gpt-image" not in config.image_ext_model:
+    # gpt-image-1 всегда возвращает b64; dall-e-3 просит явный формат.
+    # OpenRouter свой диалект не обещает — формат определяет парсер.
+    if kind != "openrouter" and "gpt-image" not in config.image_ext_model:
         body["response_format"] = "b64_json"
+    paths = ["/images"] if kind == "openrouter" else ["/images/generations"]
+    if kind == "openrouter":
+        paths.append("/images/generations")  # совместимые шлюзы и прокси
     async with httpx.AsyncClient(timeout=httpx.Timeout(config.external_image_timeout, connect=10.0),
                                  headers=headers) as http:
-        resp = await http.post(f"{config.image_ext_base_url}/images/generations", json=body)
-        if resp.status_code != 200:
+        data: dict[str, Any] | None = None
+        last_error = ""
+        for path in paths:
+            resp = await http.post(f"{config.image_ext_base_url}{path}", json=body)
+            if resp.status_code == 200:
+                data = resp.json()
+                break
             detail = ""
             try:
                 detail = str(resp.json().get("error", {}).get("message", ""))[:160]
             except Exception:
                 detail = resp.text[:160]
-            raise RuntimeError(f"HTTP {resp.status_code}{': ' + detail if detail else ''}")
-        data = resp.json()
-    items = data.get("data") or []
-    if not items:
-        raise RuntimeError("API не вернул изображение")
-    item = items[0]
-    if item.get("b64_json"):
-        raw = base64.b64decode(item["b64_json"])
-    elif item.get("url"):
-        async with httpx.AsyncClient(timeout=60.0) as http:
-            r = await http.get(item["url"])
+            last_error = f"HTTP {resp.status_code}{': ' + detail if detail else ''}"
+            if resp.status_code not in (404, 405):
+                break  # настоящая ошибка (ключ, цензура, лимиты) — фолбэк пути не поможет
+        if data is None:
+            raise RuntimeError(last_error or "нет ответа API")
+    ref = _extract_image_ref(data)
+    raw = _decode_image_ref(ref)
+    if raw is None:  # http(s)-ссылка — скачиваем
+        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as http:
+            r = await http.get(ref)
             r.raise_for_status()
             raw = r.content
-    else:
-        raise RuntimeError("в ответе нет ни b64_json, ни url")
     meta = _save_png(game_id, mode, raw, "external")
     meta["prompt"] = prompt_en
     return meta
@@ -144,6 +193,7 @@ async def health_image(prov: str) -> dict[str, Any]:
         if prov == "external":
             key = os.environ.get(config.image_ext_key_env, "")
             headers = {"Authorization": f"Bearer {key}"} if key else {}
+            headers.update(attribution_headers(config.image_ext_kind))
             async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=8.0), headers=headers) as http:
                 resp = await http.get(f"{config.image_ext_base_url}/models")
                 resp.raise_for_status()

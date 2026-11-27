@@ -21,7 +21,7 @@ from .config import config, save_config
 from .gm import (MODES, STAT_RU, build_system_prompt, companion_action, decide_check,
                  extract_state, generate_character, generate_choices, generate_loot,
                  match_lore, modifier, summarize_chunk, translate_scene)
-from .llm import (LLMError, estimate_tokens, llm, provider_chain,
+from .llm import (LLMError, attribution_headers, estimate_tokens, llm, provider_chain,
                   set_image_provider, set_text_provider)
 from .templates import TEMPLATES, template_by_id
 
@@ -117,12 +117,14 @@ async def get_settings() -> dict[str, Any]:
             "hybrid_text_primary": config.hybrid_text_primary,
             "external_base_url": config.external_base_url,
             "external_model": config.external_model,
+            "external_kind": config.external_kind,
             "has_api_key": bool(os.environ.get(config.api_key_env)),
             # художник (картинки)
             "image_provider": config.image_provider, "image_chain": provider_chain("image"),
             "hybrid_image_primary": config.hybrid_image_primary,
             "image_ext_base_url": config.image_ext_base_url,
             "image_ext_model": config.image_ext_model,
+            "image_ext_kind": config.image_ext_kind,
             "image_ext_size": config.image_ext_size,
             "has_image_key": bool(os.environ.get(config.image_ext_key_env)),
             "llm_max_context": config.llm_max_context}
@@ -1684,6 +1686,7 @@ class ProviderReq(BaseModel):
     api_key: str | None = None          # живёт только в памяти процесса
     hybrid_primary: str | None = None   # local | external (для hybrid)
     size: str | None = None             # только для картинок: "1024x1024"
+    ext_kind: str | None = None         # openai | openrouter — диалект внешнего API
 
 
 async def _apply_text_provider(req: ProviderReq) -> dict[str, Any]:
@@ -1691,7 +1694,7 @@ async def _apply_text_provider(req: ProviderReq) -> dict[str, Any]:
     return await _apply_provider(
         kind="text",
         provider=req.provider, base_url=req.base_url, model=req.model,
-        api_key=req.api_key, hybrid_primary=req.hybrid_primary,
+        api_key=req.api_key, hybrid_primary=req.hybrid_primary, ext_kind=req.ext_kind,
         setter=set_text_provider,
         health=lambda prov: llm.health_text(prov),
         rollback=set_text_provider,
@@ -1708,6 +1711,7 @@ async def _apply_image_provider(req: ProviderReq) -> dict[str, Any]:
         kind="image",
         provider=req.provider, base_url=req.base_url, model=req.model,
         api_key=req.api_key, hybrid_primary=req.hybrid_primary, size=req.size,
+        ext_kind=req.ext_kind,
         setter=set_image_provider,
         health=images.health_image,
         rollback=set_image_provider,
@@ -1717,7 +1721,7 @@ async def _apply_image_provider(req: ProviderReq) -> dict[str, Any]:
 async def _apply_provider(kind: str, provider: str, base_url: str, model: str,
                           api_key: str | None, hybrid_primary: str | None,
                           setter, health, rollback, key_env: str,
-                          size: str | None = None) -> dict[str, Any]:
+                          size: str | None = None, ext_kind: str | None = None) -> dict[str, Any]:
     """Общий сценарий безопасного применения режима (local | external | hybrid).
 
     Сначала настраиваем, затем проверяем каждую используемую ветку; если
@@ -1729,9 +1733,10 @@ async def _apply_provider(kind: str, provider: str, base_url: str, model: str,
     provider = provider if provider in ("local", "external", "hybrid") else "local"
     prev = dict(llm_provider=config.llm_provider, hybrid_text_primary=config.hybrid_text_primary,
                 external_base_url=config.external_base_url, external_model=config.external_model,
+                external_kind=config.external_kind,
                 image_provider=config.image_provider, hybrid_image_primary=config.hybrid_image_primary,
                 image_ext_base_url=config.image_ext_base_url, image_ext_model=config.image_ext_model,
-                image_ext_size=config.image_ext_size)
+                image_ext_size=config.image_ext_size, image_ext_kind=config.image_ext_kind)
     prev_key = os.environ.get(key_env)
 
     needs_external = False
@@ -1745,10 +1750,10 @@ async def _apply_provider(kind: str, provider: str, base_url: str, model: str,
 
     if size is not None:
         setter(provider, base_url=base_url, model=model, api_key=api_key,
-               hybrid_primary=hybrid_primary, size=size)
+               hybrid_primary=hybrid_primary, size=size, kind=ext_kind)
     else:
         setter(provider, base_url=base_url, model=model, api_key=api_key,
-               hybrid_primary=hybrid_primary)
+               hybrid_primary=hybrid_primary, kind=ext_kind)
     await llm.reset_external()
 
     report: dict[str, Any] = {"provider": provider, "chain": provider_chain(kind), "applied": True}
@@ -1784,6 +1789,49 @@ async def put_llm_provider(req: ProviderReq) -> dict[str, Any]:
 async def put_image_provider(req: ProviderReq) -> dict[str, Any]:
     """Режим художника: локально / внешний API / смешанный (с фолбэком)."""
     return await _apply_image_provider(req)
+
+
+@app.get("/api/external/models")
+async def get_external_models(kind: str = "text") -> dict[str, Any]:
+    """Каталог моделей внешнего API (GET /models) для выпадающего списка в настройках.
+
+    У OpenRouter каталог публичен и без ключа; у OpenAI требует ключ.
+    Для художника (kind=image) у OpenRouter оставляем только модели,
+    умеющие генерировать картинки (output_modalities содержит "image").
+    """
+    if kind == "image":
+        base, key_env, ext_kind = config.image_ext_base_url, config.image_ext_key_env, config.image_ext_kind
+    else:
+        base, key_env, ext_kind = config.external_base_url, config.api_key_env, config.external_kind
+    if not base:
+        raise HTTPException(400, "сначала укажите Base URL внешнего API и примените режим")
+    headers: dict[str, str] = {}
+    key = os.environ.get(key_env, "")
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    headers.update(attribution_headers(ext_kind))
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=8.0), headers=headers) as http:
+            resp = await http.get(f"{base}/models")
+            resp.raise_for_status()
+            data = resp.json()
+    except Exception as exc:
+        raise HTTPException(502, f"каталог моделей недоступен: {_short_err(exc)}")
+    models: list[dict[str, Any]] = []
+    for m in (data.get("data") or [])[:300]:
+        mid = m.get("id")
+        if not mid:
+            continue
+        modalities = m.get("architecture", {}).get("output_modalities") if isinstance(m.get("architecture"), dict) else None
+        can_image = bool(modalities) and "image" in modalities
+        if kind == "image" and ext_kind == "openrouter" and modalities and not can_image:
+            continue  # у OpenRouter один каталог на всё: художнику — только image-модели
+        models.append({"id": mid, "name": m.get("name") or "", "image": can_image})
+    return {"ok": True, "kind": kind, "models": models}
+
+
+def _short_err(exc: Exception) -> str:
+    return (str(exc) or type(exc).__name__).replace("\n", " ")[:160]
 
 
 def _friendly_api_error(err: str) -> str:

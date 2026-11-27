@@ -2254,6 +2254,8 @@ const ui = {
     const prov = ["local", "external", "hybrid"].includes(s.llm_provider) ? s.llm_provider : "local";
     this._setRadio("prov", prov);
     this.provSwitch("text:" + prov, true);
+    $("#set-ext-kind").value = ["openai", "openrouter"].includes(s.external_kind) ? s.external_kind : "openai";
+    this._extPlaceholders("text");
     $("#set-base-url").value = s.external_base_url || "";
     $("#set-model").value = s.external_model || "";
     $("#set-api-key").value = "";
@@ -2264,6 +2266,8 @@ const ui = {
     const imgProv = ["local", "external", "hybrid"].includes(s.image_provider) ? s.image_provider : "local";
     this._setRadio("imgprov", imgProv);
     this.provSwitch("image:" + imgProv, true);
+    $("#set-img-ext-kind").value = ["openai", "openrouter"].includes(s.image_ext_kind) ? s.image_ext_kind : "openai";
+    this._extPlaceholders("image");
     $("#set-img-base-url").value = s.image_ext_base_url || "";
     $("#set-img-model").value = s.image_ext_model || "";
     $("#set-img-size").value = s.image_ext_size || "1024x1024";
@@ -2313,6 +2317,59 @@ const ui = {
     }
   },
 
+  // плейсхолдеры и подсказки полей внешней ветки под выбранный сервис
+  _extPlaceholders(kind) {
+    const img = kind === "image";
+    const sel = $(img ? "#set-img-ext-kind" : "#set-ext-kind");
+    const isOr = sel?.value === "openrouter";
+    const base = $(img ? "#set-img-base-url" : "#set-base-url");
+    const model = $(img ? "#set-img-model" : "#set-model");
+    if (!base || !model) return;
+    base.placeholder = isOr ? "https://openrouter.ai/api/v1" : "Base URL, напр. https://api.openai.com/v1";
+    model.placeholder = isOr
+      ? (img ? "Модель, напр. google/gemini-2.5-flash-image" : "Модель, напр. qwen/qwen3-30b-instruct")
+      : (img ? "Модель, напр. gpt-image-1 или dall-e-3" : "Модель, напр. gpt-4o-mini");
+  },
+
+  // arg: "text" | "image" — переключение сервиса внешней ветки (openai | openrouter)
+  extKindSwitch(arg) {
+    const kind = arg === "image" ? "image" : "text";
+    this._extPlaceholders(kind);
+    const base = $(kind === "image" ? "#set-img-base-url" : "#set-base-url");
+    const sel = $(kind === "image" ? "#set-img-ext-kind" : "#set-ext-kind");
+    if (!base || !sel) return;
+    const v = base.value.trim();
+    if (sel.value === "openrouter" && (!v || /api\.openai\.com|127\.0\.0\.1|localhost/.test(v))) {
+      base.value = "https://openrouter.ai/api/v1";
+    }
+  },
+
+  // arg: "text" | "image" — подгрузить каталог моделей сервиса в выпадающий список
+  async loadExtModels(arg) {
+    const kind = arg === "image" ? "image" : "text";
+    const dl = $(kind === "image" ? "#dl-img-models" : "#dl-text-models");
+    const btn = [...$$("#settings-modal .ext-kind-row button")]
+      .find((b) => b.dataset.arg === kind);
+    if (btn) btn.disabled = true;
+    try {
+      const r = await api.req("GET", `/api/external/models?kind=${kind}`);
+      if (dl) {
+        dl.innerHTML = "";
+        for (const m of (r.models || []).slice(0, 300)) {
+          const o = document.createElement("option");
+          o.value = m.id;
+          if (m.name && m.name !== m.id) o.label = m.name;
+          dl.appendChild(o);
+        }
+      }
+      this.toast(`загружено моделей: ${(r.models || []).length}`, "ok");
+    } catch (e) {
+      this.toast(e.message, "err");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  },
+
   // arg: "text" | "image" — применить режим соответствующего движка
   async applyProvider(arg) {
     const kind = arg === "image" ? "image" : "text";
@@ -2327,6 +2384,8 @@ const ui = {
     if (prov === "external" || prov === "hybrid") {
       body.base_url = getField("base-url").value.trim();
       body.model = getField("model").value.trim();
+      const kindSel = $(kind === "image" ? "#set-img-ext-kind" : "#set-ext-kind");
+      body.ext_kind = kindSel?.value || "openai";
       const key = getField("key").value.trim();
       if (key) body.api_key = key;
       // для hybrid поля могут остаться пустыми, если внешняя ветка настроена ранее
