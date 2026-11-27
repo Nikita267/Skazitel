@@ -50,9 +50,166 @@ ENCODER_HINTS = {"zimage": ("qwen3-4b", "qwen3_4b", "4b-instruct"),
                  "qwen": ("qwen3vl", "vl-8b", "2.5-vl")}
 VAE_HINTS = {"zimage": ("z_image", "z-image"), "qwen": ("qwen_image", "qwen-image")}
 
+# калибровка автотюна: пресеты выше настроены на 16 ГБ VRAM и модель ~17.3 ГБ;
+# относительно этой точки и масштабируем (koboldcpp стримит часть весов,
+# поэтому честный «бюджет байт» здесь хуже эмпирической привязки)
+_TUNE_ANCHOR_VRAM = 16.0
+_TUNE_ANCHOR_MODEL_GB = 17.28
+
 
 def _gb(size: int) -> float:
     return round(size / 1024 ** 3, 2)
+
+
+# ---------- железо: VRAM/RAM ----------
+_HW_CACHE: dict | None = None
+
+
+def detect_hardware(refresh: bool = False) -> dict:
+    """VRAM (nvidia-smi) и полная RAM (GlobalMemoryStatusEx). Кэшируется.
+
+    vram_gb=None — видеокарта не определилась: автотюн отключается,
+    работают прежние пресеты. CUDA-сборке koboldcpp нужна NVIDIA,
+    поэтому nvidia-smi покрывает практические случаи.
+    """
+    global _HW_CACHE
+    if _HW_CACHE is not None and not refresh:
+        return _HW_CACHE
+    hw: dict = {"vram_mb": None, "vram_gb": None, "gpu_name": "", "ram_mb": 0, "ram_gb": 0}
+    try:
+        import ctypes
+
+        class _MS(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+        ms = _MS()
+        ms.dwLength = ctypes.sizeof(_MS)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):  # type: ignore[attr-defined]
+            hw["ram_mb"] = int(ms.ullTotalPhys / 1024 / 1024)
+            hw["ram_gb"] = round(hw["ram_mb"] / 1024, 1)
+    except Exception:
+        pass
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total,name",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=15)
+        if out.returncode == 0 and (out.stdout or "").strip():
+            first = out.stdout.strip().splitlines()[0]
+            parts = [p.strip() for p in first.split(",", 1)]
+            if parts and parts[0].isdigit():
+                hw["vram_mb"] = int(parts[0])
+                hw["vram_gb"] = round(hw["vram_mb"] / 1024, 1)
+                hw["gpu_name"] = parts[1] if len(parts) > 1 else ""
+    except Exception:
+        pass
+    _HW_CACHE = hw
+    return hw
+
+
+# ---------- заголовок GGUF: число слоёв модели ----------
+class _Skip:
+    """Прочитанное, но ненужное значение (массивы токенизатора и т.п.)."""
+
+
+_GGUF_FIXED = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1,
+               10: 8, 11: 8, 12: 8}
+
+
+def gguf_meta(path: str | Path, want: tuple | None = None) -> dict:
+    """Минимальный разбор заголовка GGUF: ранние метаданные без загрузки весов.
+
+    Возвращает {general.architecture, general.block_count} — число слоёв модели
+    нужно автотюну. Ключ слоёв бывает и «{архитектура}.block_count» (частый
+    вариант у свежих конвертаций) — понимаем оба. Битый/чужой формат -> {}.
+    """
+    try:
+        import struct
+        with open(path, "rb") as f:
+            def u(fmt: str):
+                size = struct.calcsize(fmt)
+                buf = f.read(size)
+                if len(buf) != size:
+                    raise EOFError
+                return struct.unpack(fmt, buf)[0]
+
+            def read_value(vt: int):
+                if vt == 8:                                    # строка
+                    ln = u("<Q")
+                    if ln > 1 << 20:
+                        raise ValueError("слишком длинная строка")
+                    return f.read(ln).decode("utf-8", "replace")
+                if vt == 9:                                    # массив
+                    et = u("<I")
+                    cnt = u("<Q")
+                    if cnt > 5_000_000:
+                        raise ValueError("слишком большой массив")
+                    for _ in range(min(cnt, 5_000_000)):
+                        read_value(et)
+                    return _Skip()
+                size = _GGUF_FIXED.get(vt)
+                if size is None:
+                    raise ValueError(f"неизвестный тип {vt}")
+                data = f.read(size)
+                if len(data) != size:
+                    raise EOFError
+                fmts = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i",
+                        6: "<f", 7: "<B", 10: "<Q", 11: "<q", 12: "<d"}
+                fmt = fmts.get(vt)
+                if fmt is None:
+                    return _Skip()
+                val = struct.unpack(fmt, data)[0]
+                return bool(val) if vt == 7 else val
+
+            if f.read(4) != b"GGUF":
+                return {}
+            u("<I")            # версия
+            u("<Q")            # число тензоров
+            nkv = u("<Q")      # число метаполей
+            if nkv > 100_000:
+                return {}
+            out: dict = {}
+            for _ in range(nkv):
+                klen = u("<Q")
+                if klen > 4096:
+                    return out
+                key = f.read(klen).decode("utf-8", "replace")
+                val = read_value(u("<I"))
+                if key == "general.architecture" and isinstance(val, str):
+                    out["general.architecture"] = val
+                elif key.endswith(".block_count") and isinstance(val, int):
+                    # general.block_count или {архитектура}.block_count
+                    out.setdefault("general.block_count", val)
+                if "general.architecture" in out and "general.block_count" in out:
+                    break
+            return out
+    except Exception:
+        return {}
+
+
+def autotune_gpul(preset_gpul: int, text_gb: float, hw: dict | None,
+                  blocks: int | None) -> int:
+    """Слои мастера в VRAM по фактическому железу и размеру модели.
+
+    Точка отсчёта — пресеты, откалиброванные на 16 ГБ VRAM и модели 17.3 ГБ:
+    масштабируем линейно по VRAM и обратно по размеру модели, ограничиваем
+    общим числом слоёв из GGUF. Железо не определилось — пресет как был.
+    """
+    vram = (hw or {}).get("vram_gb")
+    if not vram or not text_gb:
+        return preset_gpul
+    k = (vram / _TUNE_ANCHOR_VRAM) * (_TUNE_ANCHOR_MODEL_GB / max(text_gb, 0.1))
+    tuned = int(round(preset_gpul * k))
+    if blocks:
+        tuned = min(tuned, blocks)
+    return max(1, min(tuned, 64))
 
 
 def _resolve_lnk(lnk: Path) -> Path | None:
@@ -178,6 +335,17 @@ def pick(models_dir: Path | None = None, prefer_image: str = "", prefer_text: st
         vae = next((v for v in scan["vaes"]
                     if any(t in v["name"].lower() for t in VAE_HINTS[style])), None)
 
+    # автотюн по железу: сколько слоёв мастера реально влезает в VRAM
+    hw = detect_hardware()
+    blocks = None
+    if text and hw.get("vram_gb"):
+        meta = gguf_meta(path_of(text) or "")
+        try:
+            blocks = int(meta.get("general.block_count") or 0) or None
+        except (TypeError, ValueError):
+            blocks = None
+    tuned_gpul = autotune_gpul(gpul, text["size_gb"] if text else 0, hw, blocks)
+
     return {"text": text["name"] if text else None,
             "text_path": path_of(text),
             "text_gb": text["size_gb"] if text else 0,
@@ -188,7 +356,9 @@ def pick(models_dir: Path | None = None, prefer_image: str = "", prefer_text: st
             "encoder_path": path_of(encoder),
             "vae": vae["name"] if vae else None,
             "vae_path": path_of(vae),
-            "style": style, "gpul": gpul, "steps": steps,
+            "style": style, "gpul": tuned_gpul, "steps": steps,
+            "hw": {"gpu": hw.get("gpu_name", ""), "vram_gb": hw.get("vram_gb"),
+                   "ram_gb": hw.get("ram_gb"), "layers_total": blocks},
             "port": PORT}
 
 
@@ -458,6 +628,14 @@ def main(argv: list[str] | None = None) -> int:
         pk["image_path"] = None
         pk["image_gb"] = 0
 
+    hw = pk.get("hw") or {}
+    if hw.get("vram_gb"):
+        gpu = hw.get("gpu") or "GPU"
+        layers = hw.get("layers_total")
+        _say(f"Железо: {gpu}, VRAM {hw['vram_gb']} ГБ, RAM {hw.get('ram_gb', '?')} ГБ"
+             + (f" (в модели {layers} слоёв)" if layers else ""))
+    else:
+        _say("Железо: VRAM не определилась — слои LLM по пресету (автотюн выключен)")
     if not pk["text"]:
         _say("В папке stack/models не найден GGUF для мастера (текстовая модель).")
         _say("Положите модель в stack/models/ или укажите: --text имя_файла.gguf")
@@ -471,7 +649,9 @@ def main(argv: list[str] | None = None) -> int:
             _say("VAE:             " + pk["vae"])
     else:
         _say("Художник (арт):  не задействован (не найден или --no-sd)")
-    _say(f"Слои LLM в VRAM: {pk['gpul']}, шаги картинок: {pk['steps']}")
+    total_layers = (pk.get("hw") or {}).get("layers_total")
+    _say(f"Слои LLM в VRAM: {pk['gpul']}" + (f" из {total_layers}" if total_layers else "")
+         + f", шаги картинок: {pk['steps']}")
 
     if not a.launch:
         _say("Сухой прогон: " + " ".join(build_args(pk, no_sd=a.no_sd,

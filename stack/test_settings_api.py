@@ -897,6 +897,56 @@ try:
         check("мелкий мастер: энкодер крупнее него не подключается",
               (small["text"], small["encoder"]) == ("llama-mini.gguf", None), str(small)[:140])
 
+        # разбор заголовка GGUF (число слоёв) без загрузки весов
+        import struct
+
+        def build_gguf(kvs):
+            buf = b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", 0) + struct.pack("<Q", len(kvs))
+            for k, v in kvs:
+                kb = k.encode()
+                buf += struct.pack("<Q", len(kb)) + kb
+                if isinstance(v, str):
+                    vb = v.encode()
+                    buf += struct.pack("<I", 8) + struct.pack("<Q", len(vb)) + vb
+                else:
+                    buf += struct.pack("<I", 4) + struct.pack("<I", v)
+            return buf
+
+        fake_gguf = mdir / "meta-test.gguf"
+        fake_gguf.write_bytes(build_gguf([("general.architecture", "llama"),
+                                          ("general.block_count", 48)]))
+        meta = md.gguf_meta(fake_gguf)
+        check("gguf-заголовок: архитектура и число слоёв читаются",
+              meta == {"general.architecture": "llama", "general.block_count": 48}, str(meta))
+        (mdir / "not-gguf.gguf").write_bytes(b"not a gguf at all")
+        check("битый gguf даёт пустой разбор", md.gguf_meta(mdir / "not-gguf.gguf") == {}, "")
+        arch_gguf = mdir / "meta-arch.gguf"
+        arch_gguf.write_bytes(build_gguf([("general.architecture", "qwen3moe"),
+                                          ("qwen3moe.block_count", 48)]))
+        check("число слоёв и в виде {архитектура}.block_count",
+              md.gguf_meta(arch_gguf) == {"general.architecture": "qwen3moe",
+                                          "general.block_count": 48}, "")
+
+        # автотюн слоёв: якорь 16 ГБ VRAM + модель 17.3 ГБ
+        check("нет данных о VRAM -> пресет как был",
+              md.autotune_gpul(12, 17.28, {"vram_gb": None}, 48) == 12, "")
+        check("якорная машина воспроизводит пресет",
+              md.autotune_gpul(12, 17.28, {"vram_gb": 16.0}, 48) == 12, "")
+        check("вдвое больше VRAM -> вдвое больше слоёв",
+              md.autotune_gpul(12, 17.28, {"vram_gb": 32.0}, 48) == 24, "")
+        check("вдвое меньше VRAM -> вдвое меньше слоёв",
+              md.autotune_gpul(12, 17.28, {"vram_gb": 8.0}, 48) == 6, "")
+        check("вдвое тяжелее модель -> вдвое меньше слоёв",
+              md.autotune_gpul(12, 34.56, {"vram_gb": 16.0}, 64) == 6, "")
+        check("ограничение общим числом слоёв модели",
+              md.autotune_gpul(26, 17.28, {"vram_gb": 64.0}, 20) == 20, "")
+        check("без данных о слоях потолок 64",
+              md.autotune_gpul(12, 17.28, {"vram_gb": 128.0}, None) == 64, "")
+        hw_real = md.detect_hardware(refresh=True)
+        check("железо определяется без падений, RAM видна",
+              isinstance(hw_real, dict) and hw_real.get("ram_gb", 0) > 0, str(hw_real)[:120])
+        check("в выборе есть блок железа", isinstance(pk.get("hw"), dict), "")
+
         # лестница автоперебора конфигураций запуска
         ladder = md.retry_ladder({})
         check("лестница от дефолта к CPU-минимуму, без дублей",

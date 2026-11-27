@@ -955,6 +955,11 @@ const ui = {
     text += pk.image
       ? ` · Художник: ${pk.image}${pk.image_gb ? ` (${pk.image_gb} ГБ)` : ""}${pk.style ? `, стиль ${pk.style}` : ", стиль неизвестен"}`
       : " · Художник: не найден";
+    const hw = pk.hw || {};
+    if (hw.vram_gb) {
+      const layers = hw.layers_total ? `, слоёв ${pk.gpul}/${hw.layers_total} в VRAM` : "";
+      text += ` · ${hw.gpu ? `${hw.gpu}, ` : ""}VRAM ${hw.vram_gb} ГБ${layers}`;
+    }
     line.textContent = text;
     if (info.style_mismatch) {
       line.className = "diag-out err";
