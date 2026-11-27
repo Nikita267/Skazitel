@@ -43,6 +43,19 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b"data: [DONE]\n\n")
 
     def do_GET(self):
+        if self.path.endswith("/api/extra/version"):
+            self._json(200, {"result": "KoboldCpp", "version": "test"})
+            return
+        if self.path.endswith("/api/admin/list_options"):
+            if not ENG["admin"]:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self._json(200, ["skazitel.kcpps"])
+            return
+        if self.path.endswith("/model"):
+            self._json(200, {"result": "C:/models/" + ENG["model"]})
+            return
         if self.path.endswith("/models"):
             # каталог в духе OpenRouter: у моделей есть output_modalities
             self._json(200, {"data": [
@@ -61,6 +74,14 @@ class Handler(BaseHTTPRequestHandler):
                                 ("Authorization", "HTTP-Referer", "X-Title")}
         SEEN["last_path"] = self.path
         SEEN["last_body_keys"] = sorted(body.keys())
+        if self.path.endswith("/api/admin/reload_config"):
+            if not ENG["admin"]:
+                self._json(404, {"error": {"message": "admin api disabled"}})
+                return
+            ENG["reloads"].append(body)
+            ENG["model"] = ENG.pop("next_model", ENG["model"])  # имитация загрузки
+            self._json(200, {"success": True})
+            return
         if self.path.endswith("/chat/completions"):
             model = body.get("model", "")
             if model == "fail-model":
@@ -90,6 +111,8 @@ threading.Thread(target=srv.serve_forever, daemon=True).start()
 FAKE = f"http://127.0.0.1:{PORT}"
 DEAD = "http://127.0.0.1:9"  # порт без слушателя
 SEEN = {"last_headers": {}, "last_path": "", "last_body_keys": []}  # что фейк получил последним POST-ом
+# фейковый «движок»: админ-API koboldcpp (смена моделей без рестарта)
+ENG = {"model": "qwen3-30b-a3b-q4_k_m.gguf", "admin": True, "reloads": []}
 
 import app.config as cfg  # noqa: E402
 import app.main as main_mod  # noqa: E402
@@ -1249,6 +1272,123 @@ try:
         check("парсер: пустой ответ кидает понятную ошибку", False)
     except RuntimeError as exc:
         check("парсер: пустой ответ кидает понятную ошибку", "не вернул" in str(exc), str(exc))
+
+    # ---------- T27. горячая смена моделей движка (админ-API koboldcpp) ----------
+    print("T27 горячая смена моделей")
+    from app import models_detect as md27
+    mdir27 = Path(tempfile.mkdtemp(prefix="sk_hotswap_"))
+    saved27 = (md27.MODELS_DIR, md27.PICK_PATH)
+    saved_cfg27 = (cfg.config.sd_base_url, cfg.config.llm_base_url, cfg.config.image_style)
+    try:
+        def fake27(name, size):
+            (mdir27 / name).write_bytes(b"\0" * size)
+        fake27("qwen3-30b-a3b-q4_k_m.gguf", 3000)
+        fake27("llama-mini.gguf", 100)
+        fake27("z-image-Q8_0.gguf", 500)
+        fake27("pony-diffusion-v6-xl-Q8_0.gguf", 600)
+        fake27("z_image_vae.safetensors", 100)
+        md27.MODELS_DIR = mdir27
+        md27.PICK_PATH = mdir27 / "models_pick.json"
+
+        # сборка kcpps из pick: полный и без художника
+        pk27 = md27.pick(mdir27)
+        ks = md27.build_kcpps(pk27)
+        check("kcpps: мастер/слои/квант по pick",
+              (ks["model"].endswith("qwen3-30b-a3b-q4_k_m.gguf"), ks["gpulayers"], ks["quantkv"])
+              == (True, pk27["gpul"], "q8_0"), str(ks)[:160])
+        check("kcpps: художник/VAE/флеш-внимание на месте",
+              (ks["sdmodel"].endswith("z-image-Q8_0.gguf"), ks["sdvae"].endswith("z_image_vae.safetensors"),
+               ks.get("sdflashattention")) == (True, True, True), str(ks)[:160])
+        check("kcpps: host/port не входят (движок при смене их не трогает)",
+              not any(k in ks for k in ("host", "port")), str(sorted(ks))[:120])
+        ks_nosd = md27.build_kcpps({**pk27, "image": None, "image_path": None})
+        check("kcpps: без художника sd-полей нет",
+              not any(k.startswith("sd") for k in ks_nosd), str(sorted(ks_nosd))[:120])
+        a_yes = md27.build_args(pk27, admin=True)
+        check("build_args: admin=True добавляет --admin/--admindir",
+              "--admindir" in a_yes and a_yes[a_yes.index("--admindir") + 1] == str(mdir27.resolve()),
+              str(a_yes)[:200])
+        check("build_args: без admin флагов нет", "--admin" not in md27.build_args(pk27), "")
+
+        cfg.config.sd_base_url = FAKE
+        cfg.config.llm_base_url = FAKE + "/v1"
+        ENG.update(admin=True, model="qwen3-30b-a3b-q4_k_m.gguf", reloads=[])
+        ENG["next_model"] = "llama-mini.gguf"
+        md27.save_pick(pk27)
+
+        st = client.get("/api/engine/models/status").json()
+        check("статус: up/admin/model",
+              (st.get("up"), st.get("admin"), st.get("model"))
+              == (True, True, "qwen3-30b-a3b-q4_k_m.gguf"), str(st))
+        ENG["admin"] = False
+        st = client.get("/api/engine/models/status").json()
+        check("статус: без админ-API честно видно", (st.get("up"), st.get("admin")) == (True, False), str(st))
+        ENG["admin"] = True
+
+        # тот же выбор -> движок не дёргается
+        r = client.put("/api/engine/models", json={"text": "", "image": ""})
+        j = r.json()
+        check("тот же выбор: changed=False", (r.status_code, j.get("changed")) == (200, False), str(j)[:160])
+        check("тот же выбор: движок не дёргался", ENG["reloads"] == [], str(ENG["reloads"]))
+
+        # смена мастера и художника -> reload_config с kcpps, pick и стиль обновлены
+        r = client.put("/api/engine/models",
+                       json={"text": "llama-mini.gguf", "image": "pony-diffusion-v6-xl-Q8_0.gguf"})
+        j = r.json()
+        check("смена: changed/accepted",
+              (r.status_code, j.get("changed"), j.get("accepted")) == (200, True, True), str(j)[:160])
+        check("смена: движок получил reload_config с kcpps",
+              len(ENG["reloads"]) == 1 and ENG["reloads"][0].get("filename") == "skazitel.kcpps",
+              str(ENG["reloads"]))
+        ks_disk = json.loads((mdir27 / "skazitel.kcpps").read_text(encoding="utf-8"))
+        check("смена: kcpps на диске с новым мастером и художником",
+              ks_disk["model"].endswith("llama-mini.gguf")
+              and ks_disk["sdmodel"].endswith("pony-diffusion-v6-xl-Q8_0.gguf"), str(ks_disk)[:160])
+        pk_now = md27.load_pick()
+        check("смена: pick обновлён", (pk_now["text"], pk_now["image"])
+              == ("llama-mini.gguf", "pony-diffusion-v6-xl-Q8_0.gguf"), str(pk_now)[:120])
+        check("смена: стиль настроек синхронизирован с художником",
+              cfg.config.image_style == "pony", cfg.config.image_style)
+        st = client.get("/api/engine/models/status").json()
+        check("смена: статус видит новую модель", st.get("model") == "llama-mini.gguf", str(st))
+
+        # без художника: kcpps без sd-полей, pick без image
+        ENG.update(reloads=[])
+        r = client.put("/api/engine/models", json={"text": "llama-mini.gguf", "no_sd": True})
+        ks_disk = json.loads((mdir27 / "skazitel.kcpps").read_text(encoding="utf-8"))
+        check("без художника: принят и kcpps без sd-полей",
+              r.status_code == 200 and "sdmodel" not in ks_disk, str(ks_disk)[:120])
+        check("без художника: pick без image", not md27.load_pick().get("image"), "")
+
+        # движок без админ-API (404) -> 409 и откат pick
+        ENG.update(admin=False, reloads=[])
+        r = client.put("/api/engine/models", json={"text": "qwen3-30b-a3b-q4_k_m.gguf"})
+        j = r.json()
+        check("без админ-API: 409 с подсказкой перезапуска",
+              r.status_code == 409 and "перезапуск" in str(j.get("detail", "")), f"{r.status_code} {j}")
+        p = md27.load_pick()
+        check("без админ-API: pick откачен к прежнему",
+              (p["text"], p.get("image")) == ("llama-mini.gguf", None), str(p)[:120])
+        ENG["admin"] = True
+
+        # движок выключен -> 503 и откат
+        cfg.config.sd_base_url = DEAD
+        r = client.put("/api/engine/models", json={"text": "qwen3-30b-a3b-q4_k_m.gguf"})
+        check("движок выключен: 503", r.status_code == 503, f"{r.status_code} {r.json()}")
+        p = md27.load_pick()
+        check("движок выключен: pick откачен", p["text"] == "llama-mini.gguf", str(p)[:100])
+        cfg.config.sd_base_url = FAKE
+
+        # пустая папка моделей -> 400
+        empty27 = Path(tempfile.mkdtemp(prefix="sk_hotswap_empty_"))
+        md27.MODELS_DIR = empty27
+        r = client.put("/api/engine/models", json={})
+        check("пустая папка моделей: 400", r.status_code == 400, str(r.status_code))
+        shutil.rmtree(empty27, ignore_errors=True)
+    finally:
+        md27.MODELS_DIR, md27.PICK_PATH = saved27
+        cfg.config.sd_base_url, cfg.config.llm_base_url, cfg.config.image_style = saved_cfg27
+        shutil.rmtree(mdir27, ignore_errors=True)
 
     print(f"\nИтог: ok={passed} FAIL={failed}")
 finally:

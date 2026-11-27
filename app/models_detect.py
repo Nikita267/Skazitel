@@ -405,13 +405,14 @@ def load_pick(path: Path | None = None) -> dict | None:
 
 
 def build_args(pk: dict, no_sd: bool = False, no_quantkv: bool = False,
-               ctx: int = CONTEXT) -> list[str]:
+               ctx: int = CONTEXT, admin: bool = False) -> list[str]:
     """Командная строка koboldcpp.exe по выбранной конфигурации.
 
     Пути — абсолютные (цели ярлыков/симлинков или файлы в папке моделей):
     движок запускается с cwd=stack/, голое имя файла его бы не нашло.
     no_sd — только текстовый мастер; no_quantkv — без квантования KV-кэша
-    (часть архитектур с ним не поднимается).
+    (часть архитектур с ним не поднимается). admin — включить админ-API
+    горячей смены моделей (--admin/--admindir), см. build_kcpps.
     """
     args = [str(STACK_DIR / "koboldcpp.exe"),   # абсолютный путь: cwd запуска любой
             "--model", pk.get("text_path") or pk["text"]]
@@ -429,8 +430,58 @@ def build_args(pk: dict, no_sd: bool = False, no_quantkv: bool = False,
         args += ["--quantkv", "q8_0"]
     if pk.get("image") and not no_sd:
         args += ["--sdflashattention"]
+    if admin:
+        args += ["--admin", "--admindir", str(MODELS_DIR.resolve())]
     args += ["--host", "127.0.0.1", "--port", str(pk.get("port", PORT))]
     return args
+
+
+def build_kcpps(pk: dict, ctx: int = CONTEXT) -> dict:
+    """Конфиг koboldcpp (.kcpps) для горячей смены моделей без рестарта.
+
+    Плоский JSON с ключами как у CLI-флагов; недостающие поля при перезагрузке
+    берутся из текущих аргументов движка (reload_new_config с overwrite_blank).
+    host/port не включаем: при смене модели движок сохраняет свои адрес и порт.
+    """
+    cfg: dict = {
+        "model": pk.get("text_path") or pk["text"],
+        "gpulayers": int(pk.get("gpul", 12)),
+        "contextsize": ctx or CONTEXT,
+        "usecuda": True,
+        "quantkv": "q8_0",
+    }
+    if pk.get("image"):
+        cfg["sdmodel"] = pk.get("image_path") or pk["image"]
+        if pk.get("vae"):
+            cfg["sdvae"] = pk.get("vae_path") or pk["vae"]
+        if pk.get("encoder"):
+            cfg["sdllm"] = pk.get("encoder_path") or pk["encoder"]
+        cfg["sdflashattention"] = True
+    return cfg
+
+
+_ADMIN_SUPPORT: bool | None = None  # кэш проверки koboldcpp.exe
+
+
+def engine_supports_admin() -> bool:
+    """Знает ли установленный koboldcpp.exe флаги --admin/--admindir.
+
+    Старый exe от незнакомого флага падает при запуске — флаги добавляем
+    только после проверки --help. Нет exe/не удалось спросить — False
+    (запуск работает, горячая смена моделей из веба недоступна).
+    """
+    global _ADMIN_SUPPORT
+    if _ADMIN_SUPPORT is None:
+        _ADMIN_SUPPORT = False
+        exe = STACK_DIR / "koboldcpp.exe"
+        if exe.is_file():
+            try:
+                out = subprocess.run([str(exe), "--help"], capture_output=True, timeout=40,
+                                     text=True, encoding="utf-8", errors="replace")
+                _ADMIN_SUPPORT = "--admin" in (out.stdout or "") + (out.stderr or "")
+            except Exception:
+                _ADMIN_SUPPORT = False
+    return _ADMIN_SUPPORT
 
 
 _LAUNCH_LOG = "kobold_launch.log"
@@ -599,6 +650,7 @@ def launch_auto(pk: dict, base: dict, ctx_default: int) -> int:
 
     original_pk = copy.deepcopy(pk)   # если все попытки провалятся — веб не должен
     base_gpul = pk["gpul"]            # думать, что художника нет: откатим выбор
+    admin = engine_supports_admin()   # горячая смена моделей из веба, если exe умеет
     ladder = retry_ladder(base)
     rc, tail = 1, []
     lf = (STACK_DIR / _LAUNCH_LOG).open("a", encoding="utf-8")
@@ -617,7 +669,7 @@ def launch_auto(pk: dict, base: dict, ctx_default: int) -> int:
             _say(f"== Попытка {i} из {len(ladder)}: {_ladder_desc(flags, base_gpul)}")
             cmd = build_args(pk, no_sd=bool(flags.get("no_sd")),
                              no_quantkv=bool(flags.get("no_quantkv")),
-                             ctx=int(flags.get("ctx") or ctx_default))
+                             ctx=int(flags.get("ctx") or ctx_default), admin=admin)
             _say("Запуск: " + " ".join(cmd))
             proc, rc, tail = _run_until_ready(cmd, pk["port"], lf, hold)
             if proc is not None:
@@ -789,8 +841,8 @@ def main(argv: list[str] | None = None) -> int:
          + f", шаги картинок: {pk['steps']}")
 
     if not a.launch:
-        _say("Сухой прогон: " + " ".join(build_args(pk, no_sd=a.no_sd,
-                                                   no_quantkv=a.no_quantkv, ctx=a.ctx)))
+        _say("Сухой прогон: " + " ".join(build_args(pk, no_sd=a.no_sd, no_quantkv=a.no_quantkv,
+                                                   ctx=a.ctx, admin=engine_supports_admin())))
         return 0
 
     # автоматика: перебираем безопасные конфигурации, пока движок не поднимется;

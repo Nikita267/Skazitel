@@ -973,6 +973,76 @@ const ui = {
     }
   },
 
+  // ---------- локальные модели движка: выбор и горячая смена ----------
+  async fillEngineModels() {
+    const selT = $("#set-engine-text"), selI = $("#set-engine-image");
+    if (!selT || !selI) return;
+    let info;
+    try { info = await api.req("GET", "/api/models-info"); }
+    catch (e) {
+      selT.innerHTML = ""; selI.innerHTML = "";
+      selT.disabled = selI.disabled = true;
+      return;
+    }
+    const ggufs = (info.available && info.available.ggufs) || [];
+    const pk = info.picked || {};
+    const fill = (sel, list, cur, tail) => {
+      const opts = [""].concat(list.map((g) => g.name)).concat(tail ? [tail.value] : []);
+      sel.innerHTML = "";
+      for (const v of opts) {
+        const o = document.createElement("option");
+        o.value = v;
+        if (!v) { o.textContent = sel === selT ? "автоматически — крупнейший GGUF" : "автоматически — по семейству"; }
+        else if (tail && v === tail.value) { o.textContent = tail.label; }
+        else {
+          const g = list.find((x) => x.name === v);
+          o.textContent = `${g.name}${g.size_gb ? ` (${g.size_gb} ГБ)` : ""}`;
+        }
+        sel.appendChild(o);
+      }
+      const want = cur && opts.includes(cur) ? cur : "";
+      sel.value = want;
+      sel.disabled = false;
+    };
+    fill(selT, ggufs.filter((g) => !g.image), pk.text || "", null);
+    fill(selI, ggufs.filter((g) => g.image), pk.image || "",
+         { value: "__none__", label: "без художника (только текст)" });
+  },
+
+  async applyEngineModels() {
+    const out = $("#enginemodels-out");
+    const body = { text: $("#set-engine-text").value, image: $("#set-engine-image").value };
+    if (body.image === "__none__") { body.image = ""; body.no_sd = true; }
+    out.className = "diag-out";
+    out.textContent = "Применяю…";
+    let r;
+    try { r = await api.req("PUT", "/api/engine/models", body); }
+    catch (e) { out.className = "diag-out err"; out.textContent = "Не вышло: " + e.message; return; }
+    if (!r.changed) {
+      out.textContent = "Уже загружены эти модели — ничего не менял";
+      return;
+    }
+    out.textContent = "Перезагружаю модель в движке…";
+    const want = (r.text || "").toLowerCase();
+    const t0 = Date.now();
+    for (;;) {
+      await new Promise((res) => setTimeout(res, 3000));
+      let st;
+      try { st = await api.req("GET", "/api/engine/models/status"); }
+      catch (e) { st = null; }
+      if (st && st.up && st.model && st.model.toLowerCase() === want) {
+        out.textContent = `Готово: мастер ${st.model}` + (r.image ? `, художник ${r.image}` : "");
+        this._renderModelsInfo();
+        return;
+      }
+      if (Date.now() - t0 > 180000) {
+        out.className = "diag-out err";
+        out.textContent = "Движок не вернулся за 3 минуты — посмотрите консоль движка (лог загрузки там)";
+        return;
+      }
+    }
+  },
+
   // ---------- генератор находок (идеи предметов от мастера) ----------
   async genLoot() {
     if (this.busy) return;
@@ -2243,6 +2313,7 @@ const ui = {
     m.hidden = false;
     ["server", "llm", "sd"].forEach((k) => { const o = $("#diag-" + k); o.textContent = ""; o.className = "diag-out"; });
     this._renderModelsInfo();
+    this.fillEngineModels();
     $("#prov-out").textContent = ""; $("#prov-out").className = "diag-out";
     $("#imgprov-out").textContent = ""; $("#imgprov-out").className = "diag-out";
     $("#diag-preview").hidden = true;

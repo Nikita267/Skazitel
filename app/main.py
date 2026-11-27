@@ -106,6 +106,13 @@ class CompanionReq(BaseModel):
     companion: dict[str, Any] | None = None   # {name, appearance?, personality?} или null
 
 
+class EngineModelsReq(BaseModel):
+    """Смена локальных моделей движка: пустые поля — автодетект, no_sd — без художника."""
+    text: str = ""
+    image: str = ""
+    no_sd: bool = False
+
+
 # ---------- игры ----------
 @app.get("/api/settings")
 async def get_settings() -> dict[str, Any]:
@@ -177,6 +184,113 @@ async def models_info() -> dict[str, Any]:
             # без художника (не найден/отключён) сверять не с чем
             "style_mismatch": bool(picked and picked.get("image")
                                    and style in images.STYLES and style != config.image_style)}
+
+
+def _engine_root() -> str:
+    """Корень движка для админ-API (админ-маршруты живут вне /v1 и /sdapi)."""
+    return (config.sd_base_url or "http://127.0.0.1:5001").rstrip("/")
+
+
+@app.get("/api/engine/models/status")
+async def engine_models_status() -> dict[str, Any]:
+    """Жив ли движок, есть ли админ-API и какая модель мастера загружена.
+
+    Для поллинга в UI после горячей смены моделей: пока новая модель грузится,
+    порт движка лежит — это нормальная часть перезагрузки.
+    """
+    out: dict[str, Any] = {"up": False, "admin": False, "model": None}
+    async with httpx.AsyncClient(timeout=5.0) as c:
+        try:
+            r = await c.get(_engine_root() + "/api/extra/version")
+            out["up"] = r.status_code == 200
+        except httpx.HTTPError:
+            return out
+        if not out["up"]:
+            return out
+        try:
+            ra = await c.get(_engine_root() + "/api/admin/list_options")
+            out["admin"] = ra.status_code == 200
+        except httpx.HTTPError:
+            pass
+        try:
+            rm = await c.get(config.llm_base_url.rstrip("/") + "/model")
+            if rm.status_code == 200:
+                name = str((rm.json() or {}).get("result") or "")
+                out["model"] = name.replace("\\", "/").split("/")[-1] or None
+        except (httpx.HTTPError, ValueError):
+            pass
+    return out
+
+
+@app.put("/api/engine/models")
+async def engine_models(req: EngineModelsReq) -> dict[str, Any]:
+    """Горячая смена локальных моделей KoboldCpp без перезапуска консоли.
+
+    Выбранные модели уходят в stack/models/skazitel.kcpps и админ-API движка
+    (reload_config): старые выгружаются, новые грузятся в том же процессе —
+    ресурсы держат только активные модели. Неизменный выбор — no-op.
+    """
+    from . import models_detect
+    # скан/подбор могут резолвить ярлыки и читать заголовки GGUF — не в event loop
+    new_pk = await asyncio.to_thread(
+        models_detect.pick, prefer_text=req.text,
+        prefer_image="" if req.no_sd else req.image)
+    if req.no_sd:
+        # пустой prefer_image в pick() — это автоподбор, а не «без художника»
+        new_pk["image"] = None
+        new_pk["image_path"] = None
+        new_pk["image_gb"] = 0
+    if not new_pk.get("text"):
+        raise HTTPException(400, "в папке stack/models не найден GGUF для мастера")
+    current = models_detect.load_pick()
+    same = bool(current) and current.get("text") == new_pk["text"] \
+        and (current.get("image") or None) == (new_pk.get("image") or None)
+    if req.no_sd:
+        same = same and not current.get("image")
+    if same:
+        return {"changed": False, "text": new_pk["text"], "image": new_pk.get("image")}
+
+    prev_pick = models_detect.PICK_PATH.read_text(encoding="utf-8") \
+        if models_detect.PICK_PATH.exists() else None
+
+    def rollback_pick(reason: str, status: int) -> HTTPException:
+        # движок не принял новую конфигурацию — возвращаем прежнюю картину в вебе
+        if prev_pick is not None:
+            models_detect.PICK_PATH.write_text(prev_pick, encoding="utf-8")
+        elif models_detect.PICK_PATH.exists():
+            models_detect.PICK_PATH.unlink()
+        return HTTPException(status, reason)
+
+    kcpps_path = models_detect.MODELS_DIR / "skazitel.kcpps"
+    kcpps_path.parent.mkdir(parents=True, exist_ok=True)
+    kcpps_path.write_text(json.dumps(models_detect.build_kcpps(new_pk), ensure_ascii=False,
+                                     indent=1), encoding="utf-8")
+    models_detect.save_pick(new_pk)
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as c:
+            r = await c.post(_engine_root() + "/api/admin/reload_config",
+                             json={"filename": kcpps_path.name})
+    except httpx.HTTPError as exc:
+        raise rollback_pick(f"движок не запущен или не отвечает ({type(exc).__name__}) — "
+                            f"выбор не применён; запустите его run_kobold.bat", 503) from exc
+    if r.status_code in (404, 405):
+        raise rollback_pick("движок запущен без админ-API смены моделей: закройте и откройте "
+                            "консоль движка (run_kobold.bat) один раз — дальше модели можно "
+                            "менять отсюда без перезапусков", 409)
+    body: dict = {}
+    try:
+        body = r.json() or {}
+    except ValueError:
+        pass
+    if r.status_code != 200 or not body.get("success"):
+        raise rollback_pick(f"движок отклонил перезагрузку (HTTP {r.status_code})", 502)
+
+    # стиль приложения подстраивается под нового художника, чтобы не горел рассинхрон
+    if new_pk.get("style") in images.STYLES and config.image_style != new_pk["style"]:
+        config.image_style = new_pk["style"]  # type: ignore[assignment]
+        save_config(config)
+    return {"changed": True, "accepted": True, "text": new_pk["text"],
+            "image": new_pk.get("image"), "style": new_pk.get("style")}
 
 
 @app.get("/api/settings-list")

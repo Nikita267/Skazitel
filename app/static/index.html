@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
-<link rel="stylesheet" href="style.css?v=39">
+<link rel="stylesheet" href="style.css?v=40">
 </head>
 <body>
 
@@ -297,6 +297,19 @@
     </div>
     <img id="diag-preview" class="diag-preview" alt="Пробная картинка" hidden>
 
+    <h3 class="section-title">Модели движка (локальные)</h3>
+    <label class="field"><span>Мастер (текст)</span>
+      <select id="set-engine-text"><option value="">автоматически — крупнейший GGUF</option></select>
+    </label>
+    <label class="field"><span>Художник (картинки)</span>
+      <select id="set-engine-image"><option value="">автоматически — по семейству</option></select>
+    </label>
+    <div class="btn-row">
+      <button class="primary" data-onclick="applyEngineModels"><span data-ic="refresh"></span>Применить (перезагрузить модели)</button>
+      <span class="diag-out" id="enginemodels-out"></span>
+    </div>
+    <div class="notehint">смена выгружает одни модели и грузит другие в той же консоли движка — ресурсы держат только выбранные; «автоматически» оставляет подбор автодетекта. Пока модель грузится, порт движка лежит — это нормально</div>
+
     <h3 class="section-title">Мастер (текстовая модель)</h3>
     <div class="prov-switch">
       <label class="radioline"><input type="radio" name="prov" value="local" data-onchange="provSwitch" data-arg="text:local"><span><b>Локально</b> — KoboldCpp, без токенов</span></label>
@@ -454,7 +467,7 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="icons.js?v=39"></script>
-<script src="app.js?v=39"></script>
+<script src="icons.js?v=40"></script>
+<script src="app.js?v=40"></script>
 </body>
 </html>
