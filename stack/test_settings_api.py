@@ -880,6 +880,23 @@ try:
         check("пони получает --sdvaeauto вместо файла",
               "--sdvaeauto" in md.build_args(pk2), "")
 
+        # флаги запуска: произвольная модель мастера не должна ничем быть связана
+        bare = md.build_args(pk)
+        check("KV-квантование и flashattention включены по умолчанию",
+              ("--quantkv" in bare, "--sdflashattention" in bare) == (True, True), "")
+        nosd = md.build_args(pk, no_sd=True)
+        check("--no-sd: без художника, энкодера и flashattention",
+              ("--sdmodel" in nosd, "--sdllm" in nosd, "--sdflashattention" in nosd,
+               "--quantkv" in nosd) == (False, False, False, True), str(nosd)[:160])
+        noq = md.build_args(pk, no_quantkv=True, ctx=8192)
+        check("--no-quantkv/--ctx: квант выключен, контекст подменён",
+              ("--quantkv" in noq, noq[noq.index("--contextsize") + 1]) == (False, "8192"), "")
+        # мелкий мастер через --text: энкодер крупнее не подключается
+        fake("llama-mini.gguf", 100)
+        small = md.pick(mdir, prefer_text="llama-mini.gguf")
+        check("мелкий мастер: энкодер крупнее него не подключается",
+              (small["text"], small["encoder"]) == ("llama-mini.gguf", None), str(small)[:140])
+
         # ярлыки Windows на модели в другом месте
         elsewhere = Path(tempfile.mkdtemp(prefix="sk_models_elsewhere_"))
         try:

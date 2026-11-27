@@ -88,7 +88,7 @@ def scan_models(models_dir: Path | None = None) -> dict:
 
     def add(bucket: list, p: Path, display: str, target: Path | None, size: int,
             is_image: bool) -> None:
-        entry = {"name": display, "size_gb": _gb(size), "image": is_image}
+        entry = {"name": display, "size": size, "size_gb": _gb(size), "image": is_image}
         if target is not None:
             entry["target"] = str(target)
         bucket.append(entry)
@@ -168,6 +168,10 @@ def pick(models_dir: Path | None = None, prefer_image: str = "", prefer_text: st
                             and g["name"] != text["name"]), None)
             if encoder:
                 break
+    if encoder and text and encoder.get("size", 0) >= text.get("size", 0):
+        # «энкодер» не меньше самого мастера: роли перепутаны (мастер явно мелкий) —
+        # текст важнее картинок, энкодер не подключаем
+        encoder = None
 
     vae = None
     if style in VAE_HINTS:
@@ -202,14 +206,17 @@ def load_pick(path: Path | None = None) -> dict | None:
         return None
 
 
-def build_args(pk: dict) -> list[str]:
+def build_args(pk: dict, no_sd: bool = False, no_quantkv: bool = False,
+               ctx: int = CONTEXT) -> list[str]:
     """Командная строка koboldcpp.exe по выбранной конфигурации.
 
     Пути — абсолютные (цели ярлыков/симлинков или файлы в папке моделей):
     движок запускается с cwd=stack/, голое имя файла его бы не нашло.
+    no_sd — только текстовый мастер; no_quantkv — без квантования KV-кэша
+    (часть архитектур с ним не поднимается).
     """
     args = ["koboldcpp.exe", "--model", pk.get("text_path") or pk["text"]]
-    if pk.get("image"):
+    if pk.get("image") and not no_sd:
         args += ["--sdmodel", pk.get("image_path") or pk["image"]]
         if pk.get("vae"):
             args += ["--sdvae", pk.get("vae_path") or pk["vae"]]
@@ -218,9 +225,65 @@ def build_args(pk: dict) -> list[str]:
         if pk.get("encoder"):
             args += ["--sdllm", pk.get("encoder_path") or pk["encoder"]]
     args += ["--usecuda", "--gpulayers", str(pk.get("gpul", 12)),
-             "--contextsize", str(CONTEXT), "--quantkv", "q8_0", "--sdflashattention",
-             "--host", "127.0.0.1", "--port", str(pk.get("port", PORT))]
+             "--contextsize", str(ctx or CONTEXT)]
+    if not no_quantkv:
+        args += ["--quantkv", "q8_0"]
+    if pk.get("image") and not no_sd:
+        args += ["--sdflashattention"]
+    args += ["--host", "127.0.0.1", "--port", str(pk.get("port", PORT))]
     return args
+
+
+_LAUNCH_LOG = "kobold_launch.log"
+
+
+def _launch(cmd: list[str]) -> int:
+    """Поднять koboldcpp: лог льётся в консоль и в stack/kobold_launch.log.
+
+    Возвращает код выхода; при неудаче печатает хвост лога и подсказки —
+    «просто не стартует» без объяснений больше не бывает.
+    """
+    from collections import deque
+    exe = STACK_DIR / "koboldcpp.exe"
+    if not exe.is_file():
+        _say("Не найден stack/koboldcpp.exe — положите движок рядом с моделями.")
+        return 1
+    log = STACK_DIR / _LAUNCH_LOG
+    _say("Лог запуска: " + str(log))
+    tail: deque[str] = deque(maxlen=40)
+    try:
+        proc = subprocess.Popen(
+            cmd, cwd=str(STACK_DIR), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", bufsize=1)
+    except OSError as exc:
+        _say(f"Не удалось запустить koboldcpp.exe: {exc}")
+        return 1
+    with log.open("w", encoding="utf-8") as lf:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            lf.write(line)
+            lf.flush()
+            tail.append(line)
+    rc = proc.wait()
+    if rc != 0:
+        _say("")
+        _say(f"== koboldcpp завершился с кодом {rc}. Последние строки лога: ==")
+        for line in tail:
+            _say("  " + line.rstrip())
+        _say("")
+        _say("Что чаще всего помогает:")
+        _say("  «unknown model architecture»/«unrecognized» — модель новее движка:")
+        _say("      обновите stack/koboldcpp.exe (https://github.com/LostRuins/koboldcpp/releases)")
+        _say("  ошибка CUDA/памяти (OOM) — модели не влезли в VRAM:")
+        _say("      run_kobold.bat --gpul 6   (меньше слоёв мастера в VRAM)")
+        _say("      run_kobold.bat --no-sd    (запуск без художника — освободить VRAM)")
+        _say("  падение при загрузке KV-квантования:")
+        _say("      run_kobold.bat --no-quantkv")
+        _say("  модель без чат-шаблона (base) — мастер не умеет диалог, нужен")
+        _say("      instruct/Qwen/Llama-chat-вариант модели")
+    return rc
 
 
 def _say(msg: str) -> None:
@@ -237,13 +300,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--text", default="", help="переопределить модель мастера (имя файла)")
     ap.add_argument("--image", default="", help="переопределить модель художника (имя файла)")
     ap.add_argument("--gpul", type=int, default=0, help="переопределить число слоёв LLM в VRAM")
+    ap.add_argument("--no-sd", action="store_true", help="только мастер: без художника (освобождает VRAM)")
+    ap.add_argument("--no-quantkv", action="store_true", help="без квантования KV-кэша (помогает ряду архитектур)")
+    ap.add_argument("--ctx", type=int, default=CONTEXT, help=f"размер контекста (по умолчанию {CONTEXT})")
     ap.add_argument("--port", type=int, default=PORT)
     a = ap.parse_args(argv)
 
-    pk = pick(prefer_text=a.text, prefer_image=a.image)
+    pk = pick(prefer_text=a.text, prefer_image="" if a.no_sd else a.image)
     if a.gpul:
         pk["gpul"] = a.gpul
     pk["port"] = a.port
+    if a.no_sd:
+        pk["image"] = None
+        pk["image_path"] = None
+        pk["image_gb"] = 0
 
     if not pk["text"]:
         _say("В папке stack/models не найден GGUF для мастера (текстовая модель).")
@@ -257,17 +327,18 @@ def main(argv: list[str] | None = None) -> int:
         if pk["vae"]:
             _say("VAE:             " + pk["vae"])
     else:
-        _say("Художник (арт):  не найден — движок будет только для текста")
+        _say("Художник (арт):  не задействован (не найден или --no-sd)")
     _say(f"Слои LLM в VRAM: {pk['gpul']}, шаги картинок: {pk['steps']}")
 
     if not a.launch:
-        _say("Сухой прогон: " + " ".join(build_args(pk)))
+        _say("Сухой прогон: " + " ".join(build_args(pk, no_sd=a.no_sd,
+                                                   no_quantkv=a.no_quantkv, ctx=a.ctx)))
         return 0
 
     save_pick(pk)
-    cmd = build_args(pk)
+    cmd = build_args(pk, no_sd=a.no_sd, no_quantkv=a.no_quantkv, ctx=a.ctx)
     _say("Запускаю: " + " ".join(cmd))
-    return subprocess.call(cmd, cwd=str(STACK_DIR))
+    return _launch(cmd)
 
 
 if __name__ == "__main__":
