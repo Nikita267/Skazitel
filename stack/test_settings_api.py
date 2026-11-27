@@ -53,9 +53,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(200, ["skazitel.kcpps"])
             return
-        if self.path.endswith("/model"):
+        if self.path.endswith("/api/v1/model"):
             # реальный формат koboldcpp: "koboldcpp/<имя-без-.gguf>"
             self._json(200, {"result": "koboldcpp/" + ENG["model"].rsplit(".", 1)[0]})
+            return
+        if self.path.endswith("/model"):
+            # как настоящий движок: просто /v1/model не существует
+            self.send_response(404)
+            self.end_headers()
             return
         if self.path.endswith("/models"):
             # каталог в духе OpenRouter: у моделей есть output_modalities

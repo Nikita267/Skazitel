@@ -228,7 +228,8 @@ async def engine_models_status() -> dict[str, Any]:
         except httpx.HTTPError:
             pass
         try:
-            rm = await c.get(config.llm_base_url.rstrip("/") + "/model")
+            # у KoboldCpp модель отдаётся на /api/v1/model (просто /v1/model — 404)
+            rm = await c.get(_engine_root() + "/api/v1/model")
             if rm.status_code == 200:
                 # koboldcpp отвечает "koboldcpp/<имя-без-.gguf>"; без моделей — "inactive"
                 name = str((rm.json() or {}).get("result") or "").replace("\\", "/").split("/")[-1]
