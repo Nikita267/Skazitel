@@ -730,7 +730,8 @@ async def maybe_summarize(game: dict[str, Any]) -> None:
             return m.get("name") or "Спутник"
         return "Кости"
     chunk = "\n".join(f"{_who(m)}: {m['content'][:400]}" for m in to_archive)[:6000]
-    game["chronicle"] = await summarize_chunk(game.get("chronicle", ""), chunk)
+    game["chronicle"] = await summarize_chunk(game.get("chronicle", ""), chunk,
+                                              game.get("memory_prompt", ""))
     for m in to_archive:
         m["archived"] = True
 
@@ -1598,6 +1599,55 @@ async def rewind_chapter(game_id: str, chapter_id: str) -> dict[str, Any]:
     game["chapters"] = chapters[:idx]
     storage.save(game)
     return {"messages": len(game["messages"]), "chapters": len(game["chapters"])}
+
+
+class MemoryReq(BaseModel):
+    memory_prompt: str = ""
+
+
+@app.put("/api/games/{game_id}/memory")
+async def put_memory(game_id: str, req: MemoryReq) -> dict[str, Any]:
+    """Указание «что обязательно сохранить» для сжатия летописи."""
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    game["memory_prompt"] = req.memory_prompt.strip()[:600]
+    storage.save(game)
+    return {"memory_prompt": game["memory_prompt"]}
+
+
+@app.post("/api/games/{game_id}/memory/volume")
+async def create_volume(game_id: str) -> dict[str, Any]:
+    """Ручной том памяти: сжать неархивированное сейчас, с текущими указаниями."""
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    fresh = [m for m in game["messages"] if not m.get("archived")]
+    if len(fresh) <= CHRONICLE_KEEP:
+        raise HTTPException(400, "свежих событий ещё мало — сжимать нечего")
+
+    def _who(m: dict) -> str:
+        if m["role"] == "user":
+            return "Герой"
+        if m["role"] == "assistant":
+            return "Мастер"
+        if m["role"] == "companion":
+            return m.get("name") or "Спутник"
+        return "Кости"
+
+    from_idx = len(game["messages"]) - len(fresh)
+    to_archive = fresh[:-CHRONICLE_KEEP]
+    chunk = "\n".join(f"{_who(m)}: {m['content'][:400]}" for m in to_archive)[:6000]
+    game["chronicle"] = await summarize_chunk(game.get("chronicle", ""), chunk,
+                                              game.get("memory_prompt", ""))
+    for m in to_archive:
+        m["archived"] = True
+    volume = {"id": _ch_id(), "ts": _now_ts(),
+              "turns": [from_idx, from_idx + len(to_archive) - 1],
+              "prompt": game.get("memory_prompt", "")}
+    game.setdefault("volumes", []).append(volume)
+    storage.save(game)
+    return {"volume": volume, "archived": len(to_archive)}
 
 
 # ---------- Знания мира (лорбук) ----------

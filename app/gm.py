@@ -177,10 +177,12 @@ def translate_prompt_messages(scene: str) -> list[dict[str, str]]:
 
 
 # --- Летопись: сжатие старых событий ---
-def chronicle_messages(prev: str, chunk: str) -> list[dict[str, str]]:
+def chronicle_messages(prev: str, chunk: str, memory_hint: str = "") -> list[dict[str, str]]:
+    hint = (f"ОБЯЗАТЕЛЬНО СОХРАНИ ИЗ СОБЫТИЙ: {memory_hint.strip()}\n"
+            if memory_hint.strip() else "")
     parts = get_parts("chronicle")
     return [
-        {"role": "system", "content": parts["system"]},
+        {"role": "system", "content": render(parts["system"], memory_hint=hint)},
         {"role": "user", "content": render(parts["user"], prev=prev or '—', chunk=chunk)},
     ]
 
@@ -202,10 +204,10 @@ async def chapter_title(narrative: str) -> str:
         return ""
 
 
-async def summarize_chunk(prev_chronicle: str, chunk: str) -> str:
+async def summarize_chunk(prev_chronicle: str, chunk: str, memory_hint: str = "") -> str:
     try:
         parts = []
-        async for tok in llm.chat_stream(chronicle_messages(prev_chronicle, chunk),
+        async for tok in llm.chat_stream(chronicle_messages(prev_chronicle, chunk, memory_hint),
                                          temperature=0.3, max_tokens=350):
             parts.append(tok)
         text = "".join(parts).strip()

@@ -126,11 +126,50 @@ def t3_rewind_chapter() -> None:
         check("rewind: 404 на чужой id", r404.status_code == 404)
 
 
+def t4_memory() -> None:
+    from fastapi.testclient import TestClient
+    import app.main as m
+    from app.main import app
+    g = _new_game()
+    g["messages"] = [{"role": "user", "content": "a", "ts": "1"}] + [
+        {"role": "assistant", "content": f"n{i}", "ts": "1", "chapter": "c1"} for i in range(10)]
+    g["chapters"] = [{"id": "c1", "title": "Глава 1", "start": 1, "ts": 1}]
+    storage.save(g)
+    with TestClient(app) as tc:
+        r = tc.put(f"/api/games/{g['id']}/memory", json={"memory_prompt": "сохранить клятву героя"})
+        check("memory: PUT 200", r.status_code == 200, r.text[:200])
+        check("memory: сохранено", storage.load(g["id"])["memory_prompt"] == "сохранить клятву героя")
+        check("memory: клэмп 600 символов",
+              tc.put(f"/api/games/{g['id']}/memory",
+                     json={"memory_prompt": "x" * 900}).json()["memory_prompt"] == "x" * 600)
+
+        async def fake_summarize(prev: str, chunk: str, memory_hint: str = "") -> str:
+            fake_summarize.hint = memory_hint  # type: ignore[attr-defined]
+            return "СВОДКА"
+        orig = m.summarize_chunk
+        m.summarize_chunk = fake_summarize
+        try:
+            rv = tc.post(f"/api/games/{g['id']}/memory/volume")
+            check("volume: 200", rv.status_code == 200, rv.text[:200])
+            check("volume: memory_hint передан в сжатие",
+                  getattr(fake_summarize, "hint", None) == "x" * 600)
+            g2 = storage.load(g["id"])
+            check("volume: chronicle записан", g2["chronicle"] == "СВОДКА")
+            check("volume: том в списках", len(g2["volumes"]) == 1)
+            check("volume: диапазон ходов корректен",
+                  g2["volumes"][0]["turns"][0] == 0 and g2["volumes"][0]["turns"][1] == 10 - m.CHRONICLE_KEEP)
+            check("volume: всё кроме свежих архивируется",
+                  sum(1 for x in g2["messages"] if x.get("archived")) == 11 - m.CHRONICLE_KEEP)
+        finally:
+            m.summarize_chunk = orig
+
+
 def main() -> int:
     try:
         t1_fields()
         t2_maybe_new_chapter()
         t3_rewind_chapter()
+        t4_memory()
     finally:
         config.config.saves_dir = _SNAP["saves_dir"]
         shutil.rmtree(TMP, ignore_errors=True)
