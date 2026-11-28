@@ -97,10 +97,40 @@ def t2_maybe_new_chapter() -> None:
           g3["messages"][1].get("chapter") == "ab12cd34")
 
 
+def t3_rewind_chapter() -> None:
+    from fastapi.testclient import TestClient
+    from app.main import app
+    g = _new_game()
+    g["messages"] = [{"role": "user", "content": "a", "ts": "1"}]
+    # глава 1 (start=1): два хода мастера; глава 2 (start=3): ещё ход
+    for i, (cid, snap) in enumerate([("c1", None),
+                                     ("c1", {"xp": 0, "character": None, "quests": []}),
+                                     ("c2", {"xp": 5, "character": None, "quests": []})]):
+        m = {"role": "assistant", "content": f"n{i}", "ts": "1", "chapter": cid}
+        if snap:
+            m["state_before"] = snap
+        g["messages"].append(m)
+    g["chapters"] = [{"id": "c1", "title": "Глава 1", "start": 1, "ts": 1},
+                     {"id": "c2", "title": "Глава 2", "start": 3, "ts": 2}]
+    g["xp"] = 9
+    storage.save(g)
+    with TestClient(app) as tc:
+        r = tc.post(f"/api/games/{g['id']}/rewind-chapter/c2")
+        check("rewind: 200", r.status_code == 200, r.text[:200])
+        check("rewind: сообщения обрезаны до start=3", r.json()["messages"] == 3)
+        g2 = storage.load(g["id"])
+        check("rewind: главы после целевой удалены", [c["id"] for c in g2["chapters"]] == ["c1"])
+        check("rewind: xp откачен к состоянию до главы 2", g2["xp"] == 5)
+        check("rewind: бэкап создан", len(storage.list_backups(g["id"])) >= 1)
+        r404 = tc.post(f"/api/games/{g['id']}/rewind-chapter/zz")
+        check("rewind: 404 на чужой id", r404.status_code == 404)
+
+
 def main() -> int:
     try:
         t1_fields()
         t2_maybe_new_chapter()
+        t3_rewind_chapter()
     finally:
         config.config.saves_dir = _SNAP["saves_dir"]
         shutil.rmtree(TMP, ignore_errors=True)

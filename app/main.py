@@ -1568,6 +1568,38 @@ async def rewind_to(game_id: str, idx: int) -> dict[str, Any]:
     return {"messages": len(game["messages"])}
 
 
+@app.post("/api/games/{game_id}/rewind-chapter/{chapter_id}")
+async def rewind_chapter(game_id: str, chapter_id: str) -> dict[str, Any]:
+    """Откат к началу главы: ходы и их последствия после начала главы отменяются.
+
+    Сейв бэкапится механикой storage.save (как у rewind); состояние возвращается
+    по state_before первого отбрасываемого ответа мастера. В мультиплеере
+    откатывать может только ведущий.
+    """
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    if game.get("mp"):
+        host = next((p for p in game["mp"].get("players", []) if p.get("is_host")), None)
+        if not host:
+            raise HTTPException(403, "откатывать главу может только ведущий")
+    chapters = _ensure_chapters(game)
+    idx = next((i for i, c in enumerate(chapters) if c["id"] == chapter_id), None)
+    if idx is None:
+        raise HTTPException(404, "глава не найдена")
+    start = chapters[idx]["start"]
+    dropped = game["messages"][start:]
+    game["messages"] = game["messages"][:start]
+    for m in dropped:
+        if m.get("role") == "assistant" and m.get("state_before"):
+            _rollback_state(game, m)
+            break
+    # сама глава исчезает вместе со своими ходами: предыдущая становится активной
+    game["chapters"] = chapters[:idx]
+    storage.save(game)
+    return {"messages": len(game["messages"]), "chapters": len(game["chapters"])}
+
+
 # ---------- Знания мира (лорбук) ----------
 @app.put("/api/games/{game_id}/lore")
 async def put_lore(game_id: str, req: LoreReq) -> list[dict[str, Any]]:
