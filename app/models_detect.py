@@ -40,6 +40,15 @@ CONTEXT = 16384
 IMAGE_TOKENS = ("z_image", "z-image", "zimage", "pony", "qwen-image", "qwen_image",
                 "flux", "sdxl", "sd_xl", "sd3", "sd35", "stable-diffusion",
                 "diffusion", "illustrious", "noobai", "animagine")
+# архитектуры GGUF, которые текстовыми LLM не являются: генераторы изображений/
+# видео и энкодеры. Имени файла мало («MiniMax-H3-Image» не матчится токенами),
+# поэтому имя дополняем честной метой из заголовка GGUF.
+NOT_TEXT_ARCHS = {"wan", "flux", "flux1", "flux-dev", "sd", "sdxl", "sd3", "sd35",
+                  "stable-diffusion", "clip", "vae", "t5", "t5xxl", "llava",
+                  "mmproj", "qwen2-vl", "whisper"}
+# из этих не-текстовых движок не грузит ВООБЩЕ никак (видео-конвейеры и
+# чистые энкодеры): в меню выбора не показываем, в автоподбор не берём
+UNSUPPORTED_ARCHS = {"wan", "clip", "vae", "t5", "t5xxl", "llava", "mmproj", "whisper"}
 # голосовые модели: озвучка (TTS) и распознавание речи (Whisper) — отдельная
 # роль: не мастер, не энкодер картинок, в текстовый пул не попадают
 VOICE_TOKENS = {"tts": ("qwen3-tts", "q3tts", "tts-", "-tts", "kokoro"),
@@ -268,7 +277,7 @@ def scan_models(models_dir: Path | None = None) -> dict:
     «target» лежит абсолютный путь, который и уходит движку.
     """
     d = Path(models_dir) if models_dir else MODELS_DIR
-    out = {"ggufs": [], "vaes": [], "dir": str(d), "exists": d.is_dir()}
+    out = {"ggufs": [], "vaes": [], "skipped": [], "dir": str(d), "exists": d.is_dir()}
     if not d.is_dir():
         return out
 
@@ -302,8 +311,19 @@ def scan_models(models_dir: Path | None = None) -> dict:
         except OSError:
             continue                        # цель исчезла между взглядами — пропускаем
         if low.endswith(".gguf"):
+            # диффузионность смотрим и по имени, и по архитектуре из заголовка:
+            # «MiniMax-H3-Image» по токенам не узнать, а arch 'wan' всё выдаёт
+            try:
+                arch = gguf_meta(real).get("general.architecture", "")
+            except Exception:
+                arch = ""
+            if arch in UNSUPPORTED_ARCHS:
+                # видеоконвейеры/энкодеры движок не грузит никак — в выбор не даём
+                out["skipped"].append(display)
+                continue
+            is_image = any(t in low for t in IMAGE_TOKENS) or arch in NOT_TEXT_ARCHS
             add(out["ggufs"], p, display, None if real is p else real, size,
-                any(t in low for t in IMAGE_TOKENS), voice_of(low))
+                is_image, voice_of(low))
         elif low.endswith(".safetensors") and "vae" in low:
             add(out["vaes"], p, display, None if real is p else real, size, False)
     out["ggufs"].sort(key=lambda x: -x["size"])   # по байтам: округление ГБ давало бы ничьи
@@ -584,12 +604,26 @@ def _ladder_desc(flags: dict, base_gpul: int) -> str:
 def _looks_fatal(lines: list[str]) -> str | None:
     """Ошибка, которую перебор флагов не исправит (возвращаемая строка — подсказка)."""
     low = "\n".join(lines).lower()
+    if "the reported gguf arch is" in low and _looks_fatal_arch(lines):
+        return ("модель с не-текстовой архитектурой (генератор изображений/видео или "
+                "энкодер) — текстовым мастером быть не может; выберите другую модель "
+                "или возьмите автоподбор")
     if any(t in low for t in ("unknown model architecture", "unknown architecture",
                               "unrecognized", "arch this")):
         return "модель новее движка — обновите stack/koboldcpp.exe (koboldcpp releases)"
     if "chat template" in low and "not found" in low:
         return "у модели нет чат-шаблона (base-модель) — нужен instruct-вариант"
     return None
+
+
+def _looks_fatal_arch(lines: list[str]) -> bool:
+    """Arch из сообщения движка — не текстовая (wan/clip/t5 и прочие конвейеры)."""
+    for l in lines:
+        i = l.lower().find("the reported gguf arch is:")
+        if i >= 0:
+            arch = l[i + len("the reported gguf arch is:"):].strip().strip("'\"").lower()
+            return arch in UNSUPPORTED_ARCHS or arch in NOT_TEXT_ARCHS
+    return False
 
 
 def _advice() -> None:
@@ -804,6 +838,8 @@ def choose_models(scan: dict | None = None, input_fn=input, say=_say,
 
     say("")
     say("Выбор моделей (Enter — автоматический подбор)")
+    if scan.get("skipped"):
+        say(f"  (пропущены как несовместимые с движком: {', '.join(scan['skipped'])})")
     if ask_text and len(texts) >= 2:
         entries = [f"автоматически (крупнейший GGUF: {texts[0]['name']})"]
         entries += [f"{g['name']} ({g['size_gb']} ГБ)" for g in texts]

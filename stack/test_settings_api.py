@@ -917,10 +917,25 @@ try:
         fake("z_image_vae.safetensors", 100)
         fake("qwen_image_2.1_vae_bf16.safetensors", 100)
 
+        # не-текстовая модель с честной метой: arch 'wan' — видеоконвейер,
+        # движок не грузит ни мастером, ни художником (репро MiniMax-H3-Image)
+        def gguf_with_arch(path, arch):
+            import struct as _st
+            kv = b"general.architecture"
+            data = (b"GGUF" + _st.pack("<I", 3) + _st.pack("<Q", 0) + _st.pack("<Q", 1)
+                    + _st.pack("<Q", len(kv)) + kv + _st.pack("<I", 8)
+                    + _st.pack("<Q", len(arch)) + arch.encode())
+            path.write_bytes(data)
+        gguf_with_arch(mdir / "MiniMax-H3-Image-Pruned-Q5_K_M.gguf", "wan")
+
         scan = md.scan_models(mdir)
         check("скан: 6 gguf, из них 3 диффузионных",
               (len(scan["ggufs"]), sum(1 for g in scan["ggufs"] if g["image"]), len(scan["vaes"]))
               == (6, 3, 2), str(scan)[:160])
+        check("скан: wan-модель ушла в skipped (не текст и не художник)",
+              scan.get("skipped") == ["MiniMax-H3-Image-Pruned-Q5_K_M.gguf"]
+              and all(g["name"] != "MiniMax-H3-Image-Pruned-Q5_K_M.gguf" for g in scan["ggufs"]),
+              str(scan.get("skipped")))
         pk = md.pick(mdir)
         check("мастер — крупнейший текстовый GGUF",
               pk["text"] == "qwen3-30b-a3b-q4_k_m.gguf", str(pk)[:160])
