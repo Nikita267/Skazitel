@@ -108,7 +108,7 @@ def build_system_prompt(game: dict[str, Any]) -> str:
             f"не решает за героя и не ведёт сюжет вместо него.\n"
         )
     others = [p for p in (game.get("mp") or {}).get("players", [])
-              if not p.get("is_host") and p.get("hero")]
+              if not p.get("is_host") and p.get("hero") and not p.get("ai")]
     if others:
         lines = []
         for p in others:
@@ -124,6 +124,21 @@ def build_system_prompt(game: dict[str, Any]) -> str:
             + "\n".join(lines) + "\n"
             "Числовой лист ведётся только у главного героя — состояние остальных игроков "
             "описывай словами. Действия игроков приходят с именем автора — отыгрывай всех.\n"
+        )
+    ai_members = [p for p in (game.get("mp") or {}).get("players", [])
+                  if p.get("ai") and p.get("hero")]
+    if ai_members:
+        lines = []
+        for p in ai_members:
+            h = p["hero"]
+            lines.append(f"- {h.get('name')}: {h.get('race', '')}, {h.get('class', '')}. "
+                         f"Внешность: {h.get('appearance', '—')}. "
+                         f"Характер: {h.get('personality', '—')}. "
+                         f"Инвентарь: {', '.join(h.get('inventory', [])) or '—'}")
+        sheet += (
+            "\nИИ-СОПАРТИЙЦЫ (их действия приходят отдельными сообщениями от их имени — "
+            "вплетай их в повествование наравне с героем, НЕ пиши за них сам):\n"
+            + "\n".join(lines) + "\n"
         )
     quests = game.get("quests") or []
     q_text = "\n".join(f"- {q['title']} [{q['status']}]" for q in quests) or "—"

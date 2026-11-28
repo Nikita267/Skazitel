@@ -77,6 +77,8 @@ def t1_create() -> None:
         roster = m._mp_roster_public(g2)
         check("ai: ростер несёт ai", any(p.get("ai") for p in roster))
         check("ai: ожидание не ждёт ИИ", m._mp_waiting_names(g2) == ["Вед"])
+        ai_row = next((p for p in roster if p.get("ai")), None)
+        check("ai: в ростере готов без pending", bool(ai_row and ai_row["ready"] is True))
         # удалить ИИ может хост
         rrm = tc.post(f"/api/games/{g['id']}/mp/remove-ai",
                       json={"secret": host_secret, "player_id": ai[0]["player_id"]})
@@ -86,6 +88,13 @@ def t1_create() -> None:
         rbad = tc.post(f"/api/games/{g['id']}/mp/remove-ai",
                        json={"secret": host_secret, "player_id": host_id})
         check("ai: человека удалить 400", rbad.status_code == 400)
+        # во время рассказа состав менять нельзя (409)
+        m._MP_RUNNING.add(g["id"])
+        try:
+            rb = tc.post(f"/api/games/{g['id']}/mp/ai", json={"secret": host_secret, "hint": ""})
+            check("ai: во время рассказа 409", rb.status_code == 409)
+        finally:
+            m._MP_RUNNING.discard(g["id"])
 
 
 def t1_round() -> None:

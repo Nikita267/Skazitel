@@ -91,10 +91,39 @@ def t3_resolve() -> None:
               and body2.get("skipped") == ["Щит"], str(body2)[:200])
 
 
+def t3_norm() -> None:
+    from fastapi.testclient import TestClient
+    from app.main import app
+    g = _game()
+    m._apply_state_changes(g, {"inventory_add": ["   Клинок с длинным-длинным-длинным-длинным названием, которое не влезает в лимит   ", "", 42],
+                               "inventory_remove": []})
+    check("norm: strip+клэмп 60 при записи", g["character"]["pending_loot"]
+          == ["Клинок с длинным-длинным-длинным-длинным названием, которое "]
+          + ["42"])
+    # дубль в инвентаре: повторное взятие не дублирует
+    g["character"]["inventory"] = ["Зелье"]
+    g["character"]["pending_loot"] = ["Зелье"]
+    storage.save(g)
+    with TestClient(app) as tc:
+        r = tc.post(f"/api/games/{g['id']}/loot/resolve", json={"take": ["Зелье"]})
+        check("norm: дубль склада не размножается",
+              r.json()["inventory"].count("Зелье") == 1 and r.json()["pending_loot"] == [])
+    # снимание при полном складе больше не блокирует сетку
+    g2 = _game()
+    g2["character"]["inventory"] = [f"х{i}" for i in range(12)]
+    g2["character"]["equipment"] = [{"name": "Меч", "stat": "str", "mod": 2}]
+    storage.save(g2)
+    with TestClient(app) as tc:
+        r2 = tc.put(f"/api/games/{g2['id']}/equipment",
+                    json={"inventory": [f"х{i}" for i in range(12)] + ["Меч"], "slots": []})
+        check("equip: снятие при складе сверх капа — 200", r2.status_code == 200, r2.text[:200])
+
+
 def main() -> int:
     try:
         t3_pending()
         t3_resolve()
+        t3_norm()
     finally:
         config.config.saves_dir = _SNAP["saves_dir"]
         shutil.rmtree(TMP, ignore_errors=True)

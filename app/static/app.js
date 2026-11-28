@@ -429,6 +429,7 @@ const ui = {
     $("#btn-mp-start").hidden = !isHost;
     $("#btn-mp-leave").hidden = isHost;
     $("#btn-mp-invite").hidden = !isHost;
+    $("#btn-mp-ai").hidden = !isHost;
     $("#btn-finish").hidden = !isHost;
     $("#btn-regen").hidden = true;
     $("#btn-cont").hidden = true;
@@ -1771,7 +1772,7 @@ const ui = {
         equipCells.push(`<div class="equip-slot filled" title="Снять — предмет вернётся на склад">
           <b>${this.esc(e.name)}</b>
           <span class="equip-mod">${this.esc(STAT_RU_SHORT[e.stat] || "?")} ${(e.mod >= 0 ? "+" : "") + e.mod}</span>
-          <button type="button" class="qbtn" title="Снять" aria-label="Снять предмет" data-onclick="unequipItem" data-arg="${i}">${ic("close", 11)}</button>
+          ${isGuest ? "" : `<button type="button" class="qbtn" title="Снять" aria-label="Снять предмет" data-onclick="unequipItem" data-arg="${i}">${ic("close", 11)}</button>`}
         </div>`);
       } else {
         equipCells.push(`<div class="equip-slot" title="Пустая ячейка — возьмите предмет со склада">${ic("swords", 14)}</div>`);
@@ -1779,14 +1780,14 @@ const ui = {
     }
     const warehouse = (c.inventory || []).map((i, idx) => `<div class="wh-row">
       <span>${this.esc(i)}</span>
-      <button type="button" class="qbtn" title="Взять в руки — даёт бонус к броскам" aria-label="Взять в руки" data-onclick="equipItem" data-arg="${idx}">${ic("swords", 12)}</button>
+      ${isGuest ? "" : `<button type="button" class="qbtn" title="Взять в руки — даёт бонус к броскам" aria-label="Взять в руки" data-onclick="equipItem" data-arg="${idx}">${ic("swords", 12)}</button>`}
     </div>`).join("");
-    const pending = c.pending_loot || [];
-    const lootRows = pending.map((i) => `<div class="loot-row">
+    const pending = (isGuest ? [] : c.pending_loot) || [];
+    const lootRows = pending.map((i, idx) => `<div class="loot-row">
       <span>${this.esc(i)}</span>
       <span class="loot-btns">
-        <button type="button" class="qbtn" title="Взять в инвентарь" aria-label="Взять" data-onclick="takeLoot" data-arg="${this.esc(i)}">${ic("check", 12)}</button>
-        <button type="button" class="qbtn" title="Оставить здесь" aria-label="Выбросить" data-onclick="discardLoot" data-arg="${this.esc(i)}">${ic("trash", 12)}</button>
+        <button type="button" class="qbtn" title="Взять в инвентарь" aria-label="Взять" data-onclick="takeLoot" data-arg="${idx}">${ic("check", 12)}</button>
+        <button type="button" class="qbtn" title="Оставить здесь" aria-label="Выбросить" data-onclick="discardLoot" data-arg="${idx}">${ic("trash", 12)}</button>
       </span>
     </div>`).join("");
     const abil = (c.abilities || []).map((a) => `<div>${this.esc(a)}</div>`).join("");
@@ -1937,20 +1938,26 @@ const ui = {
     } catch (err) { this.toast(err.message, "err"); }
   },
 
-  async takeLoot(name) {
+  async takeLoot(idx) {
+    const c = this.game.character;
+    const name = (c.pending_loot || [])[idx];
+    if (!name) return;
     try {
       const r = await api.req("POST", `/api/games/${this.game.id}/loot/resolve`, { take: [name] });
-      this.game.character.inventory = r.inventory;
-      this.game.character.pending_loot = r.pending_loot;
+      c.inventory = r.inventory;
+      c.pending_loot = r.pending_loot;
       if ((r.skipped || []).includes(name)) this.toast("в складе нет места", "err");
       this.renderSheet();
     } catch (e) { this.toast(e.message, "err"); }
   },
 
-  async discardLoot(name) {
+  async discardLoot(idx) {
+    const c = this.game.character;
+    const name = (c.pending_loot || [])[idx];
+    if (!name) return;
     try {
       const r = await api.req("POST", `/api/games/${this.game.id}/loot/resolve`, { drop: [name] });
-      this.game.character.pending_loot = r.pending_loot;
+      c.pending_loot = r.pending_loot;
       this.renderSheet();
     } catch (e) { this.toast(e.message, "err"); }
   },
@@ -1981,6 +1988,7 @@ const ui = {
   // ---------- ИИ-игроки ----------
   async addAiPlayer() {
     if (!this.mp?.is_host) return;
+    if (this._mpNarrating) { this.toast("мастер рассказывает — дождитесь конца сцены", "err"); return; }
     const hint = await this.dialog({ title: "ИИ-сопартиец",
       text: "Опиши героя одним абзацем — или оставь поле пустым, и он родится сам.",
       ok: "Позвать", input: { placeholder: "напр.: молчаливый лучник-эльф, ищет сестру" } });
@@ -1998,6 +2006,8 @@ const ui = {
   },
 
   async removeAiPlayer(pid) {
+    if (!this.mp?.is_host) return;
+    if (this._mpNarrating) { this.toast("мастер рассказывает — дождитесь конца сцены", "err"); return; }
     const ok = await this.dialog({ title: "Убрать ИИ-игрока?",
       text: "Его герой покинет партию, история останется.", ok: "Убрать", danger: true });
     if (!ok) return;

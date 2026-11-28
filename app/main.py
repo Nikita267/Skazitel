@@ -885,7 +885,12 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             fresh = storage.load(game_id)
             if fresh:
                 fchar = fresh.get("character") or {}
-                for key in ("inventory", "stat_points", "level", "max_hp", "equipment", "pending_loot"):
+                # в swipe-режиме equipment/pending_loot с диска НЕ вливаем:
+                # их уже откатил _rollback_state — иначе варианты фармили бы лут
+                merge_keys = ("inventory", "stat_points", "level", "max_hp")
+                if old_swipes is None:
+                    merge_keys = merge_keys + ("equipment", "pending_loot")
+                for key in merge_keys:
                     if key in fchar:
                         game["character"][key] = fchar[key]
                 game["quests"] = fresh.get("quests") or game["quests"]
@@ -1096,19 +1101,19 @@ def _apply_state_changes(game: dict[str, Any], state: dict[str, Any]) -> tuple[b
             leveled_to = new_level
     char["gold"] = max(0, char["gold"] + int(state.get("gold_change", 0)))
     inv = char.get("inventory", [])
-    for item in state.get("inventory_remove", []):
+    for raw in state.get("inventory_remove", []):
+        item = str(raw).strip()[:60]
         if item in inv:
             inv.remove(item)
-        else:  # предмет ещё не разобран — убираем и из находок
-            pending = char.get("pending_loot") or []
-            if item in pending:
-                pending.remove(item)
-                char["pending_loot"] = pending
+        elif item in (char.get("pending_loot") or []):  # не разобран — убираем из находок
+            char["pending_loot"] = [x for x in char["pending_loot"] if x != item]
     # новые предметы мастер кладёт в «находки» — герой берёт только то, что
-    # игрок решил взять (кнопки в листе героя); дубликаты не копим
+    # игрок решил взять (кнопки в листе героя); дубликаты не копим, имя
+    # нормализуем сразу: иначе loot/resolve его не сматчит
     pending = char.setdefault("pending_loot", [])
-    for item in state.get("inventory_add", []):
-        if item not in inv and item not in pending and len(pending) < 10:
+    for raw in state.get("inventory_add", []):
+        item = str(raw).strip()[:60]
+        if item and item not in inv and item not in pending and len(pending) < 10:
             pending.append(item)
     for q in state.get("quest_updates", []):
         title = str(q.get("title", "")).strip()
@@ -1565,9 +1570,13 @@ async def continue_turn(game_id: str) -> StreamingResponse:
                 if game.get("mode", "classic") != "novel":
                     char["hp"] = max(0, min(char["max_hp"], char["hp"] + int(state.get("hp_change", 0))))
                 char["gold"] = max(0, char["gold"] + int(state.get("gold_change", 0)))
+                # находки продолжения — туда же, куда обычного хода: в pending
+                pending = char.setdefault("pending_loot", [])
                 for item in state.get("inventory_add", []):
-                    if item not in char.get("inventory", []):
-                        char["inventory"].append(item)
+                    s = str(item).strip()[:60]
+                    if s and s not in char.get("inventory", []) and s not in pending \
+                            and len(pending) < 10:
+                        pending.append(s)
                 if game.get("mode", "classic") != "novel":
                     # продолжение тоже приносит опыт и может поднять уровень
                     game["xp"] = game.get("xp", 0) + int(state.get("xp_award", 0))
@@ -2000,8 +2009,9 @@ async def put_equipment(game_id: str, req: EquipmentReq) -> dict[str, Any]:
 
     if len(slots) > _equip_slots(int(char.get("level", 1) or 1)):
         raise HTTPException(400, f"открыто ячеек: {_equip_slots(int(char.get('level', 1) or 1))} — больше нельзя")
-    if len(items) > _inventory_cap(char):
-        raise HTTPException(400, f"вместимость склада: {_inventory_cap(char)} предметов")
+    # вместимость склада НЕ проверяем: старые сейвы и ручной редактор могли
+    # собрать больше; кап действует только на взятие новых находок (loot/resolve),
+    # иначе «Снять» при полном складе навсегда окирпичивает сетку
     char["inventory"] = items
     char["equipment"] = slots
     storage.save(game)
@@ -2055,15 +2065,16 @@ async def gen_loot(game_id: str, req: LootReq) -> dict[str, Any]:
 
 
 class LootResolveReq(BaseModel):
-    accept: list[str] = []
+    take: list[str] = []
+    drop: list[str] = []
 
 
 @app.post("/api/games/{game_id}/loot/resolve")
 async def loot_resolve(game_id: str, req: LootResolveReq) -> dict[str, Any]:
-    """Разобрать находки: принятые — в инвентарь (по вместимости), прочие исчезают.
+    """Разобрать находки: take — взять в инвентарь (по вместимости), drop — бросить.
 
     Нехватка места не роняет запрос: влезающее берётся, невлезающее остаётся
-    в находках и перечисляется в skipped.
+    в находках и перечисляется в skipped. Не упомянутое остаётся как было.
     """
     game = storage.load(game_id)
     if not game:
@@ -2073,19 +2084,27 @@ async def loot_resolve(game_id: str, req: LootResolveReq) -> dict[str, Any]:
         raise HTTPException(400, "сначала создайте героя")
     pending = char.get("pending_loot") or []
     inv = char.get("inventory", [])
-    keep: list[str] = []      # принято, но не влезло — остаётся в находках
-    for name in req.accept[:10]:
-        s = str(name).strip()[:60]
-        if s in pending:
-            pending.remove(s)
-            if len(inv) < _inventory_cap(char):
-                inv.append(s)
+    take = {str(s).strip()[:60] for s in req.take[:10]}
+    drop = {str(s).strip()[:60] for s in req.drop[:10]}
+    skipped: list[str] = []
+    stay: list[str] = []
+    for name in pending:
+        if name in take:
+            if len(inv) < _inventory_cap(char) and name not in inv:
+                inv.append(name)
+            elif name in inv:
+                continue  # уже лежит на складе — просто убираем из находок
             else:
-                keep.append(s)
-    char["pending_loot"] = keep   # непринятое исчезает, невлезшее — ждёт
+                skipped.append(name)
+                stay.append(name)
+        elif name in drop:
+            continue  # бросили — исчезает
+        else:
+            stay.append(name)
+    char["pending_loot"] = stay
     char["inventory"] = inv
     storage.save(game)
-    return {"inventory": inv, "pending_loot": keep, "skipped": keep}
+    return {"inventory": inv, "pending_loot": stay, "skipped": skipped}
 
 
 # ---------- достижения ----------
@@ -2205,7 +2224,8 @@ def _mp_roster_public(game: dict[str, Any]) -> list[dict[str, Any]]:
             "is_host": bool(p.get("is_host")),
             "ai": bool(p.get("ai")),
             "hero": hero.get("name", ""),
-            "ready": p["player_id"] in pending_ids,
+            # ИИ готов всегда: его действие мастер-цикл генерит сам при решении раунда
+            "ready": bool(p.get("ai")) or p["player_id"] in pending_ids,
             "connected": p["player_id"] in connected,
         })
     return out
@@ -2443,9 +2463,14 @@ async def mp_add_ai(game_id: str, req: MpAiReq) -> dict[str, Any]:
     player = _mp_player(mp, req.secret)
     if not player or not player.get("is_host"):
         raise HTTPException(403, "добавлять ИИ-игроков может только ведущий")
+    if game_id in _MP_RUNNING:
+        raise HTTPException(409, "мастер рассказывает — дождитесь конца сцены")
     if len(mp.get("players", [])) >= MP_MAX_PLAYERS:
         raise HTTPException(409, "в партии нет свободных мест")
-    hero = await generate_character(req.hint.strip()[:500], game["setting"])
+    try:
+        hero = await generate_character(req.hint.strip()[:500], game["setting"])
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"генератор героя не ответил: {exc}")
     # генерация шла долго: перечитываем сейв и добавляем игрока в свежий состав
     fresh = storage.load(game_id) or game
     mp = fresh.get("mp") or mp
@@ -2479,6 +2504,8 @@ async def mp_remove_ai(game_id: str, req: MpRemoveAiReq) -> dict[str, Any]:
     player = _mp_player(mp, req.secret)
     if not player or not player.get("is_host"):
         raise HTTPException(403, "убирать ИИ-игроков может только ведущий")
+    if game_id in _MP_RUNNING:
+        raise HTTPException(409, "мастер рассказывает — дождитесь конца сцены")
     target = next((p for p in mp.get("players", []) if p["player_id"] == req.player_id), None)
     if not target or not target.get("ai"):
         raise HTTPException(400, "это не ИИ-игрок")

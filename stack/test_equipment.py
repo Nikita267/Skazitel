@@ -96,10 +96,11 @@ def t2_api() -> None:
                     json={"inventory": [],
                           "slots": [{"name": "Х", "stat": "power", "mod": 1}]})
         check("equip: чужой stat — 400", rb.status_code == 400)
-        # вместимость склада: str=10 -> 10 предметов
+        # склад может быть больше капа (наследие старых сейвов/редактора):
+        # кап действует только на взятие находок — сетка не окирпичивается
         big = [f"предмет {i}" for i in range(12)]
         ri = tc.put(f"/api/games/{g['id']}/equipment", json={"inventory": big, "slots": []})
-        check("equip: склад по вместимости — 400", ri.status_code == 400)
+        check("equip: склад сверх капа допускается (кап — только в loot)", ri.status_code == 200)
 
 
 def t2_rollback() -> None:
