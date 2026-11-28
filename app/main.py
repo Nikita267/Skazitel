@@ -751,6 +751,12 @@ def _history(game: dict[str, Any], action: str = "") -> list[dict[str, str]]:
     if matched:
         lore_text = "\n".join(f"- {e['title']}: {e['content']}" for e in matched)
         system += f"\n\nЗНАНИЯ МИРА (используй как установленные факты):\n{lore_text}"
+    # кодекс: известные места и вещи, упомянутые в последних событиях
+    codex_matched = _match_codex(game.get("codex"), recent)
+    if codex_matched:
+        codex_text = "\n".join(f"- {e['title']}" + (f": {e['text']}" if e.get("text") else "")
+                               for e in codex_matched)
+        system += f"\n\nКОДЕКС МИРА (известные места и вещи):\n{codex_text}"
     if game.get("authors_note", "").strip():
         system += f"\n\nПРИОРИТЕТНАЯ ЗАМЕТКА АВТОРА (следуй неукоснительно): {game['authors_note'].strip()}"
     msgs: list[dict[str, str]] = [{"role": "system", "content": system}]
@@ -906,6 +912,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             state = await extract_state(narrative)
             died, leveled_to = _apply_state_changes(game, state)
             new_npc_titles = _apply_npc_lore(game, state)
+            _apply_codex(game, state)
 
             # индикатор контекста
             ctx = _ctx_usage(game)
@@ -1117,6 +1124,46 @@ def _apply_npc_lore(game: dict[str, Any], state: dict[str, Any]) -> list[str]:
                      "content": note or role, "enabled": True})
         new_npc_titles.append(title)
     return new_npc_titles
+
+
+def _apply_codex(game: dict[str, Any], state: dict[str, Any]) -> list[str]:
+    """Локации и предметы мира из нарратива -> кодекс (авто-энциклопедия).
+
+    НПС остаются в знаниях мира (lore); кодекс хранит места и вещи. Новые
+    записи получают first_chapter активной главы. Возвращает новые заголовки.
+    """
+    new_titles: list[str] = []
+    codex = game.setdefault("codex", [])
+    if len(codex) >= 40:
+        return new_titles
+    chapters = game.get("chapters") or []
+    active = chapters[-1]["id"] if chapters else ""
+    known = {str(e.get("title", "")).lower() for e in codex}
+    hero_inv = {str(i).lower() for i in (game.get("character") or {}).get("inventory", [])}
+    for key, kind in (("locations", "location"), ("items", "item")):
+        for raw in state.get(key) or []:
+            title = str(raw).strip()[:60].rstrip(".,;")
+            if not title or title.lower() in known or title.lower() in hero_inv:
+                continue
+            codex.append({"id": _ch_id(), "kind": kind, "title": title,
+                          "text": "", "first_chapter": active, "source": "auto"})
+            known.add(title.lower())
+            new_titles.append(title)
+            if len(codex) >= 40:
+                return new_titles
+    return new_titles
+
+
+def _match_codex(codex: list[dict] | None, recent_text: str, limit: int = 6) -> list[dict]:
+    """Подобрать записи кодекса по вхождению заголовка в последние события."""
+    low = recent_text.lower()
+    out: list[dict] = []
+    for e in codex or []:
+        if len(out) >= limit:
+            break
+        if e.get("title", "").lower() in low:
+            out.append(e)
+    return out
 
 
 def _now() -> str:
@@ -2315,6 +2362,7 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
             state = await extract_state(narrative)
             died, leveled_to = _apply_state_changes(game, state)
             new_npc_titles = _apply_npc_lore(game, state)
+            _apply_codex(game, state)
             ctx = _ctx_usage(game)
             choices = (await generate_choices(narrative, mode, game["setting"].get("name", ""))
                        if mode == "novel" else [])

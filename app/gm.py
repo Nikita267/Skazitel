@@ -376,11 +376,20 @@ async def _russify(items: list[str]) -> list[str]:
 
 async def extract_state(narrative: str) -> dict[str, Any]:
     empty = {"hp_change": 0, "gold_change": 0, "xp_award": 0, "inventory_add": [],
-             "inventory_remove": [], "quest_updates": [], "npc_updates": [], "scene_en": ""}
+             "inventory_remove": [], "quest_updates": [], "npc_updates": [], "scene_en": "",
+             "locations": [], "items": []}
     try:
         res = await llm.chat_json(state_extraction_messages(narrative), max_tokens=300)
         res.setdefault("scene_en", "")
         state = {**empty, **{k: res[k] for k in empty if k in res}}
+        # локации/предметы кодекса: короткие русские строки, брак отсеиваем
+        for key in ("locations", "items"):
+            vals = []
+            for v in (state.get(key) or [])[:8]:
+                s = str(v).strip()[:60]
+                if s and not _needs_russian(s):
+                    vals.append(s)
+            state[key] = vals
         # защита от англоязычных квестов/НПС: переводим бракованные строки
         bad_titles = [q["title"] for q in state["quest_updates"] if _needs_russian(q["title"])]
         bad_names = [n["name"] for n in state["npc_updates"] if _needs_russian(n["name"])]
