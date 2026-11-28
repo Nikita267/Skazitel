@@ -1099,9 +1099,17 @@ def _apply_state_changes(game: dict[str, Any], state: dict[str, Any]) -> tuple[b
     for item in state.get("inventory_remove", []):
         if item in inv:
             inv.remove(item)
+        else:  # предмет ещё не разобран — убираем и из находок
+            pending = char.get("pending_loot") or []
+            if item in pending:
+                pending.remove(item)
+                char["pending_loot"] = pending
+    # новые предметы мастер кладёт в «находки» — герой берёт только то, что
+    # игрок решил взять (кнопки в листе героя); дубликаты не копим
+    pending = char.setdefault("pending_loot", [])
     for item in state.get("inventory_add", []):
-        if item not in inv:
-            inv.append(item)
+        if item not in inv and item not in pending and len(pending) < 10:
+            pending.append(item)
     for q in state.get("quest_updates", []):
         title = str(q.get("title", "")).strip()
         if not title:
@@ -2044,6 +2052,40 @@ async def gen_loot(game_id: str, req: LootReq) -> dict[str, Any]:
         return await generate_loot(game["setting"].get("name", ""), req.hint.strip()[:300])
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(502, f"генератор находок не ответил: {exc}")
+
+
+class LootResolveReq(BaseModel):
+    accept: list[str] = []
+
+
+@app.post("/api/games/{game_id}/loot/resolve")
+async def loot_resolve(game_id: str, req: LootResolveReq) -> dict[str, Any]:
+    """Разобрать находки: принятые — в инвентарь (по вместимости), прочие исчезают.
+
+    Нехватка места не роняет запрос: влезающее берётся, невлезающее остаётся
+    в находках и перечисляется в skipped.
+    """
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    char = game.get("character")
+    if not char:
+        raise HTTPException(400, "сначала создайте героя")
+    pending = char.get("pending_loot") or []
+    inv = char.get("inventory", [])
+    keep: list[str] = []      # принято, но не влезло — остаётся в находках
+    for name in req.accept[:10]:
+        s = str(name).strip()[:60]
+        if s in pending:
+            pending.remove(s)
+            if len(inv) < _inventory_cap(char):
+                inv.append(s)
+            else:
+                keep.append(s)
+    char["pending_loot"] = keep   # непринятое исчезает, невлезшее — ждёт
+    char["inventory"] = inv
+    storage.save(game)
+    return {"inventory": inv, "pending_loot": keep, "skipped": keep}
 
 
 # ---------- достижения ----------
