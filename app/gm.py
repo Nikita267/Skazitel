@@ -185,6 +185,23 @@ def chronicle_messages(prev: str, chunk: str) -> list[dict[str, str]]:
     ]
 
 
+def chapter_title_messages(narrative: str) -> list[dict[str, str]]:
+    parts = get_parts("chapter_title")
+    return [
+        {"role": "system", "content": parts["system"]},
+        {"role": "user", "content": render(parts["user"], narrative=narrative[:1200])},
+    ]
+
+
+async def chapter_title(narrative: str) -> str:
+    """Название главы по её первому ходу. Сбой модели — пустая строка."""
+    try:
+        res = await llm.chat_json(chapter_title_messages(narrative), max_tokens=40)
+        return str(res.get("title", "")).strip().strip('«»"„“')[:40]
+    except Exception:
+        return ""
+
+
 async def summarize_chunk(prev_chronicle: str, chunk: str) -> str:
     try:
         parts = []

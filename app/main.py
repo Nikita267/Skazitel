@@ -21,9 +21,10 @@ from pydantic import BaseModel
 from . import images, storage
 from .achievements import ACHIEVEMENTS, evaluate as evaluate_achievements
 from .config import APP_VERSION, config, save_config
-from .gm import (MODES, STAT_RU, build_system_prompt, companion_action, decide_check,
-                 extract_state, generate_character, generate_choices, generate_loot,
-                 match_lore, modifier, summarize_chunk, translate_scene)
+from .gm import (MODES, STAT_RU, build_system_prompt, chapter_title as gm_chapter_title,
+                 companion_action, decide_check, extract_state, generate_character,
+                 generate_choices, generate_loot, match_lore, modifier, summarize_chunk,
+                 translate_scene)
 from .llm import (LLMError, attribution_headers, estimate_tokens, llm, provider_chain,
                   set_image_provider, set_text_provider)
 from .templates import TEMPLATES, template_by_id
@@ -885,6 +886,10 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                 for key in ("companion", "favorite", "status"):
                     if key in fresh:
                         game[key] = fresh[key]
+                # правки стоп-тем/памяти, сделанные во время генерации, не затираем
+                for key in ("taboos", "memory_prompt", "chapter_size"):
+                    if key in fresh:
+                        game[key] = fresh[key]
                 # правки знаний мира, сделанные во время генерации, не затираем
                 if isinstance(fresh.get("lore"), list):
                     known = {str(e.get("title", "")).lower() for e in fresh["lore"] if isinstance(e, dict)}
@@ -908,6 +913,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             choices: list[str] = []
             if mode == "novel":
                 choices = await generate_choices(narrative, mode, game["setting"].get("name", ""))
+            _maybe_new_chapter(game, narrative)
             storage.save(game)
             # авто-портрет нового НПС (в фоне, без блокировки ответа)
             if new_npc_titles and config.auto_npc_portraits:
@@ -963,6 +969,55 @@ def _ensure_chapters(game: dict[str, Any]) -> list[dict[str, Any]]:
     if not chapters and has_master:
         chapters.append({"id": _ch_id(), "title": "Глава 1", "start": 0, "ts": _now_ts()})
     return chapters
+
+
+def _maybe_new_chapter(game: dict[str, Any], last_narrative: str) -> None:
+    """Закрыть главу при превышении размера и открыть новую на последнем ходе.
+
+    Счётчик — сообщения мастера от начала активной главы. Заголовок — от модели
+    (фолбэк «Глава N», имя догенерируется фоном). Вызывается после settle
+    ДО storage.save хода — сейв делает вызывающий.
+    """
+    chapters = _ensure_chapters(game)
+    if not chapters:
+        return
+    size = max(2, int(game.get("chapter_size", 8) or 8))
+    last = game["messages"][-1] if game.get("messages") else None
+    if not last or last.get("role") != "assistant":
+        return
+    active = chapters[-1]
+    n_master = sum(1 for m in game["messages"][active["start"]:]
+                   if m.get("role") == "assistant")
+    if n_master < size:
+        if not last.get("chapter"):
+            last["chapter"] = active["id"]
+        return
+    new = {"id": _ch_id(), "title": f"Глава {len(chapters) + 1}",
+           "start": len(game["messages"]) - 1, "ts": _now_ts()}
+    chapters.append(new)
+    last["chapter"] = new["id"]
+    try:
+        _bg(_name_chapter(game["id"], new["id"], last_narrative))
+    except RuntimeError:
+        pass  # синхронный вызов (тесты) — без петли событий имя остаётся фолбэком
+
+
+async def _name_chapter(game_id: str, chapter_id: str, narrative: str) -> None:
+    """Фоновое имя главы от модели; сбой молчит (останется «Глава N»)."""
+    try:
+        title = await gm_chapter_title(narrative)
+        if not title:
+            return
+        fresh = storage.load(game_id)
+        if not fresh:
+            return
+        ch = next((c for c in fresh.get("chapters", []) if c["id"] == chapter_id), None)
+        if not ch:
+            return
+        ch["title"] = title
+        storage.save(fresh)
+    except Exception:
+        pass
 
 
 def _state_snapshot(game: dict[str, Any]) -> dict[str, Any]:
@@ -2155,6 +2210,10 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
                 for key in ("companion", "favorite", "status"):
                     if key in fresh:
                         game[key] = fresh[key]
+                # правки стоп-тем/памяти, сделанные во время генерации, не затираем
+                for key in ("taboos", "memory_prompt", "chapter_size"):
+                    if key in fresh:
+                        game[key] = fresh[key]
                 # состав мог измениться (вход/уход/герой гостя): берём свежий,
                 # но потреблённые действия и номер раунда оставляем свои
                 fresh_mp = fresh.get("mp") or {}
@@ -2177,6 +2236,7 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
             ctx = _ctx_usage(game)
             choices = (await generate_choices(narrative, mode, game["setting"].get("name", ""))
                        if mode == "novel" else [])
+            _maybe_new_chapter(game, narrative)
             mp["pending"] = []
             mp["round"] = int(mp.get("round", 0)) + 1
             storage.save(game)

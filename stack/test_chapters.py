@@ -64,9 +64,43 @@ def t1_fields() -> None:
     check("ensure: существующие главы не трогаются", ch3 == g3["chapters"])
 
 
+def t2_maybe_new_chapter() -> None:
+    import app.main as m
+    g = _new_game()
+    g["messages"] = [{"role": "user", "content": "a", "ts": "1"}]
+    # 8 ходов мастера уже есть — новый ход откроет главу 2
+    for i in range(8):
+        g["messages"].append({"role": "assistant", "content": f"n{i}", "ts": "1",
+                              "chapter": "ab12cd34"})
+    g["chapters"] = [{"id": "ab12cd34", "title": "Глава 1", "start": 1, "ts": 1}]
+    g["messages"].append({"role": "assistant", "content": "новый ход", "ts": "1"})
+    m._maybe_new_chapter(g, "новый ход")
+    check("maybe: глава 2 создана", len(g["chapters"]) == 2)
+    check("maybe: start указывает на новое сообщение", g["chapters"][1]["start"] == 9)
+    check("maybe: заголовок-фолбэк по номеру", g["chapters"][1]["title"] == "Глава 2")
+    check("maybe: новое сообщение помечено chapter",
+          g["messages"][9].get("chapter") == g["chapters"][1]["id"])
+    # порог не достигнут — новых глав нет, текущее сообщение маркируется
+    g2 = _new_game()
+    g2["messages"] = [{"role": "user", "content": "a", "ts": "1"},
+                      {"role": "assistant", "content": "n", "ts": "1", "chapter": "ab12cd34"}]
+    g2["chapters"] = [{"id": "ab12cd34", "title": "Глава 1", "start": 1, "ts": 1}]
+    m._maybe_new_chapter(g2, "n")
+    check("maybe: ниже порога — без новой главы", len(g2["chapters"]) == 1)
+    # глава без пометки доезжает до активной
+    g3 = _new_game()
+    g3["messages"] = [{"role": "user", "content": "a", "ts": "1"},
+                      {"role": "assistant", "content": "n", "ts": "1"}]
+    g3["chapters"] = [{"id": "ab12cd34", "title": "Глава 1", "start": 1, "ts": 1}]
+    m._maybe_new_chapter(g3, "n")
+    check("maybe: непомеченное сообщение получает chapter",
+          g3["messages"][1].get("chapter") == "ab12cd34")
+
+
 def main() -> int:
     try:
         t1_fields()
+        t2_maybe_new_chapter()
     finally:
         config.config.saves_dir = _SNAP["saves_dir"]
         shutil.rmtree(TMP, ignore_errors=True)
