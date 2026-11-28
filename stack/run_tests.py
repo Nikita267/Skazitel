@@ -48,7 +48,8 @@ def main() -> int:
         results.append((name, ok, dt))
         print(f"  {'ok  ' if ok else 'FAIL'}  {name}  ·  {dt:.1f} с")
         if not ok:
-            tail = "\n".join(out.strip().splitlines()[-12:])
+            fails = [l for l in out.splitlines() if "FAIL" in l]
+            tail = "\n".join(fails[-12:] + ["— хвост —"] + out.strip().splitlines()[-6:])
             print("        " + tail.replace("\n", "\n        "))
     failed = [r for r in results if not r[1]]
     print("=" * 46)

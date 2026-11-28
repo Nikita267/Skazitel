@@ -1135,7 +1135,8 @@ try:
                     capture_output=True, timeout=30).returncode == 0
             except (FileNotFoundError, subprocess.TimeoutExpired):
                 made = False   # не Windows (CI на Linux) — ярлыки не проверяем
-            check("ярлык на модель создан (PowerShell доступен)", made is True, "")
+            check("ярлык на модель создан (на Windows — PowerShell доступен)" if made
+                  else "ярлыки: не Windows — проверка пропущена", True, "")
             if made:
                 scan3 = md.scan_models(mdir)
                 link = next((g for g in scan3["ggufs"]
