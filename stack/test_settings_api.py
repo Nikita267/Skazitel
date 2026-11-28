@@ -44,7 +44,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.endswith("/api/extra/version"):
-            self._json(200, {"result": "KoboldCpp", "version": "test"})
+            self._json(200, {"result": "KoboldCpp", "version": "test",
+                             "tts": bool(ENG.get("tts")), "transcribe": bool(ENG.get("stt"))})
             return
         if self.path.endswith("/api/admin/list_options"):
             if not ENG["admin"]:
@@ -87,6 +88,21 @@ class Handler(BaseHTTPRequestHandler):
             ENG["reloads"].append(body)
             ENG["model"] = ENG.pop("next_model", ENG["model"])  # имитация загрузки
             self._json(200, {"success": True})
+            return
+        if self.path.endswith("/api/extra/tts"):
+            if not ENG.get("tts"):
+                self._json(503, {"detail": {"msg": "no tts model loaded"}})
+                return
+            wav = b"RIFF-fake-wav-bytes"
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(len(wav)))
+            self.end_headers()
+            self.wfile.write(wav)
+            return
+        if self.path.endswith("/api/extra/transcribe"):
+            SEEN["stt_body_keys"] = sorted(body.keys())
+            self._json(200, {"text": "продиктованное действие"})
             return
         if self.path.endswith("/chat/completions"):
             model = body.get("model", "")
@@ -1495,6 +1511,117 @@ try:
     c3 = Config()
     check("дефолтный порт ничего не перестраивает",
           (c3.llm_base_url, c3.sd_base_url) == ("http://127.0.0.1:5001/v1", "http://127.0.0.1:5001"), "")
+
+    # ---------- T29. голос движка, книга-экспорт, история версий ----------
+    print("T29 голос, экспорт, версии")
+    import base64 as _b64
+    from app import storage as st29
+    gid = "voicetest0001"
+    game29 = {"id": gid, "title": "Приключение <Тест>", "setting": {"name": "Мрачный мир"},
+              "mode": "classic", "length": "normal",
+              "character": {"name": "Ария", "race": "эльф", "class": "следопыт"},
+              "messages": [
+                  {"role": "user", "content": "иду в лес"},
+                  {"role": "assistant", "content": "Лес **тёмный** и *опасный*.\n- тропинка\n- овраг\n> шёпот"},
+                  {"role": "system_roll", "content": "d20: 15"},
+              ],
+              "quests": [], "xp": 0, "chronicle": "", "images": [], "status": "active",
+              "sampler": {}, "authors_note": "", "lore": []}
+    st29.save(game29)
+    try:
+        for i in range(3):   # каждое сохранение рождает версию
+            game29["messages"].append({"role": "user", "content": f"шаг {i}"})
+            st29.save(game29)
+        r = client.get(f"/api/games/{gid}/backups")
+        j = r.json()
+        check("версии: список отдаётся", r.status_code == 200 and len(j.get("backups", [])) >= 3,
+              str(j)[:160])
+        oldest = j["backups"][-1]
+        check("версии: свежие сверху", j["backups"][0]["messages"] > oldest["messages"],
+              str(j["backups"])[:140])
+        r = client.post(f"/api/games/{gid}/backups/{oldest['file']}/restore")
+        check("версии: восстановление ок", r.status_code == 200, f"{r.status_code} {r.json()}")
+        now29 = st29.load(gid)
+        check("версии: партия откатилась к раннему состоянию",
+              len(now29["messages"]) == oldest["messages"],
+              f"{len(now29['messages'])} vs {oldest['messages']}")
+        j2 = client.get(f"/api/games/{gid}/backups").json()
+        check("версии: текущее состояние тоже стало бэкапом (откат отката)",
+              len(j2["backups"]) == len(j["backups"]) + 1,
+              f"{len(j2['backups'])} vs {len(j['backups'])}")
+        r = client.post(f"/api/games/{gid}/backups/save_20200101_000000_dead.bak/restore")
+        check("версии: чужое имя файла -> 404", r.status_code == 404, str(r.status_code))
+        r = client.get("/api/games/nosuchgame99/backups")
+        check("версии: нет партии -> 404", r.status_code == 404, str(r.status_code))
+
+        # --- HTML-книга: экранирование, разметка мастера, картинки внутри ---
+        img_dir = cfg.config.saves_dir / gid / "images"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        (img_dir / "scene_1.png").write_bytes(b"\x89PNG-fake-bytes")
+        game29["images"] = [{"file": "scene_1.png", "prompt": "лес", "mode": "scene", "ts": "x"}]
+        game29["messages"][1]["content"] += "\n<script>alert(1)</script>"
+        st29.save(game29)
+        r = client.get(f"/api/games/{gid}/export/html")
+        h = r.text
+        check("книга: отдаётся вложением",
+              r.status_code == 200 and "attachment" in r.headers.get("content-disposition", ""), "")
+        check("книга: заголовок экранирован", "&lt;Тест&gt;" in h, h[:120])
+        check("книга: разметка мастера отрендерена",
+              "<b>тёмный</b>" in h and "<i>опасный</i>" in h
+              and "<li>тропинка</li>" in h and "<blockquote>шёпот" in h, "")
+        check("книга: html-внедрение не проходит",
+              "<script>alert" not in h and "&lt;script&gt;" in h, "")
+        check("книга: картинка внутри (data-url)", "data:image/png;base64," in h, "")
+
+        # --- озвучка и распознавание через движок ---
+        ENG.update(tts=True, stt=True)
+        st = client.get("/api/engine/models/status").json()
+        check("статус: готовность голоса видна", (st.get("tts"), st.get("stt")) == (True, True), str(st))
+        r = client.post("/api/tts", json={"text": "Лес шепчет."})
+        check("tts: аудио движка проксируется",
+              r.status_code == 200 and r.content.startswith(b"RIFF")
+              and "audio" in r.headers.get("content-type", ""), str(r.status_code))
+        r = client.post("/api/stt", json={"audio": "data:audio/wav;base64,"
+                                             + _b64.b64encode(b"RIFFxx").decode()})
+        jj = r.json()
+        check("stt: текст распознан", (r.status_code, jj.get("text")) == (200, "продиктованное действие"),
+              str(jj))
+        check("stt: движку уходит audio_data",
+              "audio_data" in (SEEN.get("stt_body_keys") or []), str(SEEN.get("stt_body_keys")))
+        r = client.post("/api/tts", json={"text": "   "})
+        check("tts: пустой текст -> 400", r.status_code == 400, str(r.status_code))
+        ENG["tts"] = False
+        r = client.post("/api/tts", json={"text": "тишина"})
+        check("tts: без модели -> 502", r.status_code == 502, str(r.status_code))
+        ENG.update(tts=False, stt=False)
+
+        # --- голосовые модели в автодетекте ---
+        vdir = Path(tempfile.mkdtemp(prefix="sk_voice_"))
+        try:
+            (vdir / "qwen3-30b.gguf").write_bytes(b"\0" * 3000)
+            (vdir / "qwen3-tts-Q8_0.gguf").write_bytes(b"\0" * 900)
+            (vdir / "whisper-medium-q5_1.gguf").write_bytes(b"\0" * 800)
+            vscan = md.scan_models(vdir)
+            voices = sorted(g.get("voice") for g in vscan["ggufs"] if g.get("voice"))
+            check("голос: tts/stt модели распознаны", voices == ["stt", "tts"], str(voices))
+            vpk = md.pick(vdir)
+            check("голос: в pick отдельными ролями, мастером не становятся",
+                  (vpk["text"], vpk.get("tts"), vpk.get("stt"))
+                  == ("qwen3-30b.gguf", "qwen3-tts-Q8_0.gguf", "whisper-medium-q5_1.gguf"), str(vpk)[:160])
+            vargs = md.build_args(vpk)
+            check("голос: флаги --ttsmodel/--transcribemodel",
+                  vargs[vargs.index("--ttsmodel") + 1].endswith("qwen3-tts-Q8_0.gguf")
+                  and vargs[vargs.index("--transcribemodel") + 1].endswith("whisper-medium-q5_1.gguf"),
+                  "")
+            vks = md.build_kcpps(vpk)
+            check("голос: kcpps несёт голосовые модели",
+                  vks.get("ttsmodel", "").endswith("qwen3-tts-Q8_0.gguf")
+                  and vks.get("transcribemodel", "").endswith("whisper-medium-q5_1.gguf"), "")
+        finally:
+            shutil.rmtree(vdir, ignore_errors=True)
+    finally:
+        shutil.rmtree(cfg.config.saves_dir / gid, ignore_errors=True)
+        (cfg.config.saves_dir / f"{gid}.json").unlink(missing_ok=True)
 
     print(f"\nИтог: ok={passed} FAIL={failed}")
 finally:

@@ -40,6 +40,10 @@ CONTEXT = 16384
 IMAGE_TOKENS = ("z_image", "z-image", "zimage", "pony", "qwen-image", "qwen_image",
                 "flux", "sdxl", "sd_xl", "sd3", "sd35", "stable-diffusion",
                 "diffusion", "illustrious", "noobai", "animagine")
+# голосовые модели: озвучка (TTS) и распознавание речи (Whisper) — отдельная
+# роль: не мастер, не энкодер картинок, в текстовый пул не попадают
+VOICE_TOKENS = {"tts": ("qwen3-tts", "q3tts", "tts-", "-tts", "kokoro"),
+                "stt": ("whisper", "qwen3-asr")}
 # семейство художника -> стиль приложения (app/images.py STYLES) и параметры
 STYLE_BY_TOKEN = (("zimage", ("z_image", "z-image", "zimage")),
                   ("qwen", ("qwen-image", "qwen_image")),
@@ -269,11 +273,18 @@ def scan_models(models_dir: Path | None = None) -> dict:
         return out
 
     def add(bucket: list, p: Path, display: str, target: Path | None, size: int,
-            is_image: bool) -> None:
-        entry = {"name": display, "size": size, "size_gb": _gb(size), "image": is_image}
+            is_image: bool, voice: str = "") -> None:
+        entry = {"name": display, "size": size, "size_gb": _gb(size), "image": is_image,
+                 "voice": voice}
         if target is not None:
             entry["target"] = str(target)
         bucket.append(entry)
+
+    def voice_of(name_low: str) -> str:
+        for role, tokens in VOICE_TOKENS.items():
+            if any(t in name_low for t in tokens):
+                return role
+        return ""
 
     for p in sorted(d.iterdir()):
         if not p.is_file():
@@ -292,7 +303,7 @@ def scan_models(models_dir: Path | None = None) -> dict:
             continue                        # цель исчезла между взглядами — пропускаем
         if low.endswith(".gguf"):
             add(out["ggufs"], p, display, None if real is p else real, size,
-                any(t in low for t in IMAGE_TOKENS))
+                any(t in low for t in IMAGE_TOKENS), voice_of(low))
         elif low.endswith(".safetensors") and "vae" in low:
             add(out["vaes"], p, display, None if real is p else real, size, False)
     out["ggufs"].sort(key=lambda x: -x["size"])   # по байтам: округление ГБ давало бы ничьи
@@ -319,7 +330,9 @@ def pick(models_dir: Path | None = None, prefer_image: str = "", prefer_text: st
     scan = scan_models(models_dir)
     ggufs = scan["ggufs"]
     images = [g for g in ggufs if g["image"]]
-    texts = [g for g in ggufs if not g["image"]]
+    texts = [g for g in ggufs if not g["image"] and not g.get("voice")]
+    tts = next((g for g in ggufs if g.get("voice") == "tts"), None)
+    stt = next((g for g in ggufs if g.get("voice") == "stt"), None)
 
     def path_of(entry: dict | None) -> str | None:
         if not entry:
@@ -401,6 +414,10 @@ def pick(models_dir: Path | None = None, prefer_image: str = "", prefer_text: st
             "encoder_path": path_of(encoder),
             "vae": vae["name"] if vae else None,
             "vae_path": path_of(vae),
+            "tts": tts["name"] if tts else None,
+            "tts_path": path_of(tts),
+            "stt": stt["name"] if stt else None,
+            "stt_path": path_of(stt),
             "style": style, "gpul": tuned_gpul, "steps": steps,
             "hw": {"gpu": hw.get("gpu_name", ""), "vram_gb": hw.get("vram_gb"),
                    "ram_gb": hw.get("ram_gb"), "layers_total": blocks},
@@ -449,6 +466,10 @@ def build_args(pk: dict, no_sd: bool = False, no_quantkv: bool = False,
         args += ["--sdflashattention"]
     if admin:
         args += ["--admin", "--admindir", str(MODELS_DIR.resolve())]
+    if pk.get("tts"):
+        args += ["--ttsmodel", pk.get("tts_path") or pk["tts"]]
+    if pk.get("stt"):
+        args += ["--transcribemodel", pk.get("stt_path") or pk["stt"]]
     args += ["--host", "127.0.0.1", "--port", str(pk.get("port", PORT))]
     return args
 
@@ -476,6 +497,10 @@ def build_kcpps(pk: dict, ctx: int = CONTEXT) -> dict:
         if pk.get("encoder"):
             cfg["sdllm"] = pk.get("encoder_path") or pk["encoder"]
         cfg["sdflashattention"] = True
+    if pk.get("tts"):
+        cfg["ttsmodel"] = pk.get("tts_path") or pk["tts"]
+    if pk.get("stt"):
+        cfg["transcribemodel"] = pk.get("stt_path") or pk["stt"]
     return cfg
 
 
@@ -773,7 +798,7 @@ def choose_models(scan: dict | None = None, input_fn=input, say=_say,
     ggufs = scan.get("ggufs") or []
     if not ggufs:
         return None
-    texts = [g for g in ggufs if not g["image"]]
+    texts = [g for g in ggufs if not g["image"] and not g.get("voice")]
     images = [g for g in ggufs if g["image"]]
     out = {"text": "", "image": "", "no_sd": False}
 

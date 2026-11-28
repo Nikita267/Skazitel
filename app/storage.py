@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import uuid
 from datetime import datetime
@@ -12,6 +13,7 @@ from typing import Any
 from .config import config
 
 BACKUP_KEEP = 10  # сколько прошлых версий партии держим в saves/<id>/backups/
+_BACKUP_NAME_RE = re.compile(r"save_\d{8}_\d{6}_[0-9a-f]{4}\.json")
 
 
 def _path(game_id: str) -> Path:
@@ -79,6 +81,40 @@ def load(game_id: str) -> dict[str, Any] | None:
     if not p.exists():
         return None
     return json.loads(p.read_text(encoding="utf-8"))
+
+
+def list_backups(game_id: str) -> list[dict[str, Any]]:
+    """Версии партии из saves/<id>/backups/ (свежие сверху) с краткой сводкой."""
+    bdir = config.saves_dir / game_id / "backups"
+    if not bdir.is_dir():
+        return []
+    out: list[dict[str, Any]] = []
+    for f in sorted(bdir.glob("save_*.json"), key=lambda x: x.name, reverse=True):
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:
+            continue  # повреждённый бэкап в списке не показываем
+        out.append({"file": f.name,
+                    "messages": len(data.get("messages", [])),
+                    "updated_at": data.get("updated_at", ""),
+                    "xp": data.get("xp", 0)})
+    return out
+
+
+def restore_backup(game_id: str, fname: str) -> bool:
+    """Восстановить версию из бэкапа поверх сейва.
+
+    Текущее состояние ПЕРЕД восстановлением само становится бэкапом —
+    откат отката возможен, данные не теряются.
+    """
+    if not _BACKUP_NAME_RE.fullmatch(fname or ""):
+        return False
+    src = config.saves_dir / game_id / "backups" / fname
+    if not src.is_file() or not _path(game_id).exists():
+        return False
+    _backup(game_id)
+    shutil.copy2(src, _path(game_id))
+    return True
 
 
 def load_by_invite(token: str) -> dict[str, Any] | None:

@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import html as html_esc
 import json
 import os
+import re
 import uuid
 
 import httpx
@@ -128,6 +131,14 @@ class PromptImportReq(BaseModel):
     data: dict[str, Any] = {}
 
 
+class TtsReq(BaseModel):
+    text: str = ""
+
+
+class SttReq(BaseModel):
+    audio: str = ""   # data:-URL или чистый base64 (wav)
+
+
 # ---------- игры ----------
 @app.get("/api/settings")
 async def get_settings() -> dict[str, Any]:
@@ -208,12 +219,13 @@ def _engine_root() -> str:
 
 @app.get("/api/engine/models/status")
 async def engine_models_status() -> dict[str, Any]:
-    """Жив ли движок, есть ли админ-API и какая модель мастера загружена.
+    """Жив ли движок, есть ли админ-API, какая модель мастера загружена, готова ли озвучка.
 
     Для поллинга в UI после горячей смены моделей: пока новая модель грузится,
-    порт движка лежит — это нормальная часть перезагрузки.
+    порт движка лежит — это нормальная часть перезагрузки. tts/transcribe —
+    голос движка (Qwen3-TTS) и распознавание (Whisper) из /api/extra/version.
     """
-    out: dict[str, Any] = {"up": False, "admin": False, "model": None}
+    out: dict[str, Any] = {"up": False, "admin": False, "model": None, "tts": False, "stt": False}
     async with httpx.AsyncClient(timeout=5.0) as c:
         try:
             r = await c.get(_engine_root() + "/api/extra/version")
@@ -222,6 +234,12 @@ async def engine_models_status() -> dict[str, Any]:
             return out
         if not out["up"]:
             return out
+        try:
+            v = r.json() or {}
+            out["tts"] = bool(v.get("tts"))
+            out["stt"] = bool(v.get("transcribe"))
+        except ValueError:
+            pass
         try:
             ra = await c.get(_engine_root() + "/api/admin/list_options")
             out["admin"] = ra.status_code == 200
@@ -241,6 +259,56 @@ async def engine_models_status() -> dict[str, Any]:
         except (httpx.HTTPError, ValueError):
             pass
     return out
+
+
+@app.post("/api/tts")
+async def api_tts(req: TtsReq) -> Response:
+    """Синтез речи движком (Qwen3-TTS): текст -> аудио-байты."""
+    text = (req.text or "").strip()
+    if not text:
+        raise HTTPException(400, "нечего озвучивать")
+    try:
+        async with httpx.AsyncClient(timeout=180.0) as c:
+            r = await c.post(_engine_root() + "/api/extra/tts",
+                             json={"input": text[:4000]})
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, f"движок не отвечает ({type(exc).__name__}) — озвучка недоступна") from exc
+    if r.status_code != 200:
+        detail = ""
+        try:
+            detail = str(((r.json() or {}).get("detail") or {}).get("msg", ""))[:160]
+        except ValueError:
+            pass
+        raise HTTPException(502, f"движок не озвучил текст (HTTP {r.status_code}) {detail}".strip())
+    return Response(content=r.content,
+                    media_type=r.headers.get("content-type", "audio/wav"))
+
+
+@app.post("/api/stt")
+async def api_stt(req: SttReq) -> dict[str, Any]:
+    """Распознавание речи движком (Whisper): base64 wav -> текст."""
+    audio = req.audio or ""
+    if audio[:5].lower() == "data:" and "," in audio:
+        audio = audio.split(",", 1)[1]   # срезаем data:audio/wav;base64,
+    try:
+        raw = base64.b64decode(audio, validate=False)
+    except Exception as exc:
+        raise HTTPException(400, "аудио не похоже на base64") from exc
+    if not raw:
+        raise HTTPException(400, "пустое аудио")
+    try:
+        async with httpx.AsyncClient(timeout=180.0) as c:
+            r = await c.post(_engine_root() + "/api/extra/transcribe",
+                             json={"audio_data": "data:audio/wav;base64," + audio.strip()})
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, f"движок не отвечает ({type(exc).__name__}) — распознавание недоступно") from exc
+    if r.status_code != 200:
+        raise HTTPException(502, f"движок не распознал аудио (HTTP {r.status_code})")
+    try:
+        text = str((r.json() or {}).get("text", ""))
+    except ValueError:
+        text = ""
+    return {"text": text.strip()}
 
 
 async def _sync_engine_load() -> None:
@@ -1193,6 +1261,91 @@ async def export_story(game_id: str) -> StreamingResponse:
         media_type="text/markdown; charset=utf-8",
         headers={"Content-Disposition": f"attachment; filename=story_{game_id}.md"},
     )
+
+
+def _story_markup_to_html(text: str) -> str:
+    """Разметка мастера (жирный/курсив/списки/цитаты) -> безопасный HTML.
+
+    Всё экранируется ДО преобразований — модельный текст не может внедрить
+    разметку (XSS-инвариант распространён и на файлы экспорта).
+    """
+    t = html_esc.escape(text or "")
+    t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t, flags=re.S)
+    t = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<i>\1</i>", t)
+    t = re.sub(r"^&gt;\s?(.*)$", r"<blockquote>\1</blockquote>", t, flags=re.M)
+    t = re.sub(r"^[-•]\s+(.*)$", r"<li>\1</li>", t, flags=re.M)
+    t = t.replace("\n", "<br>")
+    return t
+
+
+@app.get("/api/games/{game_id}/export/html")
+async def export_story_html(game_id: str) -> Response:
+    """История партии одной самодостаточной HTML-книгой (иллюстрации внутри, data-URL)."""
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    char = game.get("character") or {}
+    parts: list[str] = [
+        "<!doctype html><html lang='ru'><head><meta charset='utf-8'>",
+        f"<title>{html_esc.escape(game['title'])}</title>",
+        "<style>body{font:16px/1.7 Georgia,serif;max-width:760px;margin:32px auto;padding:0 16px;"
+        "color:#222;background:#faf7f0}h1{color:#5a4520}.meta{color:#777;font-style:italic}"
+        ".act{color:#3a5a40;font-weight:bold}.gm{margin:12px 0}blockquote{border-left:3px solid #b9a;"
+        "margin:8px 0;padding:2px 12px;color:#555}li{margin-left:18px}"
+        ".gal{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px}"
+        ".gal img{width:100%;border-radius:6px;border:1px solid #ddd}hr{border:none;border-top:1px solid #ddd}</style>",
+        "</head><body>",
+        f"<h1>{html_esc.escape(game['title'])}</h1>",
+        f"<p class='meta'>Сеттинг: {html_esc.escape((game.get('setting') or {}).get('name', ''))} · "
+        f"{MODES.get(game.get('mode', 'classic'), {}).get('name', '')} · {game.get('updated_at', '')}</p>",
+        f"<p><b>Герой:</b> {html_esc.escape(str(char.get('name', '')))}, "
+        f"{html_esc.escape(str(char.get('race', '')))} {html_esc.escape(str(char.get('class', '')))}</p><hr>",
+    ]
+    for m in game.get("messages", []):
+        role, content = m.get("role"), m.get("content") or ""
+        if role == "user":
+            author = m.get("who") or char.get("name", "Герой")
+            parts.append(f"<p class='act'>{html_esc.escape(author)}: {html_esc.escape(content)}</p>")
+        elif role == "assistant":
+            parts.append(f"<div class='gm'>{_story_markup_to_html(content)}</div>")
+        elif role == "companion":
+            parts.append(f"<p><i>{html_esc.escape(m.get('name', 'Спутник'))}:</i> "
+                         f"{html_esc.escape(content)}</p>")
+        elif role == "system_roll":
+            parts.append(f"<blockquote>{html_esc.escape(content)}</blockquote>")
+    imgs = game.get("images") or []
+    if imgs:
+        parts.append("<hr><h2>Иллюстрации</h2><div class='gal'>")
+        for im in imgs:
+            f = config.saves_dir / game_id / "images" / (im.get("file") or "")
+            if not f.is_file():
+                continue
+            b64 = base64.b64encode(f.read_bytes()).decode()
+            title = html_esc.escape((im.get("prompt") or "")[:200])
+            parts.append(f"<img src='data:image/png;base64,{b64}' alt='{title}' title='{title}'>")
+        parts.append("</div>")
+    parts.append("</body></html>")
+    return Response(content="\n".join(parts).encode("utf-8"), media_type="text/html; charset=utf-8",
+                    headers={"Content-Disposition": f"attachment; filename=story_{game_id}.html"})
+
+
+# ---------- история версий партии (бэкапы) ----------
+@app.get("/api/games/{game_id}/backups")
+async def get_backups(game_id: str) -> dict[str, Any]:
+    """Список сохранённых версий партии (свежие сверху)."""
+    if not storage.load(game_id):
+        raise HTTPException(404, "партия не найдена")
+    return {"backups": storage.list_backups(game_id)}
+
+
+@app.post("/api/games/{game_id}/backups/{fname}/restore")
+async def restore_backup(game_id: str, fname: str) -> dict[str, Any]:
+    """Восстановить версию; текущее состояние само становится бэкапом (откат отката возможен)."""
+    if not storage.load(game_id):
+        raise HTTPException(404, "партия не найдена")
+    if not storage.restore_backup(game_id, fname):
+        raise HTTPException(404, "нет такой версии")
+    return {"ok": True}
 
 
 class LoreReq(BaseModel):

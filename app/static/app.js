@@ -133,6 +133,7 @@ const ui = {
       return;
     }
     this._mpStop();
+    this._engineStop();
     this.game = null;
     LS.del("sf_last_game");   // осознанный уход в меню: после F5 показываем меню, а не партию
     this.show("menu");
@@ -1414,6 +1415,7 @@ const ui = {
     this.renderTTS();
     this._syncFinishBtn();
     this._mpSetup();
+    this._engineStart();
     this.setBusy(false);
     $("#action").value = "";
     fitAction();
@@ -1491,6 +1493,7 @@ const ui = {
     const lastAi = this.game.messages.map((x) => x.role).lastIndexOf("assistant");
     const tools = isIntro ? "" : `
       <div class="msgtools">
+        ${m.role === "assistant" ? `<button type="button" title="Озвучить" aria-label="Озвучить" data-onclick="speakMsg" data-arg="${idx}">${ic("volume", 14)}</button>` : ""}
         <button type="button" title="Редактировать" aria-label="Редактировать" data-onclick="editMsg" data-arg="${idx}">${ic("pencil", 14)}</button>
         <button type="button" title="Удалить" aria-label="Удалить" data-onclick="delMsg" data-arg="${idx}">${ic("trash", 14)}</button>
         <button type="button" title="Откатить историю сюда — всё после будет удалено" aria-label="Откатить историю" data-onclick="rewindTo" data-arg="${idx}">${ic("rewind", 14)}</button>
@@ -2043,7 +2046,7 @@ const ui = {
     if (narrative && url.endsWith("/turn")) {
       this.renderChoices(this._pendingChoices || []);
       this._pendingChoices = null;
-      if (this.tts) this.speak(narrative);
+      if (this.tts) this._speakSmart(narrative);
     }
     this.renderChronicle();
     this.setBusy(false);
@@ -2485,6 +2488,200 @@ const ui = {
   },
 
   exportStory() { window.open(`/api/games/${this.game.id}/export`, "_blank"); },
+
+  exportStoryHTML() { window.open(`/api/games/${this.game.id}/export/html`, "_blank"); },
+
+  // ---------- живой индикатор движка ----------
+  _engineStart() {
+    this._engineStop();
+    this._engineTick();
+    this._engineTimer = setInterval(() => this._engineTick(), 15000);
+  },
+
+  _engineStop() {
+    if (this._engineTimer) { clearInterval(this._engineTimer); this._engineTimer = null; }
+    const chip = $("#engine-chip");
+    if (chip) chip.hidden = true;
+    this._engineStatus = null;
+  },
+
+  async _engineTick() {
+    let st = null;
+    try { st = await api.req("GET", "/api/engine/models/status"); }
+    catch (e) { st = null; }
+    if (this.game === null) return;   // за время запроса вышли в меню
+    this._engineStatus = st;
+    const chip = $("#engine-chip");
+    if (!chip) return;
+    if (!st || !st.up) {
+      chip.hidden = false; chip.className = "echip err"; chip.textContent = "движок: недоступен";
+      return;
+    }
+    chip.hidden = false;
+    if (st.model === "inactive") {
+      chip.className = "echip"; chip.textContent = "движок: модели выгружены";
+    } else if (st.model) {
+      chip.className = "echip ok"; chip.textContent = "движок: " + st.model;
+    } else {
+      chip.className = "echip"; chip.textContent = "движок: без моделей";
+    }
+  },
+
+  // ---------- озвучка: движковый TTS (Qwen3-TTS) с откатом на браузерный ----------
+  async speakMsg(idx) {
+    const m = this.game?.messages?.[idx];
+    if (!m) return;
+    await this._speakSmart(m.content || "");
+  },
+
+  async _speakSmart(text) {
+    const clean = String(text || "").replace(/[*_#>`~]/g, "").slice(0, 4000);
+    if (!clean) return;
+    if (this._engineStatus?.tts) {
+      const key = clean.slice(0, 80);
+      try {
+        let url = this._ttsCache && this._ttsCache[key];
+        if (!url) {
+          const r = await fetch("/api/tts", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text: clean }),
+          });
+          if (!r.ok) throw new Error("tts " + r.status);
+          url = URL.createObjectURL(await r.blob());
+          this._ttsCache = this._ttsCache || {};
+          const keys = Object.keys(this._ttsCache);
+          if (keys.length > 12) URL.revokeObjectURL(this._ttsCache[keys[0]]), delete this._ttsCache[keys[0]];
+          this._ttsCache[key] = url;
+        }
+        this._stopAudio();
+        this._audio = new Audio(url);
+        this._audio.play();
+        return;
+      } catch (e) { /* движковый не вышел — ниже прозвучит браузерный */ }
+    }
+    this.speak(text);
+  },
+
+  _stopAudio() {
+    if (this._audio) { try { this._audio.pause(); } catch (e) {} this._audio = null; }
+    try { speechSynthesis?.cancel?.(); } catch (e) {}
+  },
+
+  // ---------- голосовой ввод (Whisper через движок) ----------
+  async toggleMic() {
+    const btn = $("#btn-mic");
+    if (this._micRec && this._micRec.state === "recording") {
+      this._micRec.stop();
+      return;
+    }
+    if (!this._engineStatus?.stt) {
+      this.toast("Голосовой ввод недоступен: движок без модели распознавания — положите Whisper GGUF в stack/models и перезапустите движок", "info");
+      return;
+    }
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+    catch (e) { this.toast("Микрофон не доступен: " + e.message, "err"); return; }
+    const chunks = [];
+    const rec = new MediaRecorder(stream);
+    this._micRec = rec;
+    btn.classList.add("rec");
+    rec.ondataavailable = (e) => chunks.push(e.data);
+    rec.onstop = async () => {
+      btn.classList.remove("rec");
+      stream.getTracks().forEach((t) => t.stop());
+      this._micRec = null;
+      try {
+        const b64 = await this._blobToWavBase64(new Blob(chunks, { type: chunks[0]?.type || "audio/webm" }));
+        const r = await api.req("POST", "/api/stt", { audio: b64 });
+        const text = (r.text || "").trim();
+        if (!text) { this.toast("Речь не распознана", "info"); return; }
+        const box = $("#action");
+        box.value = box.value ? box.value.replace(/\s*$/, " ") + text : text;
+        box.focus();
+      } catch (e) { this.toast("Распознавание не удалось: " + e.message, "err"); }
+    };
+    rec.start();
+    this.toast("Говорите — ещё одно нажатие закончить запись", "info");
+  },
+
+  async _blobToWavBase64(blob) {
+    // движок понимает wav: декодируем что дал браузер и перегоняем в 16 кГц моно 16 бит
+    const buf = await blob.arrayBuffer();
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const decoded = await ctx.decodeAudioData(buf);
+    ctx.close();
+    const rate = 16000;
+    const off = new OfflineAudioContext(1, Math.max(1, Math.ceil(decoded.duration * rate)), rate);
+    const src = off.createBufferSource();
+    src.buffer = decoded;
+    src.connect(off.destination);
+    src.start();
+    const rendered = await off.startRendering();
+    const pcm = rendered.getChannelData(0);
+    const wav = new Uint8Array(44 + pcm.length * 2);
+    const dv = new DataView(wav.buffer);
+    const wstr = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+    wstr(0, "RIFF"); dv.setUint32(4, 36 + pcm.length * 2, true); wstr(8, "WAVE");
+    wstr(12, "fmt "); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+    dv.setUint32(24, rate, true); dv.setUint32(28, rate * 2, true); dv.setUint16(32, 2, true);
+    dv.setUint16(34, 16, true); wstr(36, "data"); dv.setUint32(40, pcm.length * 2, true);
+    for (let i = 0; i < pcm.length; i++) {
+      dv.setInt16(44 + i * 2, Math.max(-32768, Math.min(32767, pcm[i] * 32767)), true);
+    }
+    let bin = "";
+    const CHUNK = 32768;
+    for (let i = 0; i < wav.length; i += CHUNK) bin += String.fromCharCode.apply(null, wav.subarray(i, i + CHUNK));
+    return btoa(bin);
+  },
+
+  // ---------- история версий партии ----------
+  async openBackups() {
+    $("#backups-modal").hidden = false;
+    const list = $("#backups-list");
+    list.textContent = "Читаю версии…";
+    let j;
+    try { j = await api.req("GET", `/api/games/${this.game.id}/backups`); }
+    catch (e) { list.textContent = "Не вышло: " + e.message; return; }
+    list.textContent = "";
+    const items = j.backups || [];
+    if (!items.length) {
+      list.textContent = "Версий пока нет — они появляются при каждом сохранении партии.";
+      return;
+    }
+    for (const b of items) {
+      const row = document.createElement("div");
+      row.className = "backup-row";
+      const when = document.createElement("span");
+      when.className = "when";
+      when.textContent = (b.updated_at || "").replace("T", " ");
+      const meta = document.createElement("span");
+      meta.className = "meta";
+      meta.textContent = `${b.messages} сообщений · ${b.xp} опыта`;
+      const btn = document.createElement("button");
+      btn.className = "mini";
+      btn.textContent = "Восстановить";
+      btn.onclick = () => this.restoreBackupUI(b.file, when.textContent);
+      row.append(when, meta, btn);
+      list.appendChild(row);
+    }
+  },
+
+  closeBackups() { $("#backups-modal").hidden = true; },
+
+  async restoreBackupUI(fname, label) {
+    const ok = await this.dialog({
+      title: "Восстановить версию?",
+      text: `Партия вернётся к состоянию «${label}». Текущее состояние тоже сохранится версией — откат отката возможен.`,
+      ok: "Восстановить", danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api.req("POST", `/api/games/${this.game.id}/backups/${encodeURIComponent(fname)}/restore`);
+      this.toast("Версия восстановлена", "ok");
+      this.closeBackups();
+      await this.openGame(this.game.id);
+    } catch (e) { this.toast("Не вышло: " + e.message, "err"); }
+  },
 
   // ---------- настройки ----------
   async openSettings() {
