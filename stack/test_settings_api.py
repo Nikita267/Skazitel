@@ -1687,7 +1687,7 @@ try:
     print("T29 голос, экспорт, версии")
     import base64 as _b64
     from app import storage as st29
-    gid = "voicetest0001"
+    gid = "c0ffee000001"   # 12 hex: load() теперь строго проверяет маску id
     game29 = {"id": gid, "title": "Приключение <Тест>", "setting": {"name": "Мрачный мир"},
               "mode": "classic", "length": "normal",
               "character": {"name": "Ария", "race": "эльф", "class": "следопыт"},
@@ -1803,6 +1803,58 @@ try:
     finally:
         shutil.rmtree(cfg.config.saves_dir / gid, ignore_errors=True)
         (cfg.config.saves_dir / f"{gid}.json").unlink(missing_ok=True)
+
+    # ---------- T30. обход пути: /images и /api/games/{id} принимают только свои имена ----------
+    print("T30 безопасность путей")
+    gid30 = "a0d1beef0001"
+    game30 = {"id": gid30, "title": "Пути", "setting": {"name": "Мир"}, "mode": "classic",
+              "length": "normal",
+              "character": {"name": "А", "race": "ч", "class": "в",
+                            "stats": {"str": 10, "dex": 10, "con": 10, "int": 10, "wis": 10, "cha": 10}},
+              "messages": [], "quests": [], "xp": 0, "chronicle": "", "images": [], "status": "active",
+              "sampler": {}, "authors_note": "", "lore": []}
+    st30_dir = cfg.config.saves_dir / gid30 / "images"
+    st30_dir.mkdir(parents=True, exist_ok=True)
+    (st30_dir / "scene_120000_ab12cd.png").write_bytes(b"\x89PNG-fake")
+    storage.save(game30)
+    decoy = cfg.config.saves_dir / "secret30.json"
+    decoy.write_text('{"ok": true}', encoding="utf-8")
+    try:
+        r = client.get(f"/images/{gid30}/scene_120000_ab12cd.png")
+        check("пути: своя картинка отдаётся", r.status_code == 200, str(r.status_code))
+        # %5C — обратный слэш проходит роутинг и на Windows является разделителем
+        for url in (f"/images/{gid30}/..%5C..%5C..%5Csecret30.json",
+                    f"/images/{gid30}/..%5C..%5C..%5C..%5Cconfig.json",
+                    "/images/%2E%2E/whatever.png",
+                    f"/images/{gid30}/C:%5CWindows%5Cwin.ini",
+                    f"/images/{gid30}/scene_120000_ab12cd.png%5C..%5C..%5Cx"):
+            r = client.get(url)
+            check(f"пути: {url[:52]}… -> 404", r.status_code == 404, str(r.status_code))
+        r = client.get("/api/games/achievements")
+        check("пути: achievements не читается как партия (404, не 500)",
+              r.status_code == 404, str(r.status_code))
+        r = client.get("/api/games/..%5Csecret30")
+        check("пути: обход id в /api/games -> 404", r.status_code == 404, str(r.status_code))
+        r = client.get(f"/api/games/{gid30}")
+        check("пути: своя партия читается", r.status_code == 200, str(r.status_code))
+        # save() с левым id не пишет вне saves/
+        try:
+            storage.save({"id": "..\\evil", "messages": []})
+            check("пути: save с левым id отвергнут", False, "не raised")
+        except ValueError:
+            check("пути: save с левым id отвергнут", True, "")
+        check("пути: файла-фантома нет", not (cfg.config.saves_dir.parent / "evil.json").exists(), "")
+        # битый сейв — 404 и живые бэкап-эндпоинты, а не 500
+        broken = "deadbeef0001"
+        (cfg.config.saves_dir / f"{broken}.json").write_text("{битый json", encoding="utf-8")
+        r = client.get(f"/api/games/{broken}")
+        check("пути: битый сейв -> 404 (не 500)", r.status_code == 404, str(r.status_code))
+        r = client.get(f"/api/games/{broken}/backups")
+        check("пути: бэкапы битого сейва не 500", r.status_code != 500, str(r.status_code))
+        (cfg.config.saves_dir / f"{broken}.json").unlink(missing_ok=True)
+    finally:
+        shutil.rmtree(cfg.config.saves_dir / gid30, ignore_errors=True)
+        decoy.unlink(missing_ok=True)
 
     # ---------- релизы: версия приложения и хелпер ----------
     print("релизы: версия")

@@ -3279,8 +3279,15 @@ async def diag_sd() -> dict[str, Any]:
 
 
 # ---------- статика ----------
+_IMAGE_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}\.(png|jpg|jpeg|webp)\Z", re.IGNORECASE)
+
+
 @app.get("/images/{game_id}/{fname}")
 async def serve_image(game_id: str, fname: str) -> FileResponse:
+    # раздаём только серверные имена картинок: id партии — 12 hex, файл —
+    # простой без путей; %5C-обход (обратный слэш в сегменте) отсекается маской
+    if not storage._safe_id(game_id) or not _IMAGE_NAME_RE.fullmatch(fname):
+        raise HTTPException(404)
     path = config.saves_dir / game_id / "images" / fname
     if not path.is_file():
         raise HTTPException(404)

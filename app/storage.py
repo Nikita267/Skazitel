@@ -74,6 +74,8 @@ def _backup(game_id: str) -> None:
 
 
 def save(game: dict[str, Any]) -> None:
+    if not _safe_id(str(game.get("id") or "")):
+        raise ValueError("некорректный id партии — запись вне saves/ запрещена")
     game["updated_at"] = datetime.now().isoformat(timespec="seconds")
     _backup(game["id"])
     # атомарно: временный файл + os.replace — обрыв записи не портит сейв
@@ -84,10 +86,15 @@ def save(game: dict[str, Any]) -> None:
 
 
 def load(game_id: str) -> dict[str, Any] | None:
+    if not _safe_id(game_id):
+        return None   # обход пути (..%5C) и чужие файлы saves (achievements, heroes) — не партия
     p = _path(game_id)
     if not p.exists():
         return None
-    return json.loads(p.read_text(encoding="utf-8"))
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None   # битый сейв: эндпоинты ответят 404, путь восстановления через бэкапы жив
 
 
 def list_backups(game_id: str) -> list[dict[str, Any]]:
