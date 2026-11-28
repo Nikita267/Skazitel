@@ -4,6 +4,7 @@
 Поднимается фейковый OpenAI/A1111-совместимый сервер на 127.0.0.1."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1622,6 +1623,25 @@ try:
     finally:
         shutil.rmtree(cfg.config.saves_dir / gid, ignore_errors=True)
         (cfg.config.saves_dir / f"{gid}.json").unlink(missing_ok=True)
+
+    # ---------- релизы: версия приложения и хелпер ----------
+    print("релизы: версия")
+    from app.config import APP_VERSION
+    check("версия приложения в формате X.Y.Z",
+          bool(re.fullmatch(r"\d+\.\d+\.\d+", APP_VERSION)), APP_VERSION)
+    j = client.get("/api/settings").json()
+    check("версия отдаётся в /api/settings", j.get("app_version") == APP_VERSION, str(j.get("app_version")))
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location("make_release", ROOT / "stack" / "make_release.py")
+    _mr = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_mr)
+    check("bump: patch/minor/major",
+          (_mr.bump_version("1.2.3", "patch"), _mr.bump_version("1.2.3", "minor"),
+           _mr.bump_version("1.2.3", "major")) == ("1.2.4", "1.3.0", "2.0.0"), "")
+    check("версия читается из config.py", _mr.read_version() == APP_VERSION, _mr.read_version())
+    _wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    check("workflow: релиз по тегам v* с прогоном тестов",
+          'tags: ["v*"]' in _wf and "run_tests.py" in _wf, "")
 
     print(f"\nИтог: ok={passed} FAIL={failed}")
 finally:

@@ -1,0 +1,50 @@
+name: release
+# Релизы: тег v* (или вручную). Тесты -> zip (git archive) -> GitHub Release
+# с заметками из коммитов между тегами. Локально релиз собирает
+# stack/make_release.py (тесты -> версия -> тег -> пуш).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0        # полная история: заметки из коммитов между тегами
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Зависимости
+        run: pip install -r requirements.txt
+      - name: Тесты (8 наборов, движок не нужен)
+        run: python stack/run_tests.py
+      - name: Архив ровно отслеживаемого дерева
+        run: |
+          TAG="${GITHUB_REF_NAME:-manual}"
+          git archive --format=zip -o "skazitel-${TAG}.zip" HEAD
+          ls -lh skazitel-*.zip
+      - name: Заметки из коммитов с прошлого тега
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          PREV=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)
+          if [ -n "$PREV" ]; then
+            echo "Изменения с ${PREV}:"
+            git log "${PREV}..HEAD" --pretty='- %s' | tee NOTES.md
+          else
+            git log --pretty='- %s' | tee NOTES.md
+          fi
+      - name: GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: skazitel-*.zip
+          body_path: NOTES.md

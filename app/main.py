@@ -20,7 +20,7 @@ from pydantic import BaseModel
 
 from . import images, storage
 from .achievements import ACHIEVEMENTS, evaluate as evaluate_achievements
-from .config import config, save_config
+from .config import APP_VERSION, config, save_config
 from .gm import (MODES, STAT_RU, build_system_prompt, companion_action, decide_check,
                  extract_state, generate_character, generate_choices, generate_loot,
                  match_lore, modifier, summarize_chunk, translate_scene)
@@ -142,7 +142,8 @@ class SttReq(BaseModel):
 # ---------- игры ----------
 @app.get("/api/settings")
 async def get_settings() -> dict[str, Any]:
-    return {"image_style": config.image_style, "image_width": config.image_width,
+    return {"app_version": APP_VERSION,
+            "image_style": config.image_style, "image_width": config.image_width,
             "image_height": config.image_height, "llm_temperature": config.llm_temperature,
             "auto_npc_portraits": config.auto_npc_portraits,
             # мастер (текст)

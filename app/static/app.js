@@ -222,9 +222,23 @@ const ui = {
     });
   },
 
+  async _showVersion() {
+    if (this._versionShown) return;
+    try {
+      const s = await api.req("GET", "/api/settings");
+      const el = $("#menu-version");
+      if (el && s.app_version) {
+        el.textContent = "v" + s.app_version;
+        el.hidden = false;
+        this._versionShown = true;
+      }
+    } catch (e) { /* версия не критична */ }
+  },
+
   async renderGameList() {
     const box = $("#game-list");
     this._syncGameTabs();
+    this._showVersion();
     let games;
     try { games = await api.req("GET", "/api/games"); }
     catch (e) { box.innerHTML = ""; this.toast(e.message, "err"); return; }
