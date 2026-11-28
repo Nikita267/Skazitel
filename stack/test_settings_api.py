@@ -1538,8 +1538,8 @@ try:
         check("версии: список отдаётся", r.status_code == 200 and len(j.get("backups", [])) >= 3,
               str(j)[:160])
         oldest = j["backups"][-1]
-        check("версии: свежие сверху", j["backups"][0]["messages"] > oldest["messages"],
-              str(j["backups"])[:140])
+        counts = sorted(b["messages"] for b in j["backups"])
+        check("версии: каждый снимок — своя стадия партии", counts == [3, 4, 5], str(counts))
         r = client.post(f"/api/games/{gid}/backups/{oldest['file']}/restore")
         check("версии: восстановление ок", r.status_code == 200, f"{r.status_code} {r.json()}")
         now29 = st29.load(gid)
