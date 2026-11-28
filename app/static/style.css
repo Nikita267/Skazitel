@@ -709,6 +709,11 @@ h3 .qbtn { margin-left: 6px; }
 
 #memory-prompt { width: 100%; margin-bottom: 8px; }
 
+/* ---------- Волна 4: кто ведёт ---------- */
+.master-pick { display: flex; flex-direction: column; gap: 10px; margin: 10px 0 4px; }
+.master-pick .field { align-items: flex-start; }
+.master-pick input[type="radio"] { margin-top: 3px; }
+
 /* ---------- Волна 3: эволюция тёмной ---------- */
 /* главы-«корешки»: нить сквозь узлы, активная глава — золотая пульсирующая печать */
 .chapters-bar { display: flex; align-items: center; gap: 0; overflow-x: auto;

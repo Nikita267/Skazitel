@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
-<link rel="stylesheet" href="style.css?v=46">
+<link rel="stylesheet" href="style.css?v=47">
 </head>
 <body>
 
@@ -67,6 +67,14 @@
 
     <h3 class="section-title">Режим игры</h3>
     <div id="mode-grid" class="card-grid" role="radiogroup" aria-label="Режим"></div>
+
+    <h3 class="section-title">Кто ведёт</h3>
+    <div class="master-pick" id="master-pick" role="radiogroup" aria-label="Кто ведёт партию">
+      <label class="field inline"><input type="radio" name="master" value="ai" checked>
+        <span>Нейросеть — мастер рассказывает, вы играете героем</span></label>
+      <label class="field inline"><input type="radio" name="master" value="human">
+        <span>Я сам — ИИ отыгрывает героя, вы описываете мир</span></label>
+    </div>
 
     <div class="setup-footer">
       <label class="field inline">
@@ -633,7 +641,7 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="icons.js?v=46"></script>
-<script src="app.js?v=46"></script>
+<script src="icons.js?v=47"></script>
+<script src="app.js?v=47"></script>
 </body>
 </html>

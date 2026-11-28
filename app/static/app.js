@@ -86,6 +86,8 @@ const PHASE_FLAVOR = {
   companion: ["спутник раздумывает…", "спутник оглядывается по сторонам…"],
   ai_players: ["сопартийцы решают…", "ИИ-герои совещаются…"],
   narrate: ["мастер пишет главу…", "выводит пером строку за строкой…", "слагает слова…"],
+  master: ["сцена записана в летопись…"],
+  hero: ["герой обдумывает ответ…", "герой прикидывает, что делать…"],
   settle: ["записывает итоги в журнал…", "подбивает добычу и раны…"],
 };
 
@@ -832,6 +834,7 @@ const ui = {
       return;
     }
     let game;
+    const masterEl = document.querySelector('input[name="master"]:checked');
     try {
       game = await api.req("POST", "/api/games", {
         title: $("#game-title").value.trim(),
@@ -840,6 +843,7 @@ const ui = {
         mode: this.selectedMode,
         length: $("#length-sel").value,
         template_id: this.selectedTemplate,
+        master: masterEl ? masterEl.value : "ai",
       });
     } catch (e) { this.toast(e.message, "err"); return; }
     LS.set("sf_last_game", game.id);   // F5 во время создания героя вернёт сюда
@@ -1438,7 +1442,12 @@ const ui = {
     const mode = this.game.mode || "classic";
     const meta = MODE_META[mode] || MODE_META.classic;
     $("#g-title").textContent = `${this.game.title} · ${this.game.setting.name}`;
-    $("#g-mode").innerHTML = ic(meta.icon, 14) + meta.name;
+    $("#g-mode").innerHTML = ic(meta.icon, 14) + meta.name
+      + (this.game.master_mode === "human" ? " · вы ведёте" : "");
+    // в режиме «вы ведёте» поле ввода — сцена мастера, а не действие героя
+    $("#action").placeholder = this.game.master_mode === "human"
+      ? "Что происходит? Опишите сцену — герой ответит…  (Enter — отправить)"
+      : "Что делает ваш герой?  (Enter — отправить, Shift+Enter — новая строка)";
     $("#dice-sec").hidden = mode === "novel";
     $("#auto-image").checked = this.autoImage;
     this.renderSheet();
@@ -2224,6 +2233,11 @@ const ui = {
     if (!action) { box.focus(); return; }
     if (this.game.mp && this.mp) { this.mpSubmitAction(action); return; }
     box.value = "";
+    // партию ведёт сам игрок: его слова — сцена мастера, ИИ отвечает героем
+    if (this.game.master_mode === "human") {
+      await this.runTurn(`/api/games/${this.game.id}/master-turn`, { scene: action }, action);
+      return;
+    }
     await this.runTurn(`/api/games/${this.game.id}/turn`, { action }, action);
   },
 
@@ -2236,13 +2250,14 @@ const ui = {
     if (userText !== undefined) {
       const el = document.createElement("div");
       el.className = "msg user";
-      el.innerHTML = `<div class="who"><span>Вы</span></div><div class="body"></div>`;
+      el.innerHTML = `<div class="who"><span>${this.game.master_mode === "human" ? "Мастер (вы)" : "Вы"}</span></div><div class="body"></div>`;
       $(".body", el).textContent = userText;
       chat.appendChild(el);
     }
+    const humanMaster = this.game.master_mode === "human";
     const bodyEl = document.createElement("div");
     bodyEl.className = "msg ai fresh";
-    bodyEl.innerHTML = `<div class="who"><span>Мастер</span></div><div class="body"></div>`;
+    bodyEl.innerHTML = `<div class="who"><span>${humanMaster ? "Герой" : "Мастер"}</span></div><div class="body"></div>`;
     const out = $(".body", bodyEl);
     const flavor = (phase) => {
       const opts = PHASE_FLAVOR[phase] || [];
@@ -2266,6 +2281,12 @@ const ui = {
       narrative = await this.consumeSSE(resp, (event, p) => {
         if (event === "phase" && !narrative) {
           out.innerHTML = `<span class="typing">${this.esc(flavor(p.phase))}</span>`;
+        } else if (event === "hero") {
+          // режим «вы ведёте»: реплика ИИ-героя приходит целиком (не стримом)
+          narrative = p.action;
+          out.textContent = "";
+          this.renderRich(out, p.action);
+          this.scrollChat();
         } else if (event === "token") {
           narrative += p.text;
           out.textContent = narrative;

@@ -24,7 +24,7 @@ from .config import APP_VERSION, config, save_config
 from .gm import (MODES, STAT_RU, build_system_prompt, chapter_title as gm_chapter_title,
                  companion_action, ai_player_action, decide_check, extract_state,
                  generate_character, generate_choices, generate_loot, match_lore,
-                 modifier, summarize_chunk, translate_scene)
+                 modifier, pc_reply, summarize_chunk, translate_scene)
 from .llm import (LLMError, attribution_headers, estimate_tokens, llm, provider_chain,
                   set_image_provider, set_text_provider)
 from .templates import TEMPLATES, template_by_id
@@ -40,6 +40,7 @@ class NewGameReq(BaseModel):
     mode: str = ""              # classic | novel | hardcore; пусто — режим шаблона или classic
     length: str = "normal"      # short | normal | long
     template_id: str = ""       # готовый мир из библиотеки шаблонов
+    master: str = "ai"          # ai | human — кто ведёт партию (human: ИИ играет героя)
 
 
 class SheetPatchReq(BaseModel):
@@ -614,6 +615,8 @@ async def create_game(req: NewGameReq) -> dict[str, Any]:
     mode = req.mode if req.mode in ("classic", "novel", "hardcore") else (
         template["mode"] if template else "classic")
     game = storage.new_game(req.title, req.setting_key, req.custom_desc, mode, req.length)
+    # кто ведёт: нейросеть (по умолчанию) или сам игрок — тогда ИИ отыгрывает героя
+    game["master_mode"] = "human" if req.master == "human" else "ai"
     if template:
         # готовый мир: сеттинг и лор из шаблона, название партии — по умолчанию имя мира
         game["setting"] = {"name": template["title"], "description": template["description"]}
@@ -789,6 +792,8 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
         raise HTTPException(404, "партия не найдена")
     if game.get("mp"):
         raise HTTPException(400, "это многопользовательская партия — ход идёт раундами через /mp/action")
+    if game.get("master_mode") == "human":
+        raise HTTPException(400, "вы ведёте эту партию — опишите сцену (мастер-ход)")
     if not game.get("character"):
         raise HTTPException(400, "сначала создайте персонажа")
     action = req.action.strip()
@@ -1627,6 +1632,83 @@ async def continue_turn(game_id: str) -> StreamingResponse:
             yield _sse("done", {"continued": True})
         except LLMError as exc:
             yield _sse("error", {"detail": str(exc)})
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+# ---------- Мастер-ход: партию ведёт человек, ИИ отыгрывает героя ----------
+class MasterTurnReq(BaseModel):
+    scene: str = ""
+
+
+@app.post("/api/games/{game_id}/master-turn")
+async def master_turn(game_id: str, req: MasterTurnReq) -> StreamingResponse:
+    """Ход игрока-мастера: сцена человека -> реакция ИИ-героя -> состояние.
+
+    Роли не меняются, переворачивается их смысл: сцена — user с who=Мастер,
+    реплика героя — assistant с who=имя героя (свайпы/регенерация работают).
+    """
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    if game.get("master_mode") != "human":
+        raise HTTPException(400, "эту партию ведёт нейросеть — обычный ход в поле действия")
+    if game.get("mp"):
+        raise HTTPException(400, "в мультиплеере мастер-ход пока недоступен")
+    if not game.get("character"):
+        raise HTTPException(400, "сначала создайте героя — им будет играть ИИ")
+    scene = req.scene.strip()
+    if not scene:
+        raise HTTPException(400, "пустая сцена")
+
+    async def stream() -> AsyncIterator[str]:
+        try:
+            yield _sse("phase", {"phase": "master"})
+            game["messages"].append({"role": "user", "content": scene[:4000],
+                                     "ts": _now(), "who": "Мастер"})
+            # герой отвечает на происходящее: свежая история целиком — он
+            # помнит контекст лучше, чем по четырём последним сообщениям
+            yield _sse("phase", {"phase": "hero"})
+            recent = "\n".join(f"{('Мастер' if x.get('who') == 'Мастер' else x.get('who') or 'Герой') if x.get('role') in ('user', 'assistant') else 'История'}: {x['content'][:400]}"
+                               for x in game["messages"][-12:])
+            action = await pc_reply(game["character"], recent)
+            if not action:
+                # модель промолчала: сцену оставляем, герой «замер» — можно перегенерировать
+                storage.save(game)
+                yield _sse("error", {"detail": "герой не ответил — попробуйте ещё раз или переформулируйте сцену"})
+                yield _sse("done", {"messages": len(game["messages"])})
+                return
+            hero_name = game["character"].get("name", "Герой")
+            game["messages"].append({"role": "assistant", "content": action,
+                                     "ts": _now(), "who": hero_name})
+            yield _sse("hero", {"name": hero_name, "action": action})
+
+            # состояние из сцены и действия героя (находки/урон/квесты)
+            yield _sse("phase", {"phase": "settle"})
+            state = await extract_state(scene + "\n" + action)
+            new_msg = game["messages"][-1]
+            new_msg["state_before"] = _state_snapshot(game)
+            died, leveled_to = _apply_state_changes(game, state)
+            new_npc_titles = _apply_npc_lore(game, state)
+            _apply_codex(game, state)
+            ctx = _ctx_usage(game)
+            _maybe_new_chapter(game, action)
+            storage.save(game)
+            if new_npc_titles and config.auto_npc_portraits:
+                _bg(_npc_portrait(game_id, new_npc_titles[0]))
+            yield _sse("state", _public_state(game, scene_en=state.get("scene_en", ""),
+                                              ctx=ctx, new_lore=new_npc_titles))
+            if leveled_to:
+                yield _sse("levelup", {"level": leveled_to})
+            if died:
+                yield _sse("death", {"name": hero_name})
+            for d in _check_achievements():
+                yield _sse("achievement", {"id": d["id"], "title": d["title"], "desc": d["desc"]})
+            yield _sse("done", {"messages": len(game["messages"])})
+        except LLMError as exc:
+            yield _sse("error", {"detail": str(exc)})
+        except Exception as exc:  # noqa: BLE001
+            yield _sse("error", {"detail": f"непредвиденная ошибка: {exc}"})
 
     return StreamingResponse(stream(), media_type="text/event-stream")
 

@@ -355,6 +355,32 @@ async def ai_player_action(recent: str, hero: dict[str, Any]) -> str:
         return ""
 
 
+# --- Режим «человек — мастер»: ИИ отвечает за героя на сцену игрока ---
+def pc_reply_messages(hero: dict[str, Any], recent: str) -> list[dict[str, str]]:
+    sheet = (f"Герой: {hero.get('name', '')}. Раса: {hero.get('race', '')}. "
+             f"Класс: {hero.get('class', '')}. "
+             f"Внешность: {hero.get('appearance', 'не описана')}. "
+             f"Характер: {hero.get('personality', 'не описан')}. "
+             f"Снаряжение и инвентарь: "
+             f"{', '.join([e.get('name', '') for e in (hero.get('equipment') or [])] + hero.get('inventory', [])) or '—'}")
+    parts = get_parts("pc_reply")
+    return [
+        {"role": "system", "content": parts["system"]},
+        {"role": "user", "content": render(parts["user"], hero_sheet=sheet,
+                                           recent=recent[-3000:])},
+    ]
+
+
+async def pc_reply(hero: dict[str, Any], recent: str) -> str:
+    """Ответ ИИ-героя на сцену человека-мастера. Сбой — пустая строка."""
+    try:
+        res = await llm.chat_json(pc_reply_messages(hero, recent),
+                                  temperature=0.85, max_tokens=250)
+        return str(res.get("action", "")).strip()[:600]
+    except Exception:
+        return ""
+
+
 async def companion_action(recent: str, companion: dict[str, Any]) -> str:
     """Что делает спутник в ответ на происходящее. Сбой модели — просто пустая строка."""
     try:
