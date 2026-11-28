@@ -25,7 +25,7 @@ jobs:
           node-version: "20"
       - name: Зависимости
         run: pip install -r requirements.txt
-      - name: Тесты (8 наборов, движок не нужен)
+      - name: Тесты (15 наборов, движок не нужен)
         run: python stack/run_tests.py
       - name: Архив ровно отслеживаемого дерева
         run: |

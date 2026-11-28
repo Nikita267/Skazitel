@@ -14,7 +14,7 @@ import httpx
 import random
 from typing import Any, AsyncIterator
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -357,6 +357,8 @@ async def api_stt(req: SttReq) -> dict[str, Any]:
     audio = req.audio or ""
     if audio[:5].lower() == "data:" and "," in audio:
         audio = audio.split(",", 1)[1]   # срезаем data:audio/wav;base64,
+    if len(audio) > 16_000_000:
+        raise HTTPException(413, "слишком большое аудио (лимит ~12 МБ бинарных данных)")
     try:
         raw = base64.b64decode(audio, validate=False)
     except Exception as exc:
@@ -450,8 +452,10 @@ async def _sync_engine_load() -> None:
     want_text, want_image = plan
     import time as _time
     async with _engine_reload_lock:
-        if _time.time() - _engine_reload_at["ts"] < 20.0:
-            return  # движок в середине другой перезагрузки — вторую он не переживёт
+        # окно больше горячего обмена: модели грузятся минутами, reload поверх
+        # ещё идущей загрузки убивает движок; пропуск доберёт фоновая сверка
+        if _time.time() - _engine_reload_at["ts"] < 120.0:
+            return "deferred"   # движок в середине другой перезагрузки — вторую он не переживёт
         if await _engine_busy():
             return  # не рвём идущую генерацию — фоновая сверка повторит
         _engine_reload_at["ts"] = _time.time()   # метка ДО отправки: второй отправитель не пройдёт
@@ -488,6 +492,7 @@ async def _sync_engine_load() -> None:
 
 _engine_reload_at: dict[str, float] = {"ts": 0.0}   # предохранитель от двойного применения
 _engine_reload_lock = asyncio.Lock()   # один reload_config в полёте: pick, kcpps и движок — общие
+_engine_models_pending: dict[str, Any] = {"sig": None}   # выбор, застрявший в pending (reload не доехал)
 
 
 @app.put("/api/engine/models")
@@ -519,6 +524,13 @@ async def engine_models(req: EngineModelsReq) -> dict[str, Any]:
         and (current.get("image") or None) == (new_pk.get("image") or None)
     if req.no_sd:
         same = same and not current.get("image")
+    # прошлый выбор застрял в pending (reload был пропущен из-за предохранителя,
+    # pick/kcpps уже переписаны) — повторное «Применить» обязано ДОЕХАТЬ до
+    # движка, а не отчитываться «уже загружены»
+    pending_sig = _engine_models_pending.get("sig")
+    if same and pending_sig is not None:
+        same = False
+        _engine_models_pending["sig"] = None
     if same:
         # модели те же, но стиль настроек мог разъехаться (например, после ручной
         # смены через консоль) — применяем выбор значит и примиряем стиль
@@ -554,14 +566,16 @@ async def engine_models(req: EngineModelsReq) -> dict[str, Any]:
         models_detect.save_pick({**new_pk, "unloaded": state})
         import time as _time
         now = _time.time()
-        if now - _engine_reload_at["ts"] < 20.0:
+        if now - _engine_reload_at["ts"] < 120.0:
             # лаунчер koboldcpp не переживает вторую перезагрузку посреди рестарта
-            # от первой (молча умирает) — быстрый повтор не отправляем в движок;
-            # выбор уже в pick/kcpps, и если рестарт ещё не прочитал файл —
-            # возьмёт его этой же загрузкой
-            return {"changed": True, "accepted": True, "reloading": True,
+            # от первой (молча умирает; модели грузятся минутами) — повтор не
+            # отправляем; выбор записан в pick/kcpps, помечаем pending, чтобы
+            # повторное «Применить» точно доставило его в движок
+            _engine_models_pending["sig"] = (new_pk.get("text"), new_pk.get("image") or None)
+            return {"changed": True, "accepted": True, "pending": True,
                     "text": new_pk["text"], "image": new_pk.get("image"),
                     "style": new_pk.get("style"), "unloaded": state or None}
+        _engine_models_pending["sig"] = None
         _engine_reload_at["ts"] = now   # метка ДО отправки: конкурент не пройдёт
         try:
             async with httpx.AsyncClient(timeout=15.0) as c:
@@ -834,6 +848,40 @@ async def delete_game(game_id: str) -> dict[str, bool]:
     return {"ok": True}
 
 
+def _int(value: Any, default: int = 0) -> int:
+    """Терпимое приведение модельных значений к int: «−4» (типографский минус),
+    «25.0» (float из JSON), строки с пробелами, None — не роняют ход после
+    готового нарратива и не обнуляют урон/опыт."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    try:
+        s = str(value).strip()
+        for dash in ("−", "–", "—"):
+            s = s.replace(dash, "-")
+        return int(float(s))
+    except (TypeError, ValueError):
+        return default
+
+
+def _norm_hero_sheet(char: dict[str, Any]) -> dict[str, Any]:
+    """Клэмп ручного листа героя: статы/здоровье/золото приводятся к числам.
+
+    Золото раньше проходило как есть (строка рендерилась в DOM) — теперь
+    клэмпится на входе, как остальные числовые поля."""
+    from .gm import STAT_KEYS
+    stats = {k: min(18, max(6, int(char.get("stats", {}).get(k, 10)))) for k in STAT_KEYS}
+    max_hp = max(10, min(40, int(char.get("max_hp", 15 + stats["con"]))))
+    try:
+        gold = max(0, min(99999, int(char.get("gold", 10))))
+    except (TypeError, ValueError):
+        gold = 10
+    return {**char, "stats": stats, "max_hp": max_hp, "hp": max_hp, "gold": gold}
+
+
 @app.post("/api/games/{game_id}/character")
 async def set_character(game_id: str, req: CharacterReq) -> dict[str, Any]:
     game = storage.load(game_id)
@@ -841,11 +889,7 @@ async def set_character(game_id: str, req: CharacterReq) -> dict[str, Any]:
         raise HTTPException(404, "партия не найдена")
     if req.character:
         try:
-            from .gm import STAT_KEYS
-            char = req.character
-            stats = {k: min(18, max(6, int(char.get("stats", {}).get(k, 10)))) for k in STAT_KEYS}
-            max_hp = max(10, min(40, int(char.get("max_hp", 15 + stats["con"]))))
-            char = {**char, "stats": stats, "max_hp": max_hp, "hp": max_hp}
+            char = _norm_hero_sheet(req.character)
         except (TypeError, ValueError, AttributeError):
             raise HTTPException(400, "некорректный лист героя: характеристики должны быть числами")
     else:
@@ -872,6 +916,7 @@ async def maybe_summarize(game: dict[str, Any]) -> None:
     if len(fresh) <= CHRONICLE_TRIGGER:
         return
     to_archive = fresh[:-CHRONICLE_KEEP]
+
     def _who(m: dict) -> str:
         if m["role"] == "user":
             return "Герой"
@@ -880,9 +925,13 @@ async def maybe_summarize(game: dict[str, Any]) -> None:
         if m["role"] == "companion":
             return m.get("name") or "Спутник"
         return "Кости"
+
     chunk = "\n".join(f"{_who(m)}: {m['content'][:400]}" for m in to_archive)[:6000]
-    game["chronicle"] = await summarize_chunk(game.get("chronicle", ""), chunk,
-                                              game.get("memory_prompt", ""))
+    new_chronicle = await summarize_chunk(game.get("chronicle", ""), chunk,
+                                          game.get("memory_prompt", ""))
+    if not new_chronicle:
+        return   # летописец сбойнул: не архивируем — иначе события выпадут из памяти мастера
+    game["chronicle"] = new_chronicle
     for m in to_archive:
         m["archived"] = True
 
@@ -932,6 +981,21 @@ def _roll_d20(mod: int) -> dict[str, Any]:
     return {"die": d, "modifier": mod, "total": d + mod}
 
 
+def _merge_messages(fresh: dict[str, Any] | None, base_len: int,
+                    game_msgs: list[dict[str, Any]], old_swipes: list[str] | None = None) -> list[dict[str, Any]]:
+    """Срез влива сообщений: правки игрока ниже границы генерации побеждают,
+    сообщения самой генерации сохраняются. В swipe-режиме не даём вытолкнутому
+    ответу вернуться, даже если диск за время генерации укоротили удалением
+    (тогда старый ответ съезжает на границу среза)."""
+    fm = ((fresh or {}).get("messages") or [])[:base_len]
+    if old_swipes is not None and fm:
+        last = fm[-1]
+        if last.get("content") in old_swipes or (last.get("swipes") or None) == (old_swipes or None):
+            fm = fm[:-1]
+            return fm + game_msgs[base_len - 1:]
+    return fm + game_msgs[base_len:]
+
+
 @app.post("/api/games/{game_id}/turn")
 async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> StreamingResponse:
     game = storage.load(game_id)
@@ -943,7 +1007,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
         raise HTTPException(400, "вы ведёте эту партию — опишите сцену (мастер-ход)")
     if not game.get("character"):
         raise HTTPException(400, "сначала создайте персонажа")
-    action = req.action.strip()
+    action = req.action.strip()[:1000]
     if not action and not _swipe_mode:
         raise HTTPException(400, "пустое действие")
     base_len = len(game["messages"])  # для влива правок, сделанных во время генерации
@@ -962,6 +1026,10 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                 old = game["messages"].pop()
                 _rollback_state(game, old)
                 old_swipes = old.get("swipes") or [old["content"]]
+                # срез влива считаем ПОСЛЕ выталкивания: иначе свежий сейв вернёт
+                # заменённый ответ в историю, и дубликаты накопятся (по одному на свайп)
+                nonlocal base_len
+                base_len = len(game["messages"])
                 history = _history(game)
             else:
                 history = _history(game, action)
@@ -1037,15 +1105,18 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             fresh = storage.load(game_id)
             if fresh:
                 fchar = fresh.get("character") or {}
-                # в swipe-режиме equipment/pending_loot с диска НЕ вливаем:
-                # их уже откатил _rollback_state — иначе варианты фармили бы лут
-                merge_keys = ("inventory", "stat_points", "level", "max_hp")
+                # в swipe-режиме состояние с диска НЕ вливаем вовсе: его уже
+                # откатил _rollback_state — иначе варианты фармили бы уровень/
+                # инвентарь/лут/квесты отвергнутого ответа
+                merge_keys: tuple[str, ...] = ()
                 if old_swipes is None:
-                    merge_keys = merge_keys + ("equipment", "pending_loot")
+                    merge_keys = ("inventory", "stat_points", "level", "max_hp",
+                                  "equipment", "pending_loot")
                 for key in merge_keys:
                     if key in fchar:
                         game["character"][key] = fchar[key]
-                game["quests"] = fresh.get("quests") or game["quests"]
+                if old_swipes is None:
+                    game["quests"] = fresh.get("quests") or game["quests"]
                 if fresh.get("authors_note") is not None:
                     game["authors_note"] = fresh["authors_note"]
                 for key in ("companion", "favorite", "status"):
@@ -1060,7 +1131,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                     known = {str(e.get("title", "")).lower() for e in fresh["lore"] if isinstance(e, dict)}
                     game["lore"] = list(fresh["lore"]) + [e for e in game.get("lore", [])
                                                          if str(e.get("title", "")).lower() not in known]
-                game["messages"] = (fresh.get("messages") or [])[:base_len] + game["messages"][base_len:]
+                game["messages"] = _merge_messages(fresh, base_len, game["messages"], old_swipes)
             game["messages"].append(new_msg)
             # снапшот состояния ДО применения — для отката свайпами/перегенерацией
             new_msg["state_before"] = _state_snapshot(game)
@@ -1080,6 +1151,20 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             if mode == "novel":
                 choices = await generate_choices(narrative, mode, game["setting"].get("name", ""))
             _maybe_new_chapter(game, narrative)
+            # settle тоже долгий: правки/откаты сообщений за это окно вливаем
+            # последним шагом (квесты/лист не трогаем — их только что переписал settle)
+            fresh2 = storage.load(game_id)
+            if fresh2:
+                game["messages"] = _merge_messages(fresh2, base_len, game["messages"], old_swipes)
+                if fresh2.get("authors_note") is not None:
+                    game["authors_note"] = fresh2["authors_note"]
+                for key in ("companion", "taboos", "memory_prompt", "chapter_size"):
+                    if key in fresh2:
+                        game[key] = fresh2[key]
+                if isinstance(fresh2.get("lore"), list):
+                    known = {str(e.get("title", "")).lower() for e in fresh2["lore"] if isinstance(e, dict)}
+                    game["lore"] = list(fresh2["lore"]) + [e for e in game.get("lore", [])
+                                                         if str(e.get("title", "")).lower() not in known]
             storage.save(game)
             # авто-портрет нового НПС (в фоне, без блокировки ответа)
             if new_npc_titles and config.auto_npc_portraits:
@@ -1092,7 +1177,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                 yield _sse("choices", {"choices": choices})
             if died:
                 yield _sse("death", {"name": game["character"].get("name", "Герой")})
-            for d in _check_achievements():
+            for d in await _check_achievements():
                 yield _sse("achievement", {"id": d["id"], "title": d["title"], "desc": d["desc"]})
             yield _sse("done", {"messages": len(game["messages"])})
         except LLMError as exc:
@@ -1237,9 +1322,9 @@ def _apply_state_changes(game: dict[str, Any], state: dict[str, Any]) -> tuple[b
     char = game["character"]
     died, leveled_to = False, 0
     if mode != "novel":
-        char["hp"] = max(0, min(char["max_hp"], char["hp"] + int(state.get("hp_change", 0))))
+        char["hp"] = max(0, min(char["max_hp"], char["hp"] + _int(state.get("hp_change", 0))))
         died = char["hp"] <= 0  # смерть фиксируем ДО хила уровня
-        game["xp"] = game.get("xp", 0) + int(state.get("xp_award", 0))
+        game["xp"] = game.get("xp", 0) + _int(state.get("xp_award", 0))
         # прокачка: новый уровень даёт +3 к пределу HP и очко характеристики
         new_level = _level_for_xp(game["xp"])
         old_level = int(char.get("level") or 1)
@@ -1251,7 +1336,7 @@ def _apply_state_changes(game: dict[str, Any], state: dict[str, Any]) -> tuple[b
                 char["hp"] = min(char["max_hp"], int(char["hp"]) + 3 * gained)
             char["stat_points"] = int(char.get("stat_points") or 0) + gained
             leveled_to = new_level
-    char["gold"] = max(0, char["gold"] + int(state.get("gold_change", 0)))
+    char["gold"] = max(0, char["gold"] + _int(state.get("gold_change", 0)))
     inv = char.get("inventory", [])
     for raw in state.get("inventory_remove", []):
         item = str(raw).strip()[:60]
@@ -1444,9 +1529,15 @@ async def image(game_id: str, req: ImageReq) -> dict[str, Any]:
         meta = await images.generate(game_id, prompt_en, req.mode)
     except images.ImageGenError as exc:
         raise HTTPException(502, str(exc))  # сводка «ни одна ветка не нарисовала — …»
-    game["images"].append(meta)
-    storage.save(game)
-    return {**meta, "achievements": _achv_public(_check_achievements())}
+    # рисунок готовился минуты: перечитываем сейв и дописываем ТОЛЬКО картинку —
+    # параллельные ходы/правки, случившиеся за это время, не затираем (правило #11);
+    # партию за это время удалили — не воскрешаем её фантомной записью
+    fresh = storage.load(game_id)
+    if fresh is None:
+        return {**meta, "deleted": True}
+    fresh.setdefault("images", []).append(meta)
+    storage.save(fresh)
+    return {**meta, "achievements": _achv_public(await _check_achievements())}
 
 
 @app.get("/api/games/{game_id}/images")
@@ -1542,7 +1633,7 @@ async def patch_character(game_id: str, req: SheetPatchReq) -> dict[str, Any]:
     for item in req.inventory_remove:
         if item in char.get("inventory", []):
             char["inventory"].remove(item)
-    for item in req.inventory_add:
+    for item in [str(i).strip()[:60] for i in req.inventory_add if str(i).strip()][:30]:
         if item not in char.get("inventory", []):
             char["inventory"].append(item)
     storage.save(game)
@@ -1650,7 +1741,7 @@ async def export_story_html(game_id: str, theme: str = "light") -> Response:
         "</head><body>",
         f"<h1>{html_esc.escape(game['title'])}</h1>",
         f"<p class='meta'>Сеттинг: {html_esc.escape((game.get('setting') or {}).get('name', ''))} · "
-        f"{MODES.get(game.get('mode', 'classic'), {}).get('name', '')} · {game.get('updated_at', '')}</p>",
+        f"{MODES.get(game.get('mode', 'classic'), {}).get('name', '')} · {html_esc.escape(str(game.get('updated_at', '')))}</p>",
         f"<p><b>Герой:</b> {html_esc.escape(str(char.get('name', '')))}, "
         f"{html_esc.escape(str(char.get('race', '')))} {html_esc.escape(str(char.get('class', '')))}</p><hr>",
     ]
@@ -1671,11 +1762,20 @@ async def export_story_html(game_id: str, theme: str = "light") -> Response:
     imgs = game.get("images") or []
     if imgs:
         parts.append("<hr><h2>Иллюстрации</h2><div class='gal'>")
+        # кап на суммарный размер вшитых картинок: книга длинной партии не
+        # раздувает память сервера и сам файл до сотен мегабайт
+        budget = 150 * 1024 * 1024
         for im in imgs:
             f = config.saves_dir / game_id / "images" / (im.get("file") or "")
             if not f.is_file():
                 continue
-            b64 = base64.b64encode(f.read_bytes()).decode()
+            raw = f.read_bytes()
+            if len(raw) > budget:
+                parts.append(f"<p class='meta'>(остальные иллюстрации не вшиты: "
+                             f"книга превысила бы разумный размер)</p>")
+                break
+            budget -= len(raw)
+            b64 = base64.b64encode(raw).decode()
             title = html_esc.escape((im.get("prompt") or "")[:200])
             parts.append(f"<img src='data:image/png;base64,{b64}' alt='{title}' title='{title}'>")
         parts.append("</div>")
@@ -1751,6 +1851,7 @@ async def continue_turn(game_id: str) -> StreamingResponse:
 
     async def stream() -> AsyncIterator[str]:
         try:
+            base_len = len(game["messages"])  # для влива правок, сделанных во время продолжения
             await maybe_summarize(game)
             history = _history(game)  # заканчивается сообщением мастера
             parts: list[str] = []
@@ -1760,13 +1861,38 @@ async def continue_turn(game_id: str) -> StreamingResponse:
                 yield _sse("token", {"text": chunk})
             continuation = "".join(parts).strip()
             if continuation:
+                # ПЕРЕД мутациями вливаем правки игрока, сделанные за время стрима:
+                # продолжение дописывается в СВЕЖУЮ версию последней реплики (срез
+                # сообщений из /turn здесь неприменим — новое сообщение не создаётся,
+                # а срез по base_len затирал бы только что дописанный текст)
+                fresh = storage.load(game_id)
+                if fresh:
+                    fchar = fresh.get("character") or {}
+                    for key in ("inventory", "stat_points", "level", "max_hp", "equipment", "pending_loot"):
+                        if key in fchar:
+                            game["character"][key] = fchar[key]
+                    game["quests"] = fresh.get("quests") or game["quests"]
+                    if fresh.get("authors_note") is not None:
+                        game["authors_note"] = fresh["authors_note"]
+                    for key in ("companion", "favorite", "status", "taboos", "memory_prompt", "chapter_size"):
+                        if key in fresh:
+                            game[key] = fresh[key]
+                    if isinstance(fresh.get("lore"), list):
+                        known = {str(e.get("title", "")).lower() for e in fresh["lore"] if isinstance(e, dict)}
+                        game["lore"] = list(fresh["lore"]) + [e for e in game.get("lore", [])
+                                                             if str(e.get("title", "")).lower() not in known]
+                    fmsgs = fresh.get("messages") or []
+                    if fmsgs and fmsgs[-1].get("role") == "assistant":
+                        # правки игрока выше + его же правка последней реплики — к ней и допишем
+                        game["messages"] = fmsgs
+                    # последнюю реплику удалили/заменили за время стрима: остаёмся на своей
                 last = game["messages"][-1]
                 last["content"] = (last["content"].rstrip() + "\n\n" + continuation)
                 state = await extract_state(continuation)
                 char = game["character"]
                 if game.get("mode", "classic") != "novel":
-                    char["hp"] = max(0, min(char["max_hp"], char["hp"] + int(state.get("hp_change", 0))))
-                char["gold"] = max(0, char["gold"] + int(state.get("gold_change", 0)))
+                    char["hp"] = max(0, min(char["max_hp"], char["hp"] + _int(state.get("hp_change", 0))))
+                char["gold"] = max(0, char["gold"] + _int(state.get("gold_change", 0)))
                 # находки продолжения — туда же, куда обычного хода: в pending
                 pending = char.setdefault("pending_loot", [])
                 for item in state.get("inventory_add", []):
@@ -1774,23 +1900,35 @@ async def continue_turn(game_id: str) -> StreamingResponse:
                     if s and s not in char.get("inventory", []) and s not in pending \
                             and len(pending) < 10:
                         pending.append(s)
+                died = False
                 if game.get("mode", "classic") != "novel":
                     # продолжение тоже приносит опыт и может поднять уровень
-                    game["xp"] = game.get("xp", 0) + int(state.get("xp_award", 0))
+                    game["xp"] = game.get("xp", 0) + _int(state.get("xp_award", 0))
                     new_level = _level_for_xp(game["xp"])
                     old_level = int(char.get("level") or 1)
+                    died = char["hp"] <= 0     # смерть фиксируем ДО хила уровня
                     if new_level > old_level:
                         gained = new_level - old_level
                         char["level"] = new_level
                         char["max_hp"] = min(60, int(char["max_hp"]) + 3 * gained)
-                        char["hp"] = min(char["max_hp"], int(char["hp"]) + 3 * gained)
+                        if not died:            # мёртвого хил уровня не поднимает (как в ходе)
+                            char["hp"] = min(char["max_hp"], int(char["hp"]) + 3 * gained)
                         char["stat_points"] = int(char.get("stat_points") or 0) + gained
                         yield _sse("levelup", {"level": new_level})
-            storage.save(game)
-            yield _sse("state", _public_state(game))
+                storage.save(game)
+                yield _sse("state", _public_state(game))
+                if died:
+                    yield _sse("death", {"name": char.get("name", "Герой")})
+            else:
+                storage.save(game)
+                yield _sse("state", _public_state(game))
             yield _sse("done", {"continued": True})
         except LLMError as exc:
             yield _sse("error", {"detail": str(exc)})
+        except Exception as exc:   # после заголовков HTTP ошибку отдаём только событием
+            yield _sse("error", {"detail": f"сбой продолжения: {exc}"})
+        except Exception as exc:   # после заголовков HTTP ошибку отдаём только событием
+            yield _sse("error", {"detail": f"сбой продолжения: {exc}"})
 
     return StreamingResponse(stream(), media_type="text/event-stream")
 
@@ -1835,15 +1973,18 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
 
     def _merge_fresh(g: dict[str, Any]) -> None:
         """Влить прямые правки игрока (находки/квесты/заметка/лор), сделанные,
-        пока герой думал — ход их не затирает (паттерн одиночного /turn)."""
+        пока герой думал — ход их не затирает (паттерн одиночного /turn).
+        В swipe-режиме состояние с диска не вливаем: его откатил _rollback_state,
+        иначе регенерации реплики фармили бы находки/снаряжение/квесты."""
         fresh = storage.load(game_id)
         if not fresh:
             return
-        fchar = fresh.get("character") or {}
-        for key in ("inventory", "stat_points", "level", "max_hp", "equipment", "pending_loot"):
-            if key in fchar:
-                g["character"][key] = fchar[key]
-        g["quests"] = fresh.get("quests") or g["quests"]
+        if not _swipe_mode:
+            fchar = fresh.get("character") or {}
+            for key in ("inventory", "stat_points", "level", "max_hp", "equipment", "pending_loot"):
+                if key in fchar:
+                    g["character"][key] = fchar[key]
+            g["quests"] = fresh.get("quests") or g["quests"]
         if fresh.get("authors_note") is not None:
             g["authors_note"] = fresh["authors_note"]
         for key in ("companion", "favorite", "status"):
@@ -1856,7 +1997,7 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
             known = {str(e.get("title", "")).lower() for e in fresh["lore"] if isinstance(e, dict)}
             g["lore"] = list(fresh["lore"]) + [e for e in g.get("lore", [])
                                                if str(e.get("title", "")).lower() not in known]
-        g["messages"] = (fresh.get("messages") or [])[:base_len] + g["messages"][base_len:]
+        g["messages"] = _merge_messages(fresh, base_len, g["messages"], old_swipes)
 
     async def stream() -> AsyncIterator[str]:
         try:
@@ -1925,7 +2066,7 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
                 yield _sse("levelup", {"level": leveled_to})
             if died:
                 yield _sse("death", {"name": hero_name})
-            for d in _check_achievements():
+            for d in await _check_achievements():
                 yield _sse("achievement", {"id": d["id"], "title": d["title"], "desc": d["desc"]})
             yield _sse("done", {"messages": len(game["messages"])})
         except LLMError as exc:
@@ -1949,7 +2090,7 @@ async def edit_message(game_id: str, idx: int, req: MsgPatchReq) -> dict[str, An
     if not game:
         raise HTTPException(404, "партия не найдена")
     m = _get_msg(game, idx)
-    new_content = req.content.strip()
+    new_content = req.content.strip()[:20000]
     if not new_content:
         raise HTTPException(400, "сообщение не может быть пустым")
     if new_content != m["content"]:
@@ -1966,6 +2107,14 @@ async def delete_message(game_id: str, idx: int) -> dict[str, bool]:
         raise HTTPException(404, "партия не найдена")
     _get_msg(game, idx)
     game["messages"].pop(idx)
+    # границы глав и томов ссылаются на индексы сообщений — сдвигаем вместе с
+    # историей, иначе глава начнёт считать мастер-реплики с чужого места
+    for ch in game.get("chapters") or []:
+        if ch.get("start", 0) > idx:
+            ch["start"] = ch["start"] - 1
+    for vol in game.get("volumes") or []:
+        rng = vol.get("turns") or [0, 0]
+        vol["turns"] = [max(0, t - 1) if t > idx else t for t in rng[:2]]
     storage.save(game)
     return {"ok": True}
 
@@ -2058,8 +2207,11 @@ async def create_volume(game_id: str) -> dict[str, Any]:
     from_idx = len(game["messages"]) - len(fresh)
     to_archive = fresh[:-CHRONICLE_KEEP]
     chunk = "\n".join(f"{_who(m)}: {m['content'][:400]}" for m in to_archive)[:6000]
-    game["chronicle"] = await summarize_chunk(game.get("chronicle", ""), chunk,
-                                              game.get("memory_prompt", ""))
+    new_chronicle = await summarize_chunk(game.get("chronicle", ""), chunk,
+                                          game.get("memory_prompt", ""))
+    if not new_chronicle:
+        raise HTTPException(502, "летописец не ответил — том не создан, сообщения не архивированы; попробуйте ещё раз")
+    game["chronicle"] = new_chronicle
     for m in to_archive:
         m["archived"] = True
     volume = {"id": _ch_id(), "ts": _now_ts(),
@@ -2080,6 +2232,11 @@ async def put_lore(game_id: str, req: LoreReq) -> list[dict[str, Any]]:
     for e in req.lore[:50]:
         title = str(e.get("title", "")).strip()[:80]
         extra = [str(k).strip() for k in e.get("keywords", []) if str(k).strip()][:8]
+        portrait = str(e.get("portrait") or "")[:200]
+        # портрет — имя серверной картинки; строки с кавычками/разметкой не принимаем
+        # (значение попадает в src атрибута — инъекции отсекаются на входе)
+        if not _IMAGE_NAME_RE.fullmatch(portrait):
+            portrait = ""
         clean.append({
             "title": title,
             "keywords": _lore_keywords(title, extra),
@@ -2087,7 +2244,7 @@ async def put_lore(game_id: str, req: LoreReq) -> list[dict[str, Any]]:
             "enabled": bool(e.get("enabled", True)),
             "pinned": bool(e.get("pinned", False)),
             # портрет авто-НПС переживает правку лорбука (иначе картинки осиротеют)
-            "portrait": str(e.get("portrait") or "")[:200],
+            "portrait": portrait,
         })
     game["lore"] = [e for e in clean if e["title"] and e["content"]]
     storage.save(game)
@@ -2386,7 +2543,7 @@ async def put_finish(game_id: str, req: FinishReq) -> dict[str, Any]:
         raise HTTPException(404, "партия не найдена")
     game["status"] = "finished" if req.finished else "active"
     storage.save(game)
-    fresh = _check_achievements() if req.finished else []
+    fresh = await _check_achievements() if req.finished else []
     return {"status": game["status"], "achievements": _achv_public(fresh)}
 
 
@@ -2450,15 +2607,20 @@ def _achv_public(fresh: list[dict]) -> list[dict[str, str]]:
     return [{"id": d["id"], "title": d["title"], "desc": d["desc"]} for d in fresh]
 
 
-def _check_achievements() -> list[dict]:
-    """Пересчитать статистику по сейвам и открыть достигнутое. Возвращает новое."""
-    unlocked = storage.load_unlocked()
-    fresh = evaluate_achievements(storage.gather_stats(), unlocked)
-    if fresh:
-        for d in fresh:
-            unlocked[d["id"]] = _now()
-        storage.save_unlocked(unlocked)
-    return fresh
+async def _check_achievements() -> list[dict]:
+    """Пересчитать статистику по сейвам и открыть достигнутое. Возвращает новое.
+
+    gather_stats читает и парсит все сейвы (мегабайты у длинных партий) —
+    уводим из event loop, чтобы токены активных SSE-ходов не замирали."""
+    def _recalc() -> list[dict]:
+        unlocked = storage.load_unlocked()
+        fresh = evaluate_achievements(storage.gather_stats(), unlocked)
+        if fresh:
+            for d in fresh:
+                unlocked[d["id"]] = _now()
+            storage.save_unlocked(unlocked)
+        return fresh
+    return await asyncio.to_thread(_recalc)
 
 
 @app.get("/api/achievements")
@@ -2635,7 +2797,7 @@ async def mp_enable(game_id: str) -> dict[str, Any]:
 @app.get("/api/mp/join/{invite_token}")
 async def mp_join_info(invite_token: str) -> dict[str, Any]:
     """Карточка партии по ссылке-приглашению (до собственно входа)."""
-    game = storage.load_by_invite(invite_token)
+    game = await asyncio.to_thread(storage.load_by_invite, invite_token)
     if not game:
         raise HTTPException(404, "приглашение недействительно")
     mp = game["mp"]
@@ -2647,9 +2809,11 @@ async def mp_join_info(invite_token: str) -> dict[str, Any]:
 @app.post("/api/mp/join/{invite_token}")
 async def mp_join(invite_token: str, req: MpJoinReq) -> dict[str, Any]:
     """Занять место в партии по приглашению. Возвращает личные креды."""
-    game = storage.load_by_invite(invite_token)
+    game = await asyncio.to_thread(storage.load_by_invite, invite_token)
     if not game:
         raise HTTPException(404, "приглашение недействительно")
+    if game["id"] in _MP_RUNNING:
+        raise HTTPException(409, "раунд рассказывается — войдите через несколько секунд")
     mp = game["mp"]
     if len(mp.get("players", [])) >= MP_MAX_PLAYERS:
         raise HTTPException(409, "в партии нет свободных мест")
@@ -2671,16 +2835,14 @@ async def mp_character(game_id: str, req: MpCharacterReq) -> dict[str, Any]:
     mp = game.get("mp")
     if not mp:
         raise HTTPException(400, "это не многопользовательская партия")
+    if game_id in _MP_RUNNING:
+        raise HTTPException(409, "раунд рассказывается — герой сохранится, когда рассказ закончится; попробуйте через несколько секунд")
     player = _mp_player(mp, req.secret)
     if not player:
         raise HTTPException(403, "нет такого участника — проверьте приглашение")
     if req.character:
         try:
-            from .gm import STAT_KEYS
-            char = req.character
-            stats = {k: min(18, max(6, int(char.get("stats", {}).get(k, 10)))) for k in STAT_KEYS}
-            max_hp = max(10, min(40, int(char.get("max_hp", 15 + stats["con"]))))
-            char = {**char, "stats": stats, "max_hp": max_hp, "hp": max_hp}
+            char = _norm_hero_sheet(req.character)
         except (TypeError, ValueError, AttributeError):
             raise HTTPException(400, "некорректный лист героя: характеристики должны быть числами")
     else:
@@ -2696,8 +2858,9 @@ async def mp_character(game_id: str, req: MpCharacterReq) -> dict[str, Any]:
 
 
 @app.get("/api/games/{game_id}/mp/state")
-async def mp_state(game_id: str, secret: str) -> dict[str, Any]:
+async def mp_state(game_id: str, request: Request, secret: str = "") -> dict[str, Any]:
     """Состояние раунда для опроса (запасной путь, если SSE недоступен)."""
+    secret = request.headers.get("x-mp-secret") or secret   # заголовок не оседает в логах, в отличие от query
     game = storage.load(game_id)
     if not game:
         raise HTTPException(404, "партия не найдена")
@@ -2857,8 +3020,9 @@ async def mp_remove_ai(game_id: str, req: MpRemoveAiReq) -> dict[str, Any]:
 
 
 @app.get("/api/games/{game_id}/mp/events")
-async def mp_events(game_id: str, secret: str) -> StreamingResponse:
+async def mp_events(game_id: str, request: Request, secret: str = "") -> StreamingResponse:
     """Живой поток партии для всех участников: раунды, рассказ мастера, состав."""
+    secret = request.headers.get("x-mp-secret") or secret   # секрет в заголовке — не в access-логах
     game = storage.load(game_id)
     if not game:
         raise HTTPException(404, "партия не найдена")
@@ -3010,7 +3174,7 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
                     known = {str(e.get("title", "")).lower() for e in fresh["lore"] if isinstance(e, dict)}
                     game["lore"] = list(fresh["lore"]) + [e for e in game.get("lore", [])
                                                          if str(e.get("title", "")).lower() not in known]
-                game["messages"] = (fresh.get("messages") or [])[:base_len] + game["messages"][base_len:]
+                game["messages"] = _merge_messages(fresh, base_len, game["messages"])
             game["messages"].append(new_msg)
             new_msg["state_before"] = _state_snapshot(game)
 
@@ -3023,6 +3187,20 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
             choices = (await generate_choices(narrative, mode, game["setting"].get("name", ""))
                        if mode == "novel" else [])
             _maybe_new_chapter(game, narrative)
+            # settle раунда тоже долгий: правки/откаты сообщений и свежий состав
+            # за это окно вливаем последним шагом (квесты/лист не трогаем — их
+            # только что переписал settle)
+            fresh2 = storage.load(game_id)
+            if fresh2:
+                game["messages"] = _merge_messages(fresh2, base_len, game["messages"])
+                if fresh2.get("authors_note") is not None:
+                    game["authors_note"] = fresh2["authors_note"]
+                for key in ("companion", "taboos", "memory_prompt", "chapter_size"):
+                    if key in fresh2:
+                        game[key] = fresh2[key]
+                fmp = fresh2.get("mp") or {}
+                if fmp:
+                    mp["players"] = fmp.get("players", mp["players"])
             mp["pending"] = []
             mp["round"] = int(mp.get("round", 0)) + 1
             storage.save(game)
@@ -3036,7 +3214,7 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
                 _mp_publish(game_id, "choices", {"choices": choices})
             if died:
                 _mp_publish(game_id, "death", {"name": game["character"].get("name", "Герой")})
-            for d in _check_achievements():
+            for d in await _check_achievements():
                 _mp_publish(game_id, "achievement",
                             {"id": d["id"], "title": d["title"], "desc": d["desc"]})
             _mp_publish(game_id, "done", {"messages": len(game["messages"])})
@@ -3119,6 +3297,13 @@ async def _apply_provider(kind: str, provider: str, base_url: str, model: str,
         if not effective_base or not effective_model:
             what = "внешнего API" if provider == "external" else "смешанного режима (внешняя ветка)"
             raise HTTPException(400, f"для {what} нужны Base URL и модель")
+        # ключ из env не должен уезжать на новый адрес без явного повтора:
+        # иначе смена base_url «без ключа» молча шлёт старый ключ чужому хосту
+        prev_base = (prev["external_base_url"] if kind == "text" else prev["image_ext_base_url"]) or ""
+        if (not api_key and os.environ.get(key_env)
+                and effective_base and effective_base != prev_base.rstrip("/")):
+            raise HTTPException(400, "адрес внешнего API сменился, а ключ не введён: старый ключ "
+                                     "на новый адрес не отправляется — введите ключ заново")
         needs_external = True
 
     if size is not None:
@@ -3134,9 +3319,15 @@ async def _apply_provider(kind: str, provider: str, base_url: str, model: str,
         ext_health = await health("external")
         report["external"] = ext_health
         if not ext_health.get("ok"):
-            # откат: прежние значения конфига и ключа
+            # откат: прежние значения КОНКРЕТНОЙ ветки и ключа — параллельно
+            # применённые настройки другой ветки не затираем
+            own = ("llm_provider", "hybrid_text_primary", "external_base_url",
+                   "external_model", "external_kind") if kind == "text" else \
+                  ("image_provider", "hybrid_image_primary", "image_ext_base_url",
+                   "image_ext_model", "image_ext_size", "image_ext_kind")
             for key, value in prev.items():
-                setattr(config, key, value)
+                if key in own:
+                    setattr(config, key, value)
             if api_key:
                 if prev_key is None:
                     os.environ.pop(key_env, None)
@@ -3150,7 +3341,10 @@ async def _apply_provider(kind: str, provider: str, base_url: str, model: str,
     if report["applied"]:
         save_config(config)  # ключи в файл не попадают: их там просто нет
         try:
-            await _sync_engine_load()  # внешняя ветка -> лишние модели выгрузить, вернулись -> грузить
+            sync = await _sync_engine_load()  # внешняя ветка -> лишние модели выгрузить, вернулись -> грузить
+            if sync == "deferred":
+                report["engine"] = ("движок ещё догружает модели: сменой ветки займется "
+                                    "фоновая сверка в течение пары минут")
         except Exception:
             pass  # управление моделями движка — лучшее усилие, режим это не ломает
     return report
@@ -3306,7 +3500,7 @@ async def heroes_add(req: HeroReq) -> dict[str, Any]:
     if not req.character.get("name"):
         raise HTTPException(400, "у героя должно быть имя")
     hero = storage.save_hero(req.character)
-    return {**hero, "achievements": _achv_public(_check_achievements())}
+    return {**hero, "achievements": _achv_public(await _check_achievements())}
 
 
 @app.delete("/api/heroes/{hero_id}")

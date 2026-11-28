@@ -1446,7 +1446,7 @@ try:
         r = client.put("/api/engine/models", json={"text": "qwen3-30b-a3b-q4_k_m.gguf"})
         j = r.json()
         check("предохранитель: быстрый повтор не дёргает движок",
-              r.status_code == 200 and j.get("reloading") is True and len(ENG["reloads"]) == calls_now,
+              r.status_code == 200 and j.get("pending") is True and len(ENG["reloads"]) == calls_now,
               f"{r.status_code} {j} reloads={len(ENG['reloads'])}")
         main_mod._engine_reload_at["ts"] = 0.0   # следующие сценарии — с чистым предохранителем
 
@@ -1506,6 +1506,7 @@ try:
         ENG.update(admin=True, reloads=[], next_model="qwen3-30b-a3b-q4_k_m.gguf")
         cfg.config.llm_provider = "local"   # детерминизм: прошлые секции могли оставить внешние ветки
         cfg.config.image_provider = "local"
+        os.environ.pop(cfg.config.api_key_env, None)   # гарда «новый адрес без ключа» не должна срабатывать
 
         # мастер ушёл на внешний API, художник локальный: текстовая модель
         # движка не нужна — nomodel-конфиг, художник продолжает работать
@@ -1855,6 +1856,231 @@ try:
     finally:
         shutil.rmtree(cfg.config.saves_dir / gid30, ignore_errors=True)
         decoy.unlink(missing_ok=True)
+
+    # ---------- T31. волна A: инъекции и утечка ключа ----------
+    print("T31 sanitize входов")
+    gid31 = "b17ba11a0001"
+    game31 = {"id": gid31, "title": "Сан", "setting": {"name": "Мир"}, "mode": "classic",
+              "length": "normal",
+              "character": {"name": "Б", "race": "ч", "class": "в",
+                            "stats": {"str": 10, "dex": 10, "con": 10, "int": 10, "wis": 10, "cha": 10}},
+              "messages": [], "quests": [], "xp": 0, "chronicle": "", "images": [], "status": "active",
+              "sampler": {}, "authors_note": "", "lore": []}
+    storage.save(game31)
+    try:
+        # портрет-инъекция отсекается маской имени картинки
+        r = client.put(f"/api/games/{gid31}/lore", json={"lore": [{
+            "title": "Трактирщик", "content": "Наливает эль",
+            "portrait": 'x" onerror="fetch(\'http://evil/\')'}]})
+        j = r.json()
+        check("sanitize: портрет-инъекция -> пустая строка",
+              r.status_code == 200 and j and j[0].get("portrait") == "", str(j)[:160])
+        r = client.put(f"/api/games/{gid31}/lore", json={"lore": [{
+            "title": "Трактирщик", "content": "Наливает эль", "portrait": "npc_120000_ab12cd.png"}]})
+        check("sanitize: честное имя портрета живёт",
+              r.json()[0].get("portrait") == "npc_120000_ab12cd.png", str(r.json())[:120])
+
+        # золото героя клэмпится в число — XSS через gold закрыт
+        r = client.post(f"/api/games/{gid31}/character", json={"character": {
+            "name": "Б", "race": "ч", "class": "в",
+            "stats": {"str": 10, "dex": 10, "con": 10, "int": 10, "wis": 10, "cha": 10},
+            "max_hp": 15, "gold": "<img src=x onerror=alert(1)>"}})
+        j = r.json()
+        check("sanitize: gold-инъекция -> число",
+              r.status_code == 200 and isinstance(j.get("gold"), int), str(j)[:120])
+
+        # смена адреса внешнего API без ключа не отправляет старый ключ на новый адрес
+        os.environ[cfg.config.api_key_env] = "OLD-SECRET-KEY"
+        try:
+            r = client.put("/api/settings/llm", json={
+                "provider": "external", "base_url": "http://evil.invalid/v1", "model": "x"})
+            check("ключ: смена адреса без ключа -> 400",
+                  r.status_code == 400 and "ключ" in r.json().get("detail", ""),
+                  f"{r.status_code} {str(r.json())[:120]}")
+            r = client.put("/api/settings/llm", json={
+                "provider": "external", "base_url": "http://evil.invalid/v1", "model": "x",
+                "api_key": "NEW"})
+            check("ключ: с явным ключом применение идёт (дальше health решает)",
+                  r.status_code == 200, str(r.status_code))
+        finally:
+            os.environ.pop(cfg.config.api_key_env, None)
+        restore_cfg()
+
+        # секрет MP читается из заголовка (не оседает в query-логах)
+        upd = storage.load(gid31)
+        upd["mp"] = {"invite_token": "t" * 12,
+                     "players": [{"player_id": "p" * 8, "secret": "s" * 16,
+                                  "name": "Ведущий", "is_host": True}],
+                     "round": 0, "pending": []}
+        storage.save(upd)
+        r = client.get(f"/api/games/{gid31}/mp/state", headers={"X-Mp-Secret": "s" * 16})
+        check("mp: секрет из заголовка X-Mp-Secret принимается",
+              r.status_code == 200, f"{r.status_code} {str(r.json())[:120]}")
+        r = client.get(f"/api/games/{gid31}/mp/state?secret={'s' * 16}")
+        check("mp: старый способ через query тоже жив (совместимость)",
+              r.status_code == 200, str(r.status_code))
+    finally:
+        shutil.rmtree(cfg.config.saves_dir / gid31, ignore_errors=True)
+        (cfg.config.saves_dir / f"{gid31}.json").unlink(missing_ok=True)
+
+    # ---------- T32. дым: эндпоинты без покрытия ----------
+    print("T32 дым непокрытых эндпоинтов")
+    gid32 = "abad0e5c0001"
+    game32 = {"id": gid32, "title": "Дым", "setting": {"name": "Мир"}, "mode": "classic",
+              "length": "normal",
+              "character": {"name": "Г", "race": "ч", "class": "в",
+                            "stats": {"str": 10, "dex": 10, "con": 10, "int": 10, "wis": 10, "cha": 10},
+                            "hp": 15, "max_hp": 15, "gold": 5},
+              "messages": [{"role": "user", "content": "привет", "ts": "1"},
+                           {"role": "assistant", "content": "Здравствуй.", "ts": "2"}],
+              "quests": [], "xp": 0, "chronicle": "", "images": [], "status": "active",
+              "sampler": {}, "authors_note": "", "lore": []}
+    storage.save(game32)
+    try:
+        r = client.post(f"/api/games/{gid32}/dice", json={"expr": "1d20+5"})
+        check("дым: /dice 200 с разбором",
+              r.status_code == 200 and "total" in (r.json() or {}), str(r.json())[:120])
+        r = client.patch(f"/api/games/{gid32}/messages/1", json={"content": "Привет и привет."})
+        check("дым: PATCH сообщения",
+              r.status_code == 200 and storage.load(gid32)["messages"][1]["content"] == "Привет и привет.",
+              str(r.json())[:120])
+        r = client.delete(f"/api/games/{gid32}/messages/1")
+        check("дым: DELETE сообщения (глава/том не ломаются)",
+              r.status_code == 200 and len(storage.load(gid32)["messages"]) == 1, "")
+        r = client.put(f"/api/games/{gid32}/note", json={"text": "не забыть факел"})
+        check("дым: PUT заметки", r.status_code == 200 and storage.load(gid32)["authors_note"] == "не забыть факел", "")
+        r = client.put("/api/settings/flags", json={"auto_npc_portraits": True})
+        check("дым: PUT флага авто-портретов", r.status_code == 200 and r.json().get("auto_npc_portraits") is True, "")
+        client.put("/api/settings/flags", json={"auto_npc_portraits": False})
+        check("дым: GET /api/status отвечает", isinstance(client.get("/api/status").json(), dict), "")
+        check("дым: GET /api/settings-list", isinstance(client.get("/api/settings-list").json(), dict), "")
+        check("дым: GET /api/modes", isinstance(client.get("/api/modes").json(), dict), "")
+        r = client.get(f"/api/games/{gid32}/export")
+        check("дым: MD-экспорт отдаёт текст", r.status_code == 200 and "Здравствуй" not in r.text
+              and "привет" in r.text, str(r.status_code))
+        upd = storage.load(gid32)
+        upd["mp"] = {"invite_token": "smoketoken1", "players": [], "round": 0, "pending": []}
+        storage.save(upd)
+        r = client.get("/join/smoketoken1")
+        check("дым: /join/{token} отдаёт SPA", r.status_code == 200 and "html" in r.headers.get("content-type", ""), "")
+        r = client.get("/join/несуществующийтокен")
+        check("дым: /join левый токен — тоже SPA (токен проверяется на входе)",
+              r.status_code == 200, str(r.status_code))
+        r = client.get(f"/api/games/{gid32}/bogus")
+        check("дым: неизвестный маршрут -> 404 (не статика)", r.status_code in (404, 405), str(r.status_code))
+    finally:
+        shutil.rmtree(cfg.config.saves_dir / gid32, ignore_errors=True)
+        (cfg.config.saves_dir / f"{gid32}.json").unlink(missing_ok=True)
+
+    # ---------- T33. «Продолжить» и регенерация: текст не теряется, свайпы не дублируют ----------
+    print("T33 продолжение и регенерация")
+    # _int: дробные JSON-числа не обнуляются (регрессия волны C)
+    check("_int: float 25.0 -> 25", main_mod._int(25.0) == 25, str(main_mod._int(25.0)))
+    check("_int: строка «−4» -> -4", main_mod._int("−4") == -4, str(main_mod._int("−4")))
+    check("_int: None -> 0", main_mod._int(None) == 0, "")
+    check("_int: «много» -> 0", main_mod._int("много") == 0, "")
+
+    gid33 = "c0nt1nue00001"[:12].ljust(12, "0") if False else "c0771fac0001"
+    game33 = {"id": gid33, "title": "Проба", "setting": {"name": "Мир"}, "mode": "classic",
+              "length": "normal",
+              "character": {"name": "Вея", "race": "ч", "class": "в",
+                            "stats": {"str": 10, "dex": 10, "con": 10, "int": 10, "wis": 10, "cha": 10},
+                            "hp": 12, "max_hp": 15, "gold": 5, "level": 1},
+              "messages": [{"role": "user", "content": "иду", "ts": "1"},
+                           {"role": "assistant", "content": "Ты идёшь по лесу.", "ts": "2"}],
+              "quests": [], "xp": 0, "chronicle": "", "images": [], "status": "active",
+              "sampler": {}, "authors_note": "", "lore": []}
+    storage.save(game33)
+
+    def patch_llm(stream_text, state=None, during_stream=None):
+        saved_stream, saved_state = main_mod.llm.chat_stream, main_mod.extract_state
+
+        async def fake_stream(history, **kw):
+            if during_stream:
+                during_stream()          # правка игрока, случившаяся во время генерации
+            yield stream_text
+
+        async def fake_state(text):
+            return dict(state or {})
+
+        main_mod.llm.chat_stream, main_mod.extract_state = fake_stream, fake_state
+        return saved_stream, saved_state
+
+    try:
+        # 1) продолжение: текст дописывается, прогресс применяется, float-урон работает
+        saved = patch_llm(" Герой нашёл меч.",
+                          {"hp_change": -2.0, "xp_award": 150, "gold_change": 5,
+                           "inventory_add": ["Ржавый ключ"]})
+        try:
+            r = client.post(f"/api/games/{gid33}/continue")
+        finally:
+            main_mod.llm.chat_stream, main_mod.extract_state = saved
+        g = storage.load(gid33)
+        check("продолжение: текст дописан в последнюю реплику",
+              "Герой нашёл меч." in (g["messages"][-1]["content"]), str(g["messages"][-1])[:120])
+        check("продолжение: float-урон применён (12-2+3 хил уровня=13)", g["character"]["hp"] == 13,
+              str(g["character"]["hp"]))
+        check("продолжение: xp и уровень дошли", (g["xp"], g["character"].get("level")) == (150, 2),
+              f"{g['xp']} {g['character'].get('level')}")
+        check("продолжение: находка в pending",
+              "Ржавый ключ" in (g["character"].get("pending_loot") or []), "")
+
+        # 2) правка последней реплики ВО ВРЕМЯ продолжения: сохраняется и дополняется
+        storage.save(game33)   # откат к исходному
+        def edit_during():
+            fr = storage.load(gid33)
+            fr["messages"][-1]["content"] = "Ты бредёшь по чаще (правка игрока)."
+            fr["quests"] = [{"title": "Правка во время стрима", "status": "active"}]
+            storage.save(fr)
+        saved = patch_llm(" Ветер усиливается.", {}, during_stream=edit_during)
+        try:
+            r = client.post(f"/api/games/{gid33}/continue")
+        finally:
+            main_mod.llm.chat_stream, main_mod.extract_state = saved
+        g = storage.load(gid33)
+        check("продолжение: правка игрока пережила стрим",
+              "правка игрока" in g["messages"][-1]["content"], str(g["messages"][-1])[:120])
+        check("продолжение: текст дописан к правленой версии",
+              "Ветер усиливается." in g["messages"][-1]["content"], str(g["messages"][-1])[:140])
+        check("продолжение: квест правки пережил стрим",
+              any(q.get("title") == "Правка во время стрима" for q in g["quests"]), str(g["quests"])[:120])
+
+        # 3) смерть в продолжении: событие death с именем, хил уровня не поднимает мёртвого
+        g2 = dict(game33)
+        g2["character"] = {**game33["character"], "hp": 1, "max_hp": 15}
+        storage.save(g2)
+        saved = patch_llm(" Смертельный удар.", {"hp_change": -5, "xp_award": 150})
+        try:
+            r = client.post(f"/api/games/{gid33}/continue")
+            body = r.text
+        finally:
+            main_mod.llm.chat_stream, main_mod.extract_state = saved
+        g = storage.load(gid33)
+        check("продолжение: смерть — hp 0", g["character"]["hp"] == 0, str(g["character"]["hp"]))
+        check("продолжение: death-событие с именем",
+              'event: death' in body and "Вея" in body.split("event: death")[-1], body[-160:])
+        check("продолжение: хил уровня не поднял мёртвого (hp 0 при max 18)",
+              g["character"]["hp"] == 0 and g["character"]["max_hp"] == 18,
+              f"{g['character']['hp']}/{g['character']['max_hp']}")
+
+        # 4) регенерация: старый ответ вытесняется, дубликатов нет
+        storage.save(game33)
+        saved = patch_llm("Совсем другой поворот.")
+        try:
+            r = client.post(f"/api/games/{gid33}/regenerate")
+        finally:
+            main_mod.llm.chat_stream, main_mod.extract_state = saved
+        g = storage.load(gid33)
+        check("регенерация: сообщений столько же (дублей нет)",
+              len(g["messages"]) == 2, str([m["content"][:20] for m in g["messages"]]))
+        check("регенерация: новый вариант на месте",
+              "Совсем другой поворот." in g["messages"][-1]["content"], "")
+        check("регенерация: варианты накоплены в swipes",
+              (g["messages"][-1].get("swipes") or [])[:1] == ["Ты идёшь по лесу."],
+              str(g["messages"][-1].get("swipes"))[:120])
+    finally:
+        shutil.rmtree(cfg.config.saves_dir / gid33, ignore_errors=True)
+        (cfg.config.saves_dir / f"{gid33}.json").unlink(missing_ok=True)
 
     # ---------- релизы: версия приложения и хелпер ----------
     print("релизы: версия")

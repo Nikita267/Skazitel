@@ -23,8 +23,8 @@ function readableError(status, detail) {
 }
 
 const api = {
-  async req(method, url, body) {
-    const opt = { method, headers: { "Content-Type": "application/json" } };
+  async req(method, url, body, headers) {
+    const opt = { method, headers: { "Content-Type": "application/json", ...(headers || {}) } };
     if (body !== undefined) opt.body = JSON.stringify(body);
     let r;
     try {
@@ -50,12 +50,14 @@ function nextFrame(fn) {
 }
 
 const LS = {
+  // try/catch: браузер с «блокировать все cookie» кидает SecurityError —
+  // приложение живёт с дефолтами, а не белым экраном
   get(key, def) {
-    const v = localStorage.getItem(key);
-    return v === null ? def : v;
+    try { const v = localStorage.getItem(key); return v === null ? def : v; }
+    catch (e) { return def; }
   },
-  set(key, val) { localStorage.setItem(key, String(val)); },
-  del(key) { localStorage.removeItem(key); },
+  set(key, val) { try { localStorage.setItem(key, String(val)); } catch (e) { /* quota/private */ } },
+  del(key) { try { localStorage.removeItem(key); } catch (e) { /* — */ } },
 };
 
 const fmt = {
@@ -235,7 +237,13 @@ const ui = {
       okBtn.onclick = () => done(input ? ta.value : true);
       $("#dlg-cancel").onclick = () => done(input ? null : false);
       modal.onclick = (e) => { if (e.target === modal) done(input ? null : false); };
-      document.onkeydown = (e) => { if (e.key === "Escape") { e.preventDefault(); done(input ? null : false); } };
+      document.onkeydown = (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();   // глобальный Esc не должен закрыть и подлежащую модалку
+          done(input ? null : false);
+        }
+      };
       okBtn.onkeydown = ta.onkeydown = (ev) => {
         if (ev.key === "Enter" && (!input || ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); done(input ? ta.value : true); }
       };
@@ -426,7 +434,8 @@ const ui = {
     let urls = null;
     if (this.mp) {
       try {
-        const st = await api.req("GET", `/api/games/${this.game.id}/mp/state?secret=${encodeURIComponent(this.mp.secret)}`);
+        const st = await api.req("GET", `/api/games/${this.game.id}/mp/state`,
+                                 undefined, { "X-Mp-Secret": this.mp.secret });
         if (st.urls?.length) urls = st.urls;
       } catch (e) { /* покажем запасной вариант ниже */ }
     }
@@ -545,8 +554,8 @@ const ui = {
     this._mpBody = null;
     this._mpText = "";
     try {
-      const resp = await fetch(`/api/games/${gid}/mp/events?secret=${encodeURIComponent(this.mp.secret)}`,
-        { signal: ctrl.signal });
+      const resp = await fetch(`/api/games/${gid}/mp/events`,
+        { signal: ctrl.signal, headers: { "X-Mp-Secret": this.mp.secret } });
       if (resp.status === 403 || resp.status === 404) {
         // место потеряно (партия удалена/нас вывели) — реконнект бессмыслен
         this.toast("Ваше место в партии недействительно — войдите по ссылке приглашения ещё раз", "err");
@@ -1120,6 +1129,13 @@ const ui = {
       disarm();
       return;
     }
+    if (r.pending) {
+      // движок ещё перезагружает прошлый выбор: вторую перезагрузку он не переживёт
+      out.className = "diag-out";
+      out.textContent = "Движок ещё перезагружает прошлый выбор — нажмите «Применить» ещё раз через пару минут, выбор доедет";
+      disarm();
+      return;
+    }
     out.textContent = "Перезагружаю модель в движке…";
     // движок отдаёт имя без расширения ("koboldcpp/имя") — сравниваем по стволу
     const want = (r.text || "").toLowerCase().replace(/\.(gguf|kcpps|kcppt)$/i, "");
@@ -1462,6 +1478,12 @@ const ui = {
     let game;
     try { game = await api.req("GET", `/api/games/${id}`); }
     catch (e) { this.toast(e.message, "err"); return; }
+    // черновик действия стираем только при переходе в ДРУГУЮ партию:
+    // боковые сохранения (кодекс/летопись/версии) вызывают openGame для
+    // обновления — набранный текст не должен пропадать. Идём по _lastGameId:
+    // showMenu уже занулил this.game, но id помнит
+    if (this._lastGameId && this._lastGameId !== id) $("#action").value = "";
+    this._lastGameId = id;
     LS.set("sf_last_game", id);        // запомнить партию — F5 вернёт в неё
     this.mp = this._mpCredsFor(id);    // мои мультиплеер-креды, если есть
     if (!game.character) {
@@ -1515,7 +1537,6 @@ const ui = {
     this._mpSetup();
     this._engineStart();
     this.setBusy(false);
-    $("#action").value = "";
     fitAction();
     this.pinToBottom();
     nextFrame(() => nextFrame(() => $("#action").focus({ preventScroll: true })));
@@ -1545,7 +1566,8 @@ const ui = {
     $("#btn-cont").disabled = on || !this._canContinue();
     $("#vn-cont").disabled = on || !this._canContinue();
     $("#vn-send").disabled = on;
-    $$(".choices button, .sidebtns button, .dice-tools button, .vn-input button, .qbtn, .statup, .charpanel .mini").forEach((b) => { b.disabled = on; });
+    $$(".choices button, .sidebtns button, .dice-tools button, .vn-input button, .qbtn, .statup, .charpanel .mini, .msgtools button, .swipebar button")
+      .forEach((b) => { b.disabled = on || b.dataset.edge === "1"; });
   },
 
   _canContinue() {
@@ -1566,6 +1588,7 @@ const ui = {
   _rememberScroll() { this._chatTop = $("#chat").scrollTop; },
 
   rebuildChat() {
+    if (!this.game) return;          // меню во время стрима — перерисовывать нечего
     const chat = $("#chat");
     chat.innerHTML = "";
     this.renderChapters();
@@ -1608,9 +1631,9 @@ const ui = {
         const bar = document.createElement("div");
         bar.className = "swipebar";
         bar.innerHTML = `
-          <button type="button" title="Предыдущий вариант" aria-label="Предыдущий вариант" data-onclick="doSwipe" data-arg="${cur - 1}" ${cur <= 0 ? "disabled" : ""}>${ic("chevronLeft", 14)}</button>
+          <button type="button" title="Предыдущий вариант" aria-label="Предыдущий вариант" data-onclick="doSwipe" data-arg="${cur - 1}" ${cur <= 0 ? 'disabled data-edge="1"' : ""}>${ic("chevronLeft", 14)}</button>
           <span>вариант ${cur + 1} из ${m.swipes.length}</span>
-          <button type="button" title="Следующий вариант" aria-label="Следующий вариант" data-onclick="doSwipe" data-arg="${cur + 1}" ${cur >= m.swipes.length - 1 ? "disabled" : ""}>${ic("chevronRight", 14)}</button>`;
+          <button type="button" title="Следующий вариант" aria-label="Следующий вариант" data-onclick="doSwipe" data-arg="${cur + 1}" ${cur >= m.swipes.length - 1 ? 'disabled data-edge="1"' : ""}>${ic("chevronRight", 14)}</button>`;
         el.appendChild(bar);
       }
     } else {
@@ -1957,7 +1980,7 @@ const ui = {
     const npcList = npcs.map((e) => `
       <div class="cast-card" title="Показать, что известно" data-onclick="showLore" data-arg="${(this.game.lore || []).indexOf(e)}">
         ${e.portrait
-          ? `<img class="cast-face" src="/images/${this.game.id}/${e.portrait}" alt="" loading="lazy">`
+          ? `<img class="cast-face" src="/images/${this.game.id}/${this.esc(e.portrait)}" alt="" loading="lazy">`
           : `<span class="cast-face empty">${ic("user", 22)}</span>`}
         <span class="cast-name">${this.esc(e.title)}</span>
       </div>`).join("");
@@ -2357,6 +2380,7 @@ const ui = {
           chat.insertBefore(rm, bodyEl);
           this.scrollChat();
         } else if (event === "state") {
+          if (this.game === null) return;   // вышли в меню — стрим догоняет вхолостую
           if (p.character) this.game.character = p.character;
           if (p.quests) this.game.quests = p.quests;
           if (p.xp !== undefined) this.game.xp = p.xp;
@@ -2408,7 +2432,7 @@ const ui = {
     }
     this._achvToasts(this._achvQueue || []);
     this._achvQueue = [];
-    if (narrative && (url.endsWith("/turn") || url.endsWith("/master-turn"))) {
+    if (narrative && (url.endsWith("/turn") || url.endsWith("/master-turn") || url.endsWith("/regenerate"))) {
       this.renderChoices(this._pendingChoices || []);
       this._pendingChoices = null;
       if (this.tts) this._speakSmart(narrative);
@@ -2490,6 +2514,10 @@ const ui = {
         } else if (event === "state" && p.character) {
           this.game.character = p.character;
           this.renderSheet();
+        } else if (event === "levelup") {
+          this._leveled = p.level;
+        } else if (event === "death") {
+          this._death = p.name;
         } else if (event === "error") this.toast(p.detail, "err");
       });
     } catch (e) { this.toast("Не удалось продолжить: " + e.message, "err"); }
@@ -2527,6 +2555,7 @@ const ui = {
   },
 
   renderChronicle() {
+    if (!this.game) return;
     const box = $("#chronicle-box");
     const text = this.game.chronicle || "";
     box.textContent = text || "пока пусто — заполнится в долгой партии";
@@ -2553,7 +2582,7 @@ const ui = {
         </div>
         ${(e.keywords || []).length ? `<div class="kw">${this.esc(e.keywords.join(", "))}</div>` : ""}
         <div class="lc">${this.esc(e.content)}</div>
-        ${e.portrait ? `<img class="npcface" src="/images/${this.game.id}/${e.portrait}" alt="${this.esc(e.title)}" loading="lazy">` : ""}`;
+        ${e.portrait ? `<img class="npcface" src="/images/${this.game.id}/${this.esc(e.portrait)}" alt="${this.esc(e.title)}" loading="lazy">` : ""}`;
       $(".npcface", el)?.addEventListener("click", (ev) => { ev.stopPropagation(); this.openLightbox(ev.target.src); });
       box.appendChild(el);
     });
@@ -2706,7 +2735,7 @@ const ui = {
 
   updateVN() {
     const ov = $("#vn-overlay");
-    if (ov.hidden) return;
+    if (ov.hidden || !this.game) return;
     const lastAi = [...this.game.messages].reverse().find((m) => m.role === "assistant");
     // та же безопасная разметка, что в чате: курсив/списки вместо звёздочек
     this.renderRich($("#vn-text"), lastAi ? lastAi.content : "");
@@ -3597,6 +3626,7 @@ const ui = {
         const names = { local: "локальная", external: "внешняя" };
         text += `: сначала ${names[r.chain[0]] || r.chain[0]}, запас — ${names[r.chain[1]] || r.chain[1]}`;
       }
+      if (r.engine) text += ` (${r.engine})`;
       out.textContent = text;
       out.className = "diag-out ok";
       getField("key").value = "";
@@ -3664,11 +3694,22 @@ const ui = {
   },
 
   resetBrowserSettings() {
-    const ok = this.dialog({ title: "Сбросить настройки браузера?", text: "Озвучка, авто-арт и прокрутка вернутся к значениям по умолчанию.", ok: "Сбросить", danger: true });
+    const ok = this.dialog({ title: "Сбросить настройки браузера?", text: "Озвучка, авто-арт и прокрутка вернутся к значениям по умолчанию. Мультиплеер-входы, тема и разметка не трогаются.", ok: "Сбросить", danger: true });
     return ok.then((yes) => {
       if (!yes) return;
-      const keep = LS.get("sf_autoscroll", null);
-      localStorage.clear();
+      // сохраняем не-настройки: секреты мультиплеера (иначе хост запирается из
+      // партии), тему, последнюю партию и тумблеры разметки
+      try {
+        const keep = {};
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && (k.startsWith("sf_mp_") || k === "sf_theme" || k === "sf_last_game" || k.startsWith("mk_"))) {
+            keep[k] = localStorage.getItem(k);
+          }
+        }
+        localStorage.clear();
+        for (const [k, v] of Object.entries(keep)) localStorage.setItem(k, v);
+      } catch (err) { /* заблокированное хранилище — сбрасываем только в памяти */ }
       this.autoImage = false; this.tts = false; this.autoScroll = true;
       this.renderTTS();
       $("#auto-image").checked = false;
@@ -3757,6 +3798,8 @@ $("#btn-img-key-eye").addEventListener("click", () => {
 // Esc закрывает верхний слой
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
+  // открыт диалог подтверждения/ввода — Esc принадлежит ему, подлежащий слой не трогаем
+  if (!$("#dialog").hidden) return;
   if (!$("#lightbox").hidden) { ui.closeLightbox(); return; }
   if (!$("#vn-overlay").hidden) { ui.closeVN(); return; }
   if (!$("#settings-modal").hidden) { ui.closeSettings(); return; }

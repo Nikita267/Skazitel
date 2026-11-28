@@ -235,15 +235,18 @@ async def chapter_title(narrative: str) -> str:
 
 
 async def summarize_chunk(prev_chronicle: str, chunk: str, memory_hint: str = "") -> str:
+    """Сжать фрагмент летописи. Пустая строка = сбой: вызывающий НЕ архивирует
+    сообщения (раньше сбойный вызов всё равно помечал их archived — события
+    тихо выпадали из памяти мастера)."""
     try:
         parts = []
         async for tok in llm.chat_stream(chronicle_messages(prev_chronicle, chunk, memory_hint),
                                          temperature=0.3, max_tokens=350):
             parts.append(tok)
         text = "".join(parts).strip()
-        return text or prev_chronicle
+        return text or ""
     except Exception:
-        return prev_chronicle  # при сбое не теряем прежнюю хронику
+        return ""
 
 
 def match_lore(lore: list[dict], recent_text: str, limit: int = 8) -> list[dict]:
@@ -267,23 +270,34 @@ def match_lore(lore: list[dict], recent_text: str, limit: int = 8) -> list[dict]
     return out
 
 
+def _mint(value: Any, default: int) -> int:
+    """Терпимый int для полей модели: «сильный» вместо числа не роняет генерацию."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 async def generate_character(answers: str, setting: dict[str, str]) -> dict[str, Any]:
     char = await llm.chat_json(character_generation_messages(answers, setting),
                                temperature=0.7, max_tokens=900)
-    # нормализация и защита от фантазий
-    stats = {k: min(18, max(6, int(char.get("stats", {}).get(k, 10)))) for k in STAT_KEYS}
-    max_hp = max(10, min(40, int(char.get("max_hp", 15 + stats["con"]))))
+    # нормализация и защита от фантазий: нечисловые поля модели не роняют запрос
+    raw_stats = char.get("stats") if isinstance(char.get("stats"), dict) else {}
+    stats = {k: min(18, max(6, _mint(raw_stats.get(k, 10), 10))) for k in STAT_KEYS}
+    max_hp = max(10, min(40, _mint(char.get("max_hp", 15 + stats["con"]), 15 + stats["con"])))
+    raw_inv = char.get("inventory") if isinstance(char.get("inventory"), list) else []
+    raw_ab = char.get("abilities") if isinstance(char.get("abilities"), list) else []
     return {
-        "name": char.get("name", "Безымянный"),
-        "race": char.get("race", ""),
-        "class": char.get("class", ""),
-        "appearance": char.get("appearance", ""),
-        "personality": char.get("personality", ""),
+        "name": str(char.get("name") or "Безымянный")[:60],
+        "race": str(char.get("race") or "")[:40],
+        "class": str(char.get("class") or "")[:40],
+        "appearance": str(char.get("appearance") or "")[:400],
+        "personality": str(char.get("personality") or "")[:400],
         "stats": stats,
         "hp": max_hp, "max_hp": max_hp,
-        "inventory": [str(i) for i in char.get("inventory", [])][:8],
-        "abilities": [str(a) for a in char.get("abilities", [])][:3],
-        "gold": max(0, int(char.get("gold", 10))),
+        "inventory": [str(i)[:60] for i in raw_inv][:8],
+        "abilities": [str(a)[:80] for a in raw_ab][:3],
+        "gold": max(0, min(99999, _mint(char.get("gold", 10), 10))),
     }
 
 
@@ -300,7 +314,11 @@ async def generate_choices(narrative: str, mode: str = "classic", setting: str =
         context = f"Сеттинг: {setting}. " + {"novel": "Режим новеллы, упор на драму и выборы.",
                                              "hardcore": "Хардкор: выживание и риск."}.get(mode, "")
         res = await llm.chat_json(choices_messages(narrative, context), max_tokens=200)
-        return [str(c)[:90] for c in res.get("choices", [])][:4]
+        choices = res.get("choices")
+        # строка вместо списка итерировалась бы по буквам — кнопки из одиночных знаков
+        if not isinstance(choices, list):
+            return []
+        return [str(c)[:90] for c in choices if str(c).strip()][:4]
     except Exception:
         return []
 
@@ -475,7 +493,13 @@ async def extract_state(narrative: str) -> dict[str, Any]:
                 if s and not _needs_russian(s):
                     vals.append(s)
             state[key] = vals
-        # защита от англоязычных квестов/НПС: переводим бракованные строки
+        # защита от англоязычных квестов/НПС: переводим бракованные строки;
+        # кривые записи модели (строка вместо объекта, поля не того типа) отсеиваем —
+        # раньше одна такая запись роняла весь state хода
+        state["quest_updates"] = [q for q in state["quest_updates"]
+                                  if isinstance(q, dict) and isinstance(q.get("title"), str)]
+        state["npc_updates"] = [n for n in state["npc_updates"]
+                                if isinstance(n, dict) and isinstance(n.get("name"), str)]
         bad_titles = [q["title"] for q in state["quest_updates"] if _needs_russian(q["title"])]
         bad_names = [n["name"] for n in state["npc_updates"] if _needs_russian(n["name"])]
         if bad_titles or bad_names:
