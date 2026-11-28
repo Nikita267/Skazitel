@@ -20,7 +20,12 @@ import time
 import urllib.request
 from pathlib import Path
 
-KC = "http://127.0.0.1:5001"
+try:  # адрес движка — из config.json (engine_port), как у всего проекта
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from app.config import config as _cfg
+    KC = f"http://127.0.0.1:{int(getattr(_cfg, 'engine_port', 5001) or 5001)}"
+except Exception:
+    KC = "http://127.0.0.1:5001"
 HERE = Path(__file__).resolve().parent
 
 

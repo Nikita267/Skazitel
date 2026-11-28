@@ -17,6 +17,10 @@ CONFIG_PATH = PROJECT_ROOT / "config.json"
 @dataclass
 class Config:
     # --- Инференс (KoboldCpp) ---
+    # Порт движка — в одном месте: __post_init__ перестраивает адреса ниже,
+    # пока они не переопределены на что-то своё; батники и stack/gen.py
+    # читают отсюда же (правило «порты не размазаны по проекту»)
+    engine_port: int = 5001
     llm_base_url: str = "http://127.0.0.1:5001/v1"      # OpenAI-совместимый API
     sd_base_url: str = "http://127.0.0.1:5001"          # A1111-совместимый /sdapi/v1
     llm_model: str = "qwen3-30b-a3b-q4_k_m"  # информативное поле
@@ -65,6 +69,14 @@ class Config:
 
     def __post_init__(self) -> None:
         self.saves_dir.mkdir(parents=True, exist_ok=True)
+        # смена engine_port в одном месте тянет за собой адреса движка —
+        # но только пока те не были переопределены на сторонние сервисы
+        if self.engine_port != 5001:
+            for attr, suffix in (("llm_base_url", "/v1"), ("sd_base_url", "")):
+                cur = getattr(self, attr).rstrip("/")
+                if cur in (f"http://127.0.0.1:5001{suffix}",
+                           f"http://127.0.0.1:{self.engine_port}{suffix}"):
+                    setattr(self, attr, f"http://127.0.0.1:{self.engine_port}{suffix}")
 
 
 def load_config() -> Config:

@@ -1216,6 +1216,12 @@ try:
                 btxt = (root / bname).read_text(encoding="utf-8", errors="replace")
                 check(f"{bname}: без --auto — меню выбора показывается и из полного стека",
                       'cmd /c "stack\\run_kobold.bat"' in btxt and "--auto" not in btxt, "")
+                check(f"{bname}: порты читаются из config.json, не хардкод",
+                      "%ENGINE_PORT%" in btxt and "%APP_PORT%" in btxt
+                      and "-Port 5001" not in btxt and "--port 8431" not in btxt
+                      and ":8431" not in btxt, btxt[:80])
+            check("мёртвый _patch_settings_ui.py удалён",
+                  not (root / "stack" / "_patch_settings_ui.py").exists(), "")
         finally:
             md.MODELS_DIR, md.PICK_PATH = saved_md
     finally:
@@ -1475,6 +1481,20 @@ try:
     finally:
         md28.MODELS_DIR, md28.PICK_PATH = saved28
         shutil.rmtree(mdir28, ignore_errors=True)
+
+    # ---------- порты: единый источник в config.json ----------
+    print("порты: централизация")
+    from app.config import Config
+    c1 = Config(engine_port=5099)
+    check("engine_port перестраивает адреса движка",
+          (c1.llm_base_url, c1.sd_base_url) == ("http://127.0.0.1:5099/v1", "http://127.0.0.1:5099"), "")
+    c2 = Config(engine_port=5099, llm_base_url="https://api.example.com/v1",
+                sd_base_url="http://elsewhere:1234")
+    check("переопределённые на сторонние адреса не трогаются",
+          (c2.llm_base_url, c2.sd_base_url) == ("https://api.example.com/v1", "http://elsewhere:1234"), "")
+    c3 = Config()
+    check("дефолтный порт ничего не перестраивает",
+          (c3.llm_base_url, c3.sd_base_url) == ("http://127.0.0.1:5001/v1", "http://127.0.0.1:5001"), "")
 
     print(f"\nИтог: ok={passed} FAIL={failed}")
 finally:

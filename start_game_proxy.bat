@@ -2,6 +2,10 @@
 chcp 65001 >nul
 title Skazitel (vneshnie API cherez proxy)
 cd /d %~dp0
+REM Ports are read from config.json (engine_port / port) — a single source of truth
+for /f "tokens=1,2" %%A in ('python -c "import app.config as c; print(c.config.engine_port, c.config.port)" 2^>nul') do (set "ENGINE_PORT=%%A" & set "APP_PORT=%%B")
+if not defined ENGINE_PORT set "ENGINE_PORT=5001"
+if not defined APP_PORT set "APP_PORT=8431"
 
 REM ================================================================
 REM  Zapusk igry, kogda vneshnie API (OpenRouter i dr.) dostupny
@@ -35,11 +39,11 @@ REM OBJAZATELNO: lokal'nyj KoboldCpp ne dolzen hodit' cherez proxy
 set "NO_PROXY=127.0.0.1,localhost"
 
 echo ==========================================
-echo  Skazitel na portu 8431 (proxy: %PROXY_HOST%:%PROXY_PORT%)
+echo  Skazitel na portu %APP_PORT% (proxy: %PROXY_HOST%:%PROXY_PORT%)
 echo ==========================================
 
 REM KoboldCpp uzhe zapushchen? Esli net - podnimaem v otdel'nom okne
-powershell -NoProfile -Command "exit [int](-not (Test-NetConnection -ComputerName 127.0.0.1 -Port 5001 -InformationLevel Quiet -WarningAction SilentlyContinue))" >nul 2>&1
+powershell -NoProfile -Command "exit [int](-not (Test-NetConnection -ComputerName 127.0.0.1 -Port %ENGINE_PORT% -InformationLevel Quiet -WarningAction SilentlyContinue))" >nul 2>&1
 if errorlevel 1 (
     echo KoboldCpp ne zapushchen - startuju dvizhok...
     start "KoboldCpp" cmd /c "stack\run_kobold.bat"
@@ -47,8 +51,8 @@ if errorlevel 1 (
 )
 
 REM Nashe prilozhenie
-start /b cmd /c "timeout /t 3 >nul & start http://127.0.0.1:8431"
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8431
+start /b cmd /c "timeout /t 3 >nul & start http://127.0.0.1:%APP_PORT%"
+python -m uvicorn app.main:app --host 127.0.0.1 --port %APP_PORT%
 pause
 exit /b 0
 

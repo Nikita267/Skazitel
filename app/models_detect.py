@@ -28,7 +28,12 @@ STACK_DIR = Path(__file__).resolve().parents[1] / "stack"
 MODELS_DIR = STACK_DIR / "models"
 PICK_PATH = STACK_DIR / "models_pick.json"
 
-PORT = 5001            # порт движка (см. правило про захардкоженные порты)
+try:  # порт движка — из config.json (engine_port), единый источник; дефолт — при сбое
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from app.config import config as _cfg
+    PORT = int(getattr(_cfg, "engine_port", 5001) or 5001)
+except Exception:
+    PORT = 5001
 CONTEXT = 16384
 
 # токены диффузии в имени файла -> это модель-художник (не мастер и не энкодер)
