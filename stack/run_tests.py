@@ -25,6 +25,9 @@ COMMANDS = [
     ("главы и тома памяти", [sys.executable, "stack/test_chapters.py"]),
     ("кодекс мира", [sys.executable, "stack/test_codex.py"]),
     ("стоп-темы", [sys.executable, "stack/test_taboos.py"]),
+    ("ИИ-игроки", [sys.executable, "stack/test_ai_players.py"]),
+    ("снаряжение", [sys.executable, "stack/test_equipment.py"]),
+    ("находки с подтверждением", [sys.executable, "stack/test_loot_pending.py"]),
     ("самопроверка тестов (портит и чинит статику)", ["node", "stack/test_static_selfcheck.js"]),
 ]
 

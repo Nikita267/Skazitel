@@ -443,7 +443,7 @@ const ui = {
     const mp = this.game.mp || {};
     const pendingIds = new Set((mp.pending || []).map((a) => a.player_id));
     return (mp.players || []).map((p) => ({
-      player_id: p.player_id, name: p.name || "", is_host: !!p.is_host,
+      player_id: p.player_id, name: p.name || "", is_host: !!p.is_host, ai: !!p.ai,
       hero: (p.hero || (p.is_host ? this.game.character : null) || {}).name || "",
       ready: pendingIds.has(p.player_id), connected: null,
     }));
@@ -454,6 +454,7 @@ const ui = {
     const roster = this._mpRoster || this._rosterFromGame();
     this._mpRoster = roster;
     const meId = this.mp?.player_id;
+    const iAmHost = !!this.mp?.is_host;
     const box = $("#mp-roster");
     box.innerHTML = "";
     for (const p of roster) {
@@ -462,8 +463,9 @@ const ui = {
       if (p.player_id === meId) row.classList.add("me");
       if (p.connected !== null) row.classList.toggle("on", !!p.connected);
       row.innerHTML = `<span class="mpdot"></span>
-        <span class="mpmain"><b>${this.esc(p.name)}${p.is_host ? ` ${ic("crown", 11)}` : ""}</b>
+        <span class="mpmain"><b>${this.esc(p.name)}${p.is_host ? ` ${ic("crown", 11)}` : ""}${p.ai ? ` <span class="ai-badge">${ic("gear", 10)} ИИ</span>` : ""}</b>
           <span class="mpsub">${p.hero ? this.esc(p.hero) : "герой не создан"}</span></span>
+        ${p.ai && iAmHost ? `<button type="button" class="qbtn" title="Убрать ИИ-игрока" aria-label="Убрать ИИ-игрока" data-onclick="removeAiPlayer" data-arg="${p.player_id}">${ic("trash", 12)}</button>` : ""}
         <span class="mpready">${p.ready ? ic("check", 13) : ic("clock", 13)}</span>`;
       box.appendChild(row);
     }
@@ -481,7 +483,7 @@ const ui = {
       return;
     }
     const roster = this._mpRoster || this._rosterFromGame();
-    const waiting = roster.filter((p) => p.hero && !p.ready).map((p) => p.name);
+    const waiting = roster.filter((p) => p.hero && !p.ready && !p.ai).map((p) => p.name);
     const iAmReady = roster.find((p) => p.player_id === this.mp.player_id)?.ready;
     let text;
     if (this._mpNarrating) text = "мастер рассказывает сцену…";
@@ -1758,6 +1760,35 @@ const ui = {
           <button type="button" class="qbtn" title="Удалить" aria-label="Удалить квест" data-onclick="delQuest" data-arg="${i}">${ic("trash", 12)}</button>
         </span></div>`).join("");
     const inv = (c.inventory || []).map((i) => `<div>${this.esc(i)}</div>`).join("");
+    // снаряжение: занятые ячейки с бонусами + пустые до предела уровня
+    const equip = c.equipment || [];
+    const slotsOpen = Math.min(6, 2 + Math.max(1, parseInt(c.level || li.level, 10) || 1));
+    const STAT_RU_SHORT = { str: "Сил", dex: "Лов", con: "Тел", int: "Инт", wis: "Муд", cha: "Хар" };
+    const equipCells = [];
+    for (let i = 0; i < slotsOpen; i++) {
+      const e = equip[i];
+      if (e) {
+        equipCells.push(`<div class="equip-slot filled" title="Снять — предмет вернётся на склад">
+          <b>${this.esc(e.name)}</b>
+          <span class="equip-mod">${this.esc(STAT_RU_SHORT[e.stat] || "?")} ${(e.mod >= 0 ? "+" : "") + e.mod}</span>
+          <button type="button" class="qbtn" title="Снять" aria-label="Снять предмет" data-onclick="unequipItem" data-arg="${i}">${ic("close", 11)}</button>
+        </div>`);
+      } else {
+        equipCells.push(`<div class="equip-slot" title="Пустая ячейка — возьмите предмет со склада">${ic("swords", 14)}</div>`);
+      }
+    }
+    const warehouse = (c.inventory || []).map((i, idx) => `<div class="wh-row">
+      <span>${this.esc(i)}</span>
+      <button type="button" class="qbtn" title="Взять в руки — даёт бонус к броскам" aria-label="Взять в руки" data-onclick="equipItem" data-arg="${idx}">${ic("swords", 12)}</button>
+    </div>`).join("");
+    const pending = c.pending_loot || [];
+    const lootRows = pending.map((i) => `<div class="loot-row">
+      <span>${this.esc(i)}</span>
+      <span class="loot-btns">
+        <button type="button" class="qbtn" title="Взять в инвентарь" aria-label="Взять" data-onclick="takeLoot" data-arg="${this.esc(i)}">${ic("check", 12)}</button>
+        <button type="button" class="qbtn" title="Оставить здесь" aria-label="Выбросить" data-onclick="discardLoot" data-arg="${this.esc(i)}">${ic("trash", 12)}</button>
+      </span>
+    </div>`).join("");
     const abil = (c.abilities || []).map((a) => `<div>${this.esc(a)}</div>`).join("");
     const hpPct = Math.max(0, Math.round(100 * c.hp / c.max_hp));
     // уровень и опыт (источник истины — сервер; формула только для полосы)
@@ -1810,7 +1841,13 @@ const ui = {
       </div>
       ${Object.entries(c.stats).map(([k, v]) => `<div class="statline"><span>${STAT_RU[k]}</span><b>${v} <span class="muted">(${mod(v)})</span></b>${pts && v < 20 && !isGuest ? `<button type="button" class="statup" title="Повысить за очко уровня" aria-label="Повысить ${STAT_RU[k]}" data-onclick="spendStat" data-arg="${k}">+</button>` : ""}</div>`).join("")}
       ${pts && !isGuest ? `<div class="xpnum">свободных очков характеристик: ${pts}</div>` : ""}
-      <h3>${ic("bag", 15)}Инвентарь ${isGuest ? "" : `<button type="button" class="qbtn" title="Редактировать инвентарь" aria-label="Редактировать инвентарь" data-onclick="editInventory">${ic("pencil", 12)}</button>`}</h3><div class="listplain">${inv || `<div class="none">пусто</div>`}</div>`}
+      ${pending.length ? `<h3>${ic("gem", 15)}Находки</h3>
+      <div class="loot-list">${lootRows}</div>
+      <div class="sidebtns"><button type="button" class="mini" data-onclick="takeAllLoot">${ic("check", 12)}Взять всё</button>
+      <button type="button" class="mini" data-onclick="discardAllLoot">${ic("trash", 12)}Оставить всё</button></div>` : ""}
+      <h3>${ic("swords", 15)}Снаряжение <span class="muted">(${equip.length}/${slotsOpen})</span></h3>
+      <div class="equip-grid">${equipCells.join("")}</div>
+      <h3>${ic("bag", 15)}Склад ${isGuest ? "" : `<button type="button" class="qbtn" title="Редактировать склад" aria-label="Редактировать склад" data-onclick="editInventory">${ic("pencil", 12)}</button>`}</h3><div class="listplain">${warehouse || `<div class="none">пусто</div>`}</div>`}
       <h3>${ic("users", 15)}Герои истории</h3>
       <div class="cast">${npcList || `<div class="none">${novel ? "пока никого не встретили" : "НПС появятся в истории сами"}</div>`}</div>
       ${novel ? "" : `<h3>${ic("star", 15)}Способности</h3><div class="listplain">${abil || `<div class="none">нет</div>`}</div>`}
@@ -1844,6 +1881,132 @@ const ui = {
       const r = await api.req("PUT", `/api/games/${this.game.id}/inventory`, { items });
       c.inventory = r.items;
       this.renderSheet();
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  // ---------- снаряжение и находки ----------
+  async _putEquipment(inventory, slots) {
+    const r = await api.req("PUT", `/api/games/${this.game.id}/equipment`,
+      { inventory, slots });
+    this.game.character.inventory = r.inventory;
+    this.game.character.equipment = r.equipment;
+    this.renderSheet();
+  },
+
+  async equipItem(idx) {
+    const c = this.game.character;
+    const name = (c.inventory || [])[idx];
+    if (!name) return;
+    const open = Math.min(6, 2 + Math.max(1, parseInt(c.level || 1, 10) || 1));
+    if ((c.equipment || []).length >= open) {
+      this.toast(`открыто ячеек: ${open} — уровень откроет ещё`, "err");
+      return;
+    }
+    const STAT_OPTS = ["str", "dex", "con", "int", "wis", "cha"];
+    const STAT_RU_L = { str: "Сила", dex: "Ловкость", con: "Телосложение", int: "Интеллект", wis: "Мудрость", cha: "Харизма" };
+    const num = await this.dialog({
+      title: "Характеристика",
+      text: "1 Сила · 2 Ловкость · 3 Телосложение · 4 Интеллект · 5 Мудрость · 6 Харизма",
+      ok: "ОК", input: { value: "1", placeholder: "номер 1–6" },
+    });
+    if (num === null) return;
+    const statKey = STAT_OPTS[Math.min(5, Math.max(0, parseInt(num, 10) - 1 || 0))];
+    const modAns = await this.dialog({
+      title: "Бонус к броскам",
+      text: "Модификатор от −3 до +3 (положительный — помощь, отрицательный — обуза).",
+      ok: "ОК", input: { value: "1", placeholder: "напр. 2" },
+    });
+    if (modAns === null) return;
+    const modVal = Math.min(3, Math.max(-3, parseInt(modAns, 10) || 0));
+    try {
+      const slots = [...(c.equipment || []), { name, stat: statKey, mod: modVal }];
+      const inv = (c.inventory || []).filter((x) => x !== name);
+      await this._putEquipment(inv, slots);
+      this.toast(`${name}: ${STAT_RU_L[statKey]} ${modVal >= 0 ? "+" : ""}${modVal}`, "ok");
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  async unequipItem(idx) {
+    const c = this.game.character;
+    const e = (c.equipment || [])[idx];
+    if (!e) return;
+    try {
+      const slots = (c.equipment || []).filter((x, j) => j !== idx);
+      const inv = [...(c.inventory || []), e.name];
+      await this._putEquipment(inv, slots);
+    } catch (err) { this.toast(err.message, "err"); }
+  },
+
+  async takeLoot(name) {
+    try {
+      const r = await api.req("POST", `/api/games/${this.game.id}/loot/resolve`, { take: [name] });
+      this.game.character.inventory = r.inventory;
+      this.game.character.pending_loot = r.pending_loot;
+      if ((r.skipped || []).includes(name)) this.toast("в складе нет места", "err");
+      this.renderSheet();
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  async discardLoot(name) {
+    try {
+      const r = await api.req("POST", `/api/games/${this.game.id}/loot/resolve`, { drop: [name] });
+      this.game.character.pending_loot = r.pending_loot;
+      this.renderSheet();
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  async takeAllLoot() {
+    try {
+      const r = await api.req("POST", `/api/games/${this.game.id}/loot/resolve`,
+        { take: this.game.character.pending_loot || [] });
+      this.game.character.inventory = r.inventory;
+      this.game.character.pending_loot = r.pending_loot;
+      if ((r.skipped || []).length) this.toast(`не влезло: ${r.skipped.join(", ")}`, "err");
+      this.renderSheet();
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  async discardAllLoot() {
+    const ok = await this.dialog({ title: "Оставить все находки?",
+      text: "Найденное исчезнет — герой пройдёт мимо.", ok: "Оставить", danger: true });
+    if (!ok) return;
+    try {
+      const r = await api.req("POST", `/api/games/${this.game.id}/loot/resolve`,
+        { drop: this.game.character.pending_loot || [] });
+      this.game.character.pending_loot = r.pending_loot;
+      this.renderSheet();
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  // ---------- ИИ-игроки ----------
+  async addAiPlayer() {
+    if (!this.mp?.is_host) return;
+    const hint = await this.dialog({ title: "ИИ-сопартиец",
+      text: "Опиши героя одним абзацем — или оставь поле пустым, и он родится сам.",
+      ok: "Позвать", input: { placeholder: "напр.: молчаливый лучник-эльф, ищет сестру" } });
+    if (hint === null) return;
+    this.setBusy(true);
+    try {
+      await api.req("POST", `/api/games/${this.game.id}/mp/ai`,
+        { secret: this.mp.secret, hint: hint || "" });
+      this.toast("ИИ-игрок присоединился", "ok");
+      this.game = await api.req("GET", `/api/games/${this.game.id}`);
+      this._mpRoster = null;
+      this._mpRenderRoster();
+    } catch (e) { this.toast(e.message, "err"); }
+    this.setBusy(false);
+  },
+
+  async removeAiPlayer(pid) {
+    const ok = await this.dialog({ title: "Убрать ИИ-игрока?",
+      text: "Его герой покинет партию, история останется.", ok: "Убрать", danger: true });
+    if (!ok) return;
+    try {
+      await api.req("POST", `/api/games/${this.game.id}/mp/remove-ai`,
+        { secret: this.mp.secret, player_id: pid });
+      this.game = await api.req("GET", `/api/games/${this.game.id}`);
+      this._mpRoster = null;
+      this._mpRenderRoster();
     } catch (e) { this.toast(e.message, "err"); }
   },
 

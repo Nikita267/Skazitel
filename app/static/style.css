@@ -708,3 +708,25 @@ h3 .qbtn { margin-left: 6px; }
 .chip-x:hover { color: var(--red); }
 
 #memory-prompt { width: 100%; margin-bottom: 8px; }
+
+/* ---------- Волна 2: снаряжение, находки, ИИ-игроки ---------- */
+.equip-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 4px; }
+.equip-slot { border: 1px dashed var(--border); border-radius: var(--radius-sm);
+  min-height: 44px; display: flex; align-items: center; justify-content: center;
+  color: var(--gold-dim); position: relative; }
+.equip-slot.filled { border-style: solid; border-color: var(--gold-dim);
+  color: var(--text); flex-direction: column; align-items: flex-start;
+  justify-content: flex-start; padding: 6px 8px; gap: 2px; }
+.equip-slot.filled b { font-size: 12px; }
+.equip-mod { font-size: 11px; color: var(--gold); }
+.equip-slot .qbtn { position: absolute; top: 2px; right: 2px; }
+.wh-row { display: flex; justify-content: space-between; align-items: center;
+  padding: 1px 0; gap: 4px; }
+.loot-list { display: flex; flex-direction: column; gap: 4px; }
+.loot-row { display: flex; justify-content: space-between; align-items: center;
+  border: 1px solid var(--gold-dim); border-radius: var(--radius-sm);
+  padding: 4px 8px; background: var(--gold-soft); }
+.loot-btns { display: flex; gap: 4px; }
+.ai-badge { display: inline-flex; align-items: center; gap: 3px; font-size: 10px;
+  color: var(--blue); border: 1px solid var(--border); border-radius: 999px;
+  padding: 1px 6px; vertical-align: middle; }

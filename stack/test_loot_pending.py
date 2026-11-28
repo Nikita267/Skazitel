@@ -66,18 +66,25 @@ def t3_resolve() -> None:
     g["character"]["pending_loot"] = ["Ржавый ключ", "Мешок золота", "Свиток"]
     storage.save(g)
     with TestClient(app) as tc:
-        r = tc.post(f"/api/games/{g['id']}/loot/resolve", json={"accept": ["Ржавый ключ", "Свиток"]})
+        r = tc.post(f"/api/games/{g['id']}/loot/resolve",
+                    json={"take": ["Ржавый ключ", "Свиток"], "drop": ["Мешок золота"]})
         check("resolve: 200", r.status_code == 200, r.text[:200])
         body = r.json()
         check("resolve: принято в инвентарь",
               body["inventory"] == ["Ржавый ключ", "Свиток"])
-        check("resolve: отклонённое исчезло", body["pending_loot"] == [])
+        check("resolve: отброшенное исчезло", body["pending_loot"] == [])
+        # не упомянутое остаётся
+        g1 = storage.load(g["id"])
+        g1["character"]["pending_loot"] = ["Фляга", "Верёвка"]
+        storage.save(g1)
+        rt = tc.post(f"/api/games/{g['id']}/loot/resolve", json={"take": ["Фляга"]})
+        check("resolve: неупомянутое ждёт", rt.json()["pending_loot"] == ["Верёвка"])
         # почти нет места (str=10 -> склад 10): 9 предметов, влезет только один
         g2 = storage.load(g["id"])
         g2["character"]["inventory"] = [f"х{i}" for i in range(9)]
         g2["character"]["pending_loot"] = ["Меч", "Щит"]
         storage.save(g2)
-        r2 = tc.post(f"/api/games/{g['id']}/loot/resolve", json={"accept": ["Меч", "Щит"]})
+        r2 = tc.post(f"/api/games/{g['id']}/loot/resolve", json={"take": ["Меч", "Щит"]})
         body2 = r2.json()
         check("resolve: не влезающее остаётся в pending",
               "Меч" in body2["inventory"] and body2["pending_loot"] == ["Щит"]
