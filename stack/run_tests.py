@@ -38,7 +38,9 @@ def main() -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    # фоновая сверка моделей движка в тестах не нужна: чужие наборы поднимают
+    # app через with TestClient (lifespan!), не изолируя pick и адрес движка
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "SKAZITEL_RECONCILE": "0"}
     results = []
     print("Сказитель — прогон всех тестов\n" + "=" * 46)
     for name, cmd in COMMANDS:

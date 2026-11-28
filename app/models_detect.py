@@ -494,23 +494,35 @@ def build_args(pk: dict, no_sd: bool = False, no_quantkv: bool = False,
     return args
 
 
-def build_kcpps(pk: dict, ctx: int = CONTEXT) -> dict:
+def build_kcpps(pk: dict, ctx: int = CONTEXT,
+                drop_text: bool = False, drop_image: bool = False) -> dict:
     """Конфиг koboldcpp (.kcpps) для горячей смены моделей без рестарта.
 
     Плоский JSON с ключами как у CLI-флагов; недостающие поля при перезагрузке
-    берутся из текущих аргументов движка (reload_new_config с overwrite_blank).
-    host/port не включаем: при смене модели движок сохраняет свои адрес и порт.
+    берутся из дефолтов запуска (reload_config сбрасывает args и накрывает
+    файлом — опущенное поле означает «не грузить»). host/port не включаем:
+    при смене модели движок сохраняет свои адрес и порт.
+
+    drop_text — конфиг с nomodel: движок поднимется только с художником
+    (ветка мастера ушла на внешний API); требует pk["image"], иначе движку
+    нечего грузить вовсе — проверяет вызывающий. drop_image — конфиг без
+    sd-полей: движок поднимется только с мастером.
     """
-    cfg: dict = {
-        "model": pk.get("text_path") or pk["text"],
-        "gpulayers": int(pk.get("gpul", 12)),
-        "contextsize": ctx or CONTEXT,
-        # usecuda — список строк: движок делает "lowvram" in usecuda,
-        # булеан роняет разбор конфига и экземпляр поднимается без моделей
-        "usecuda": ["normal"],
-        "quantkv": "q8_0",
-    }
-    if pk.get("image"):
+    cfg: dict = {}
+    if drop_text:
+        # тот же режим, что у встроенного автослипа KoboldCpp (swapReqType nomodel)
+        cfg["nomodel"] = True
+    else:
+        cfg.update({
+            "model": pk.get("text_path") or pk["text"],
+            "gpulayers": int(pk.get("gpul", 12)),
+            "contextsize": ctx or CONTEXT,
+            # usecuda — список строк: движок делает "lowvram" in usecuda,
+            # булеан роняет разбор конфига и экземпляр поднимается без моделей
+            "usecuda": ["normal"],
+            "quantkv": "q8_0",
+        })
+    if pk.get("image") and not drop_image:
         cfg["sdmodel"] = pk.get("image_path") or pk["image"]
         if pk.get("vae"):
             cfg["sdvae"] = pk.get("vae_path") or pk["vae"]

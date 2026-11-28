@@ -1020,22 +1020,36 @@ const ui = {
         : "Модели движка: папка stack/models пуста или не найдена";
       return;
     }
-    let text = `Мастер: ${pk.text}${pk.text_gb ? ` (${pk.text_gb} ГБ)` : ""}`;
-    if (pk.unloaded) {
+    const un = pk.unloaded;
+    if (un === true || un === "full") {
       line.className = "diag-out";
       line.title = "";
       line.textContent = "Модели движка выгружены: обе ветки на внешних API — ресурсы свободны, процесс жив; переключение обратно вернёт модели без перезапуска";
       return;
     }
-    text += pk.image
-      ? ` · Художник: ${pk.image}${pk.image_gb ? ` (${pk.image_gb} ГБ)` : ""}${pk.style ? `, стиль ${pk.style}` : ", стиль неизвестен"}`
-      : pk.image_disabled
-        ? " · Художник: отключён при запуске (движок поднялся только с текстом)"
-        : " · Художник: не найден";
+    let text;
+    if (un === "text") {
+      // мастер выгружен — работает только художник: его и показываем,
+      // включая подсветку рассинхрона стиля (стиль влияет именно на художника)
+      text = pk.image
+        ? `Художник: ${pk.image}${pk.image_gb ? ` (${pk.image_gb} ГБ)` : ""}${pk.style ? `, стиль ${pk.style}` : ", стиль неизвестен"}`
+        : "Художник: не найден";
+      text += " · мастер выгружен (текст на внешнем API) — VRAM свободна; возврат к локальному мастеру вернёт модель без перезапуска";
+    } else if (un === "image") {
+      text = `Мастер: ${pk.text}${pk.text_gb ? ` (${pk.text_gb} ГБ)` : ""}`;
+      text += " · художник выгружен (картинки на внешнем API) — память свободна; возврат к локальному художнику вернёт модель без перезапуска";
+    } else {
+      text = `Мастер: ${pk.text}${pk.text_gb ? ` (${pk.text_gb} ГБ)` : ""}`;
+      text += pk.image
+        ? ` · Художник: ${pk.image}${pk.image_gb ? ` (${pk.image_gb} ГБ)` : ""}${pk.style ? `, стиль ${pk.style}` : ", стиль неизвестен"}`
+        : pk.image_disabled
+          ? " · Художник: отключён при запуске (движок поднялся только с текстом)"
+          : " · Художник: не найден";
+    }
     if (pk.last_error) text += ` · последний запуск не удался: ${pk.last_error}`;
     const hw = pk.hw || {};
     if (hw.vram_gb) {
-      const layers = hw.layers_total ? `, слоёв ${pk.gpul}/${hw.layers_total} в VRAM` : "";
+      const layers = hw.layers_total && un !== "text" ? `, слоёв ${pk.gpul}/${hw.layers_total} в VRAM` : "";
       text += ` · ${hw.gpu ? `${hw.gpu}, ` : ""}VRAM ${hw.vram_gb} ГБ${layers}`;
     }
     line.textContent = text;
@@ -1127,13 +1141,20 @@ const ui = {
         mismatch += 1;   // движок жив, но модель другая: не принята либо откат
         if (mismatch >= 3) {
           out.className = "diag-out err";
-          out.textContent = got === "inactive"
-            ? "Движок поднялся без моделей — конфигурация не принята, причина в консоли движка"
-            : `Движок вернулся с прежней моделью (${st.model}) — новая не поднялась, подробности в консоли движка`;
+          out.textContent = `Движок вернулся с прежней моделью (${st.model}) — новая не поднялась, подробности в консоли движка`;
           this._renderModelsInfo();
           disarm();
           return;
         }
+      } else if (st && st.up && !st.model && r.unloaded) {
+        // поднялся без текстовой модели — так и задумано: мастер на внешнем API,
+        // грузили только художника (или ничего — обе ветки внешние)
+        out.textContent = r.unloaded === "full"
+          ? "Готово: модели не грузились — обе ветки на внешних API"
+          : `Готово: художник ${r.image || "?"} загружен, мастер остался выгруженным (внешний API)`;
+        this._renderModelsInfo();
+        disarm();
+        return;
       } else {
         mismatch = 0;   // порт лежит — модель грузится, это нормально
       }
@@ -2902,12 +2923,12 @@ const ui = {
       return;
     }
     chip.hidden = false;
-    if (st.model === "inactive") {
-      chip.className = "echip"; chip.textContent = "движок: модели выгружены";
-    } else if (st.model) {
+    if (st.model) {
       chip.className = "echip ok"; chip.textContent = "движок: " + st.model;
     } else {
-      chip.className = "echip"; chip.textContent = "движок: без моделей";
+      // модели выгружены (ветки на внешних API): сервер отдаёт null вместо имени;
+      // в nomodel-режиме художник и озвучка движка продолжают работать
+      chip.className = "echip"; chip.textContent = "движок: модели выгружены";
     }
   },
 

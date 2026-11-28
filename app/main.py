@@ -8,6 +8,7 @@ import json
 import os
 import re
 import uuid
+from contextlib import asynccontextmanager
 
 import httpx
 import random
@@ -29,7 +30,68 @@ from .llm import (LLMError, attribution_headers, estimate_tokens, llm, provider_
                   set_image_provider, set_text_provider)
 from .templates import TEMPLATES, template_by_id
 
-app = FastAPI(title="Сказитель")
+
+# ---------- фон: сверка моделей движка с режимами провайдеров ----------
+_RECONCILE_TICK = 60.0        # каденция сверки
+_RECONCILE_SETTLE = 360.0     # после любой перезагрузки ждём окончания загрузки моделей (минус смерть движка от второй)
+
+
+async def _engine_reconcile_once(stale: int) -> int:
+    """Один тик сверки; возвращает новое значение счётчика рассогласований.
+
+    Действуем со второго ПОДРЯД замеченного рассогласования и только когда с
+    последней перезагрузки прошло время оседания — reload поверх ещё идущей
+    загрузки убивает движок (лаунчер KoboldCpp молча умирает от второй
+    перезагрузки посреди рестарта). Выделено из цикла, чтобы тестировать
+    без таймеров.
+    """
+    from . import models_detect
+    import time as _time
+    if _engine_load_plan(models_detect.load_pick() or {}) is None:
+        return 0
+    stale += 1
+    if stale < 2:
+        return stale
+    if _time.time() - _engine_reload_at["ts"] < _RECONCILE_SETTLE:
+        return stale        # недавно была перезагрузка — модели ещё грузятся
+    await _sync_engine_load()
+    return 0
+
+
+async def _engine_reconciler() -> None:
+    """Фоновая сверка занятости VRAM движка с режимами провайдеров (лучшее усилие).
+
+    Перезапущенная консоль KoboldCpp грузит все модели разом — даже когда мастер
+    уже на внешнем API и текстовая модель в VRAM не нужна. Раз в минуту сверяем
+    pick с цепочками провайдеров и лишнее выгружаем (_sync_engine_load сам
+    понимает, когда менять нечего и когда движок занят). Сбои глотаем —
+    следующий тик попробует снова. Отключается переменной окружения
+    SKAZITEL_RECONCILE=0 (так делают тесты, чтобы не трогать реальные pick/движок).
+    """
+    if os.environ.get("SKAZITEL_RECONCILE") == "0":
+        return
+    stale = 0
+    await asyncio.sleep(45)   # стартовый подъём движка не подгоняем
+    while True:
+        try:
+            stale = await _engine_reconcile_once(stale)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        await asyncio.sleep(_RECONCILE_TICK)
+
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
+    task = asyncio.create_task(_engine_reconciler())
+    try:
+        yield
+    finally:
+        task.cancel()
+
+
+app = FastAPI(title="Сказитель", lifespan=_lifespan)
 
 
 # ---------- модели запросов ----------
@@ -259,6 +321,8 @@ async def engine_models_status() -> dict[str, Any]:
                         name = name[: -len(ext)]
                         break
                 out["model"] = name or None
+                if out["model"] == "inactive":
+                    out["model"] = None   # nomodel-режим: мастер выгружен, живёт только художник
         except (httpx.HTTPError, ValueError):
             pass
     return out
@@ -314,47 +378,116 @@ async def api_stt(req: SttReq) -> dict[str, Any]:
     return {"text": text.strip()}
 
 
-async def _sync_engine_load() -> None:
-    """Выгрузить модели движка, когда обе ветки ушли на внешние API, и вернуть при возврате.
+def _engine_load_plan(pick: dict) -> tuple[bool, bool] | None:
+    """Какие ветки движка должны быть выгружены: (текст, картинки) по цепочкам
+    провайдеров и pick; None — состояние уже правильное, движок трогать не нужно."""
+    text_ext = provider_chain("text") == ["external"]
+    image_ext = provider_chain("image") == ["external"]
+    # nomodel-режим требует sdmodel: без художника текст в отрыве не выгрузить.
+    # Полная выгрузка (обе ветки внешние) работает и без художника — она не
+    # ограничена. Вырожденный случай «мастер внешний, художник объявлен
+    # локальным, но SD-модели нет» оставляем как есть: единственный инструмент
+    # unload_model прихватил бы и озвучку движка.
+    has_image = bool(pick.get("image")) and not pick.get("image_disabled")
+    both_ext = text_ext and image_ext
+    want_text = text_ext and (both_ext or has_image)
+    want_image = image_ext and (both_ext or has_image)
+    cur = pick.get("unloaded")
+    cur = "full" if cur is True else (cur or False)   # старые булевы пометки = полная выгрузка
+    if (cur in ("text", "full")) == want_text and (cur in ("image", "full")) == want_image:
+        return None
+    return want_text, want_image
 
-    Локальный движок больше никому не нужен (цепочки мастера и художника —
-    только external) — просим KoboldCpp выгрузить модели специальной целью
-    unload_model: VRAM/RAM освобождаются, процесс и консоль живут, обратное
-    переключение мгновенное. Возврат локальной/смешанной ветки грузит модели
-    обратно тем же kcpps-механизмом. Лучшее усилие: движок выключен или без
-    админ-API — молча пропускаем, смене провайдера это не мешает.
+
+async def _engine_busy() -> bool:
+    """Занят ли движок генерацией (текст посреди ответа / SD рисует картинку).
+
+    Незанятость проверяем перед своей перезагрузкой: reload убивает идущий
+    запрос. Прогресс SD — /sdapi/v1/progress (A1111-совместимый), недописанный
+    текст — pending-вывод /api/extra/generate/check. Недоступность движка —
+    «не занят»: перезагрузка всё равно не дойдёт.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as c:
+            try:
+                r = await c.get(_engine_root() + "/sdapi/v1/progress")
+                prog = (r.json() or {}).get("progress")
+                if isinstance(prog, (int, float)) and prog > 0.01:
+                    return True
+            except (httpx.HTTPError, ValueError):
+                pass
+            try:
+                r = await c.get(_engine_root() + "/api/extra/generate/check")
+                for res in (r.json() or {}).get("results") or []:
+                    if (res or {}).get("text"):
+                        return True
+            except (httpx.HTTPError, ValueError):
+                pass
+    except Exception:
+        pass
+    return False
+
+
+async def _sync_engine_load() -> None:
+    """Выгрузить из движка модели тех ветвей, что ушли на внешние API, и вернуть их при возврате.
+
+    Мастер на внешнем API — текстовая модель не нужна: движок перезагружается
+    конфигом с nomodel (художник и голос остаются работать). Художник на
+    внешнем API — SD-модель не нужна: конфиг без sd-полей. Обе ветки внешние —
+    полная выгрузка спец-целью unload_model (VRAM/RAM свободны, процесс и
+    консоль живут, обратное переключение мгновенное). Возврат локальной ветки
+    грузит модели обратно тем же kcpps-механизмом. Лучшее усилие: движок
+    выключен, без админ-API, занят генерацией или уже перезагружается — молча
+    пропускаем (фоновая сверка доберёт), смене провайдера это не мешает.
     """
     from . import models_detect
-    all_external = provider_chain("text") == ["external"] and provider_chain("image") == ["external"]
     pick = models_detect.load_pick() or {}
-    if not pick.get("text") or bool(pick.get("unloaded")) == all_external:
-        return  # движком не пользовались или менять нечего
-    ok = False
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as c:
-            if all_external:
-                r = await c.post(_engine_root() + "/api/admin/reload_config",
-                                 json={"filename": "unload_model"})
-            else:
-                kcpps_path = models_detect.MODELS_DIR / "skazitel.kcpps"
-                kcpps_path.parent.mkdir(parents=True, exist_ok=True)
-                kcpps_path.write_text(json.dumps(models_detect.build_kcpps(pick),
-                                                 ensure_ascii=False, indent=1), encoding="utf-8")
-                r = await c.post(_engine_root() + "/api/admin/reload_config",
-                                 json={"filename": kcpps_path.name})
-        ok = r.status_code == 200
+    if not pick.get("text"):
+        return  # движком не пользовались
+    plan = _engine_load_plan(pick)
+    if plan is None:
+        return  # состояние движка уже правильное
+    want_text, want_image = plan
+    import time as _time
+    async with _engine_reload_lock:
+        if _time.time() - _engine_reload_at["ts"] < 20.0:
+            return  # движок в середине другой перезагрузки — вторую он не переживёт
+        if await _engine_busy():
+            return  # не рвём идущую генерацию — фоновая сверка повторит
+        _engine_reload_at["ts"] = _time.time()   # метка ДО отправки: второй отправитель не пройдёт
+        ok = False
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as c:
+                if want_text and want_image:
+                    r = await c.post(_engine_root() + "/api/admin/reload_config",
+                                     json={"filename": "unload_model"})
+                else:
+                    kcpps_path = models_detect.MODELS_DIR / "skazitel.kcpps"
+                    kcpps_path.parent.mkdir(parents=True, exist_ok=True)
+                    kcpps_path.write_text(json.dumps(
+                        models_detect.build_kcpps(pick, drop_text=want_text, drop_image=want_image),
+                        ensure_ascii=False, indent=1), encoding="utf-8")
+                    r = await c.post(_engine_root() + "/api/admin/reload_config",
+                                     json={"filename": kcpps_path.name})
+            ok = r.status_code == 200
+            if ok:
+                try:
+                    ok = bool((r.json() or {}).get("success"))
+                except ValueError:
+                    ok = False
+        except Exception:
+            return
         if ok:
-            try:
-                ok = bool((r.json() or {}).get("success"))
-            except ValueError:
-                ok = False
-    except Exception:
-        return
-    if ok:
-        models_detect.save_pick({**pick, "unloaded": all_external})
+            # pick перечитываем и меняем точечно: за окно запроса его мог
+            # переписать горячий обмен (CLAUDE.md #11 — load-modify-save)
+            fresh = models_detect.load_pick() or pick
+            state = ("full" if want_text and want_image
+                     else "text" if want_text else "image" if want_image else False)
+            models_detect.save_pick({**fresh, "unloaded": state})
 
 
 _engine_reload_at: dict[str, float] = {"ts": 0.0}   # предохранитель от двойного применения
+_engine_reload_lock = asyncio.Lock()   # один reload_config в полёте: pick, kcpps и движок — общие
 
 
 @app.put("/api/engine/models")
@@ -363,7 +496,9 @@ async def engine_models(req: EngineModelsReq) -> dict[str, Any]:
 
     Выбранные модели уходят в stack/models/skazitel.kcpps и админ-API движка
     (reload_config): старые выгружаются, новые грузятся в том же процессе —
-    ресурсы держат только активные модели. Неизменный выбор — no-op.
+    ресурсы держат только активные модели. Ветки на внешних API не грузятся
+    (конфиг с nomodel / без sd-полей — как их видит _engine_load_plan).
+    Неизменный выбор — no-op.
     """
     from . import models_detect
     # скан/подбор могут резолвить ярлыки и читать заголовки GGUF — не в event loop;
@@ -403,45 +538,57 @@ async def engine_models(req: EngineModelsReq) -> dict[str, Any]:
             models_detect.PICK_PATH.unlink()
         return HTTPException(status, reason)
 
+    # ветки на внешних API грузить незачем: конфиг и пометка pick — по плану
+    # провайдеров (например, внешний мастер -> сразу nomodel, без загрузки
+    # текстовой модели, которую фоновая сверка тут же выгрузила бы)
+    plan = _engine_load_plan(new_pk)
+    drop_text, drop_image = plan if plan is not None else (False, False)
+    state = ("full" if drop_text and drop_image
+             else "text" if drop_text else "image" if drop_image else False)
     kcpps_path = models_detect.MODELS_DIR / "skazitel.kcpps"
-    kcpps_path.parent.mkdir(parents=True, exist_ok=True)
-    kcpps_path.write_text(json.dumps(models_detect.build_kcpps(new_pk), ensure_ascii=False,
-                                     indent=1), encoding="utf-8")
-    models_detect.save_pick(new_pk)
-    import time as _time
-    now = _time.time()
-    if now - _engine_reload_at["ts"] < 20.0:
-        # лаунчер koboldcpp не переживает вторую перезагрузку посреди рестарта
-        # от первой (молча умирает) — быстрый повтор не отправляем в движок
-        return {"changed": True, "accepted": True, "reloading": True,
-                "text": new_pk["text"], "image": new_pk.get("image"),
-                "style": new_pk.get("style")}
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as c:
-            r = await c.post(_engine_root() + "/api/admin/reload_config",
-                             json={"filename": kcpps_path.name})
-    except httpx.HTTPError as exc:
-        raise rollback_pick(f"движок не запущен или не отвечает ({type(exc).__name__}) — "
-                            f"выбор не применён; запустите его run_kobold.bat", 503) from exc
-    if r.status_code in (404, 405):
-        raise rollback_pick("движок запущен без админ-API смены моделей: закройте и откройте "
-                            "консоль движка (run_kobold.bat) один раз — дальше модели можно "
-                            "менять отсюда без перезапусков", 409)
-    _engine_reload_at["ts"] = now   # отправлена — отсчёт предохранителя
-    body: dict = {}
-    try:
-        body = r.json() or {}
-    except ValueError:
-        pass
-    if r.status_code != 200 or not body.get("success"):
-        raise rollback_pick(f"движок отклонил перезагрузку (HTTP {r.status_code})", 502)
+    async with _engine_reload_lock:
+        kcpps_path.parent.mkdir(parents=True, exist_ok=True)
+        kcpps_path.write_text(json.dumps(
+            models_detect.build_kcpps(new_pk, drop_text=drop_text, drop_image=drop_image),
+            ensure_ascii=False, indent=1), encoding="utf-8")
+        models_detect.save_pick({**new_pk, "unloaded": state})
+        import time as _time
+        now = _time.time()
+        if now - _engine_reload_at["ts"] < 20.0:
+            # лаунчер koboldcpp не переживает вторую перезагрузку посреди рестарта
+            # от первой (молча умирает) — быстрый повтор не отправляем в движок;
+            # выбор уже в pick/kcpps, и если рестарт ещё не прочитал файл —
+            # возьмёт его этой же загрузкой
+            return {"changed": True, "accepted": True, "reloading": True,
+                    "text": new_pk["text"], "image": new_pk.get("image"),
+                    "style": new_pk.get("style"), "unloaded": state or None}
+        _engine_reload_at["ts"] = now   # метка ДО отправки: конкурент не пройдёт
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as c:
+                r = await c.post(_engine_root() + "/api/admin/reload_config",
+                                 json={"filename": kcpps_path.name})
+        except httpx.HTTPError as exc:
+            raise rollback_pick(f"движок не запущен или не отвечает ({type(exc).__name__}) — "
+                                f"выбор не применён; запустите его run_kobold.bat", 503) from exc
+        if r.status_code in (404, 405):
+            raise rollback_pick("движок запущен без админ-API смены моделей: закройте и откройте "
+                                "консоль движка (run_kobold.bat) один раз — дальше модели можно "
+                                "менять отсюда без перезапусков", 409)
+        body: dict = {}
+        try:
+            body = r.json() or {}
+        except ValueError:
+            pass
+        if r.status_code != 200 or not body.get("success"):
+            raise rollback_pick(f"движок отклонил перезагрузку (HTTP {r.status_code})", 502)
 
     # стиль приложения подстраивается под нового художника, чтобы не горел рассинхрон
     if new_pk.get("style") in images.STYLES and config.image_style != new_pk["style"]:
         config.image_style = new_pk["style"]  # type: ignore[assignment]
         save_config(config)
     return {"changed": True, "accepted": True, "text": new_pk["text"],
-            "image": new_pk.get("image"), "style": new_pk.get("style")}
+            "image": new_pk.get("image"), "style": new_pk.get("style"),
+            "unloaded": state or None}
 
 
 @app.get("/api/settings-list")
@@ -3003,7 +3150,7 @@ async def _apply_provider(kind: str, provider: str, base_url: str, model: str,
     if report["applied"]:
         save_config(config)  # ключи в файл не попадают: их там просто нет
         try:
-            await _sync_engine_load()  # обе ветки внешние -> модели выгрузить, вернулись -> грузить
+            await _sync_engine_load()  # внешняя ветка -> лишние модели выгрузить, вернулись -> грузить
         except Exception:
             pass  # управление моделями движка — лучшее усилие, режим это не ломает
     return report

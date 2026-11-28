@@ -148,6 +148,14 @@ SAVES = Path(tempfile.mkdtemp(prefix="skazitel_api_test_"))
 _saved_saves_dir = cfg.config.saves_dir
 cfg.config.saves_dir = SAVES
 
+# реальные stack/models_pick.json и skazitel.kcpps тоже не трогаем: выгрузка
+# моделей по веткам внешних API пишет в оба — уводим на временный остров
+import app.models_detect as md_glob  # noqa: E402
+_md_island = Path(tempfile.mkdtemp(prefix="skazitel_md_test_"))
+_saved_md_glob = (md_glob.MODELS_DIR, md_glob.PICK_PATH)
+md_glob.MODELS_DIR = _md_island
+md_glob.PICK_PATH = _md_island / "models_pick.json"
+
 _save_calls = {"n": 0}
 _real_save_config = main_mod.save_config
 main_mod.save_config = lambda c: _save_calls.update(n=_save_calls["n"] + 1)  # noqa: E731
@@ -1347,6 +1355,10 @@ try:
     mdir27 = Path(tempfile.mkdtemp(prefix="sk_hotswap_"))
     saved27 = (md27.MODELS_DIR, md27.PICK_PATH)
     saved_cfg27 = (cfg.config.sd_base_url, cfg.config.llm_base_url, cfg.config.image_style)
+    saved_prov27 = (cfg.config.llm_provider, cfg.config.image_provider)
+    # детерминизм: внешний мастер менял бы kcpps горячего обмена на nomodel
+    cfg.config.llm_provider = "local"
+    cfg.config.image_provider = "local"
     try:
         def fake27(name, size):
             (mdir27 / name).write_bytes(b"\0" * size)
@@ -1476,9 +1488,10 @@ try:
     finally:
         md27.MODELS_DIR, md27.PICK_PATH = saved27
         cfg.config.sd_base_url, cfg.config.llm_base_url, cfg.config.image_style = saved_cfg27
+        cfg.config.llm_provider, cfg.config.image_provider = saved_prov27
         shutil.rmtree(mdir27, ignore_errors=True)
 
-    # ---------- T28. выгрузка моделей, когда обе ветки на внешних API ----------
+    # ---------- T28. выгрузка моделей по веткам внешних API ----------
     print("T28 выгрузка моделей движка")
     from app import models_detect as md28
     mdir28 = Path(tempfile.mkdtemp(prefix="sk_unload_"))
@@ -1493,30 +1506,165 @@ try:
         ENG.update(admin=True, reloads=[], next_model="qwen3-30b-a3b-q4_k_m.gguf")
         cfg.config.llm_provider = "local"   # детерминизм: прошлые секции могли оставить внешние ветки
         cfg.config.image_provider = "local"
-        r = client.put("/api/settings/llm", json={"provider": "external", "base_url": FAKE, "model": "good-model"})
-        check("выгрузка: мастер внешний применён", r.json().get("applied") is True, str(r.json())[:160])
-        check("выгрузка: одна внешняя ветка — выгрузки ещё нет", ENG["reloads"] == [], str(ENG["reloads"]))
-        r = client.put("/api/settings/image", json={"provider": "external", "base_url": FAKE, "model": "gpt-image-1"})
-        check("выгрузка: художник внешний применён", r.json().get("applied") is True, str(r.json())[:160])
-        check("выгрузка: обе внешние -> unload_model в движок",
-              len(ENG["reloads"]) == 1 and ENG["reloads"][0].get("filename") == "unload_model",
-              str(ENG["reloads"]))
-        check("выгрузка: pick помечен", md28.load_pick().get("unloaded") is True, "")
 
-        ENG["reloads"] = []
+        # мастер ушёл на внешний API, художник локальный: текстовая модель
+        # движка не нужна — nomodel-конфиг, художник продолжает работать
+        main_mod._engine_reload_at["ts"] = 0.0
         r = client.put("/api/settings/llm", json={"provider": "external", "base_url": FAKE, "model": "good-model"})
-        check("выгрузка: повторное применение — движок не дёргается", ENG["reloads"] == [], str(ENG["reloads"]))
-
-        r = client.put("/api/settings/llm", json={"provider": "local"})
-        check("возврат: локальный мастер применён", r.json().get("applied") is True, str(r.json())[:160])
-        check("возврат: модели грузятся обратно (kcpps)",
+        check("выгрузка текста: внешний мастер применён", r.json().get("applied") is True, str(r.json())[:160])
+        check("выгрузка текста: reload_config с nomodel-конфигом",
               len(ENG["reloads"]) == 1 and ENG["reloads"][0].get("filename") == "skazitel.kcpps",
               str(ENG["reloads"]))
         ks28 = json.loads((mdir28 / "skazitel.kcpps").read_text(encoding="utf-8"))
-        check("возврат: kcpps с прежним мастером и художником",
-              ks28["model"].endswith("qwen3-30b-a3b-q4_k_m.gguf")
+        check("выгрузка текста: kcpps с nomodel и художником, без мастера",
+              ks28.get("nomodel") is True and "model" not in ks28
+              and ks28.get("sdmodel", "").endswith("z-image-Q8_0.gguf"), str(ks28)[:140])
+        check("выгрузка текста: pick помечен text", md28.load_pick().get("unloaded") == "text", "")
+
+        ENG["reloads"] = []
+        r = client.put("/api/settings/llm", json={"provider": "external", "base_url": FAKE, "model": "good-model"})
+        check("выгрузка текста: повторное применение — движок не дёргается",
+              ENG["reloads"] == [], str(ENG["reloads"]))
+
+        # возврат локального мастера грузит текстовую модель обратно
+        main_mod._engine_reload_at["ts"] = 0.0
+        r = client.put("/api/settings/llm", json={"provider": "local"})
+        check("возврат текста: локальный мастер применён", r.json().get("applied") is True, str(r.json())[:160])
+        check("возврат текста: полный kcpps (мастер + художник)",
+              len(ENG["reloads"]) == 1 and ENG["reloads"][0].get("filename") == "skazitel.kcpps",
+              str(ENG["reloads"]))
+        ks28 = json.loads((mdir28 / "skazitel.kcpps").read_text(encoding="utf-8"))
+        check("возврат текста: kcpps с прежним мастером и художником",
+              "nomodel" not in ks28
+              and ks28["model"].endswith("qwen3-30b-a3b-q4_k_m.gguf")
               and ks28["sdmodel"].endswith("z-image-Q8_0.gguf"), str(ks28)[:140])
-        check("возврат: пометка выгрузки снята", not md28.load_pick().get("unloaded"), "")
+        check("возврат текста: пометка выгрузки снята", not md28.load_pick().get("unloaded"), "")
+
+        # художник на внешний API, мастер локальный: SD-модель не нужна
+        ENG["reloads"] = []
+        main_mod._engine_reload_at["ts"] = 0.0
+        r = client.put("/api/settings/image", json={"provider": "external", "base_url": FAKE, "model": "gpt-image-1"})
+        check("выгрузка SD: внешний художник применён", r.json().get("applied") is True, str(r.json())[:160])
+        ks28 = json.loads((mdir28 / "skazitel.kcpps").read_text(encoding="utf-8"))
+        check("выгрузка SD: kcpps без sd-полей, мастер на месте",
+              "sdmodel" not in ks28 and "nomodel" not in ks28
+              and ks28["model"].endswith("qwen3-30b-a3b-q4_k_m.gguf"), str(ks28)[:140])
+        check("выгрузка SD: pick помечен image", md28.load_pick().get("unloaded") == "image", "")
+
+        # обе ветки внешние — полная выгрузка спец-целью unload_model
+        ENG["reloads"] = []
+        main_mod._engine_reload_at["ts"] = 0.0
+        r = client.put("/api/settings/llm", json={"provider": "external", "base_url": FAKE, "model": "good-model"})
+        check("полная выгрузка: внешний мастер применён", r.json().get("applied") is True, str(r.json())[:160])
+        check("полная выгрузка: unload_model в движок",
+              len(ENG["reloads"]) == 1 and ENG["reloads"][0].get("filename") == "unload_model",
+              str(ENG["reloads"]))
+        check("полная выгрузка: pick помечен full", md28.load_pick().get("unloaded") == "full", "")
+
+        # из полной выгрузки художник возвращается отдельно: nomodel + sd
+        ENG["reloads"] = []
+        main_mod._engine_reload_at["ts"] = 0.0
+        r = client.put("/api/settings/image", json={"provider": "local"})
+        check("возврат художника: применён", r.json().get("applied") is True, str(r.json())[:160])
+        ks28 = json.loads((mdir28 / "skazitel.kcpps").read_text(encoding="utf-8"))
+        check("возврат художника: kcpps с nomodel и художником",
+              ks28.get("nomodel") is True and "model" not in ks28
+              and ks28.get("sdmodel", "").endswith("z-image-Q8_0.gguf"), str(ks28)[:140])
+        check("возврат художника: pick помечен text", md28.load_pick().get("unloaded") == "text", "")
+
+        # и финальный возврат мастера — снова полный kcpps
+        ENG["reloads"] = []
+        main_mod._engine_reload_at["ts"] = 0.0
+        r = client.put("/api/settings/llm", json={"provider": "local"})
+        check("финал: локальный мастер применён", r.json().get("applied") is True, str(r.json())[:160])
+        ks28 = json.loads((mdir28 / "skazitel.kcpps").read_text(encoding="utf-8"))
+        check("финал: полный kcpps и пометка снята",
+              "nomodel" not in ks28 and "sdmodel" in ks28
+              and not md28.load_pick().get("unloaded"), str(ks28)[:140])
+
+        # план: старые булевы пометки pick читаются как полная выгрузка
+        pk_old = {**md28.load_pick(), "unloaded": True}
+        plan = main_mod._engine_load_plan(pk_old)
+        check("план: старая пометка True требует возврата моделей", plan == (False, False), str(plan))
+        plan = main_mod._engine_load_plan(md28.load_pick())
+        check("план: согласованное состояние — движок не трогаем", plan is None, str(plan))
+
+        # план: обе внешние без художника — полная выгрузка не ограничена
+        # (гейт nomodel не должен её блокировать — регрессия текстовых игроков)
+        pk_noimg = {**md28.load_pick(), "image": None, "image_path": None}
+        cfg.config.llm_provider, cfg.config.image_provider = "external", "external"
+        check("план: обе внешние без художника -> полная выгрузка",
+              main_mod._engine_load_plan(pk_noimg) == (True, True),
+              str(main_mod._engine_load_plan(pk_noimg)))
+        check("план: старая пометка true при обеих внешних без художника -> уже правильно",
+              main_mod._engine_load_plan({**pk_noimg, "unloaded": True}) is None, "")
+        cfg.config.llm_provider, cfg.config.image_provider = "local", "local"
+        check("план: мастер внешний, художника нет -> движок не трогаем (озвучка жива)",
+              main_mod._engine_load_plan(pk_noimg) is None,
+              str(main_mod._engine_load_plan(pk_noimg)))
+
+        # статус: nomodel-движок отвечает inactive — нормализуем в null
+        ENG["model"] = "inactive.gguf"
+        st = client.get("/api/engine/models/status").json()
+        check("статус: inactive -> model null", st.get("up") is True and st.get("model") is None, str(st))
+        ENG["model"] = "qwen3-30b-a3b-q4_k_m.gguf"
+
+        # примиритель: двойное подтверждение, оседание после чужой перезагрузки
+        cfg.config.llm_provider, cfg.config.image_provider = "external", "local"
+        md28.save_pick({**md28.load_pick(), "unloaded": False})
+        import asyncio as _aio
+        real_lock28 = main_mod._engine_reload_lock
+        main_mod._engine_reload_lock = _aio.Lock()   # свой цикл — свой замок
+        try:
+            main_mod._engine_reload_at["ts"] = 0.0
+            ENG["reloads"] = []
+            n1 = _aio.run(main_mod._engine_reconcile_once(0))
+            check("примиритель: первое рассогласование только считает", (n1, ENG["reloads"]) == (1, []),
+                  f"{n1} {ENG['reloads']}")
+            n2 = _aio.run(main_mod._engine_reconcile_once(n1))
+            check("примиритель: второе подряд -> выгрузка текста (nomodel)",
+                  n2 == 0 and len(ENG["reloads"]) == 1
+                  and md28.load_pick().get("unloaded") == "text", f"{n2} {ENG['reloads']}")
+            n3 = _aio.run(main_mod._engine_reconcile_once(0))
+            check("примиритель: согласованное состояние — пустой тик",
+                  (n3, len(ENG["reloads"])) == (0, 1), f"{n3} {ENG['reloads']}")
+            # оседание: сразу после чужой перезагрузки не дёргаем движок
+            cfg.config.image_provider = "external"
+            import time as _t28
+            main_mod._engine_reload_at["ts"] = _t28.time()
+            ENG["reloads"] = []
+            m1 = _aio.run(main_mod._engine_reconcile_once(0))
+            m2 = _aio.run(main_mod._engine_reconcile_once(m1))
+            check("примиритель: оседание после перезагрузки — reload не уходит",
+                  (m1, m2, ENG["reloads"]) == (1, 2, []), f"{m1} {m2} {ENG['reloads']}")
+            main_mod._engine_reload_at["ts"] = 0.0
+            m3 = _aio.run(main_mod._engine_reconcile_once(m2))
+            check("примиритель: осело -> полная выгрузка",
+                  m3 == 0 and len(ENG["reloads"]) == 1
+                  and ENG["reloads"][0].get("filename") == "unload_model"
+                  and md28.load_pick().get("unloaded") == "full", f"{m3} {ENG['reloads']}")
+        finally:
+            main_mod._engine_reload_lock = real_lock28
+        cfg.config.llm_provider, cfg.config.image_provider = "external", "local"
+
+        # горячая смена при внешнем мастере: сразу nomodel, без загрузки текста
+        (mdir28 / "pony-v6-xl-Q8_0.gguf").write_bytes(b"\0" * 700)
+        md28.save_pick({**md28.load_pick(), "unloaded": "text"})
+        saved_style28 = cfg.config.image_style
+        main_mod._engine_reload_at["ts"] = 0.0
+        ENG["reloads"] = []
+        r = client.put("/api/engine/models", json={"text": "", "image": "pony-v6-xl-Q8_0.gguf"})
+        j = r.json()
+        check("hot-swap: принят", j.get("changed") is True and j.get("accepted") is True, str(j)[:160])
+        check("hot-swap: не грузит текст (unloaded=text)", j.get("unloaded") == "text", str(j)[:160])
+        ks28 = json.loads((mdir28 / "skazitel.kcpps").read_text(encoding="utf-8"))
+        check("hot-swap: kcpps nomodel с новым художником",
+              ks28.get("nomodel") is True and ks28.get("sdmodel", "").endswith("pony-v6-xl-Q8_0.gguf"),
+              str(ks28)[:140])
+        check("hot-swap: ровно один reload (без очереди на вторую выгрузку)",
+              len(ENG["reloads"]) == 1, str(ENG["reloads"]))
+        check("hot-swap: pick помечен text", md28.load_pick().get("unloaded") == "text", "")
+        cfg.config.image_style = saved_style28
     finally:
         md28.MODELS_DIR, md28.PICK_PATH = saved28
         shutil.rmtree(mdir28, ignore_errors=True)
@@ -1679,6 +1827,8 @@ try:
 finally:
     restore_cfg()
     cfg.config.saves_dir = _saved_saves_dir
+    md_glob.MODELS_DIR, md_glob.PICK_PATH = _saved_md_glob
+    shutil.rmtree(_md_island, ignore_errors=True)
     main_mod.save_config = _real_save_config
     llm._local = SAVED_LOCAL
     shutil.rmtree(SAVES, ignore_errors=True)
