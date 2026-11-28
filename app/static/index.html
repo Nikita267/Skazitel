@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
-<link rel="stylesheet" href="style.css?v=45">
+<link rel="stylesheet" href="style.css?v=46">
 </head>
 <body>
 
@@ -249,12 +249,23 @@
       </section>
 
       <section class="side-sec">
+        <h3 class="side-sub">Ход</h3>
         <div class="sidebtns">
           <button data-onclick="hintChoices"><span data-ic="bulb"></span>Подсказать действия</button>
           <button data-onclick="genLoot"><span data-ic="gem"></span>Генератор находок</button>
+        </div>
+        <h3 class="side-sub">Мир</h3>
+        <div class="sidebtns">
           <button data-onclick="openCodex"><span data-ic="book"></span>Кодекс мира</button>
           <button data-onclick="openTaboos"><span data-ic="shieldOff"></span>Стоп-темы</button>
           <button data-onclick="openMemory"><span data-ic="scroll"></span>Летопись и тома</button>
+        </div>
+        <h3 class="side-sub">Рассказ</h3>
+        <div class="sidebtns">
+          <button data-onclick="openMarkup"><span data-ic="eye"></span>Отображение рассказа</button>
+        </div>
+        <h3 class="side-sub">Память</h3>
+        <div class="sidebtns">
           <button data-onclick="exportStory"><span data-ic="fileDown"></span>Экспорт истории (.md)</button>
           <button data-onclick="exportStoryHTML"><span data-ic="download"></span>История книгой (.html)</button>
           <button data-onclick="openBackups"><span data-ic="clock"></span>История версий</button>
@@ -278,6 +289,37 @@
       <button id="dlg-cancel">Отмена</button>
       <button id="dlg-ok" class="primary">ОК</button>
     </div>
+  </div>
+</div>
+
+<!-- ===== МОДАЛКА: ТЕМА HTML-КНИГИ ===== -->
+<div id="book-modal" class="modal" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true">
+    <header class="modal-head">
+      <h2><span data-ic="download"></span>История книгой</h2>
+      <button class="icon-btn" data-onclick="closeBook" title="Закрыть"><span data-ic="close"></span></button>
+    </header>
+    <p class="muted">Одним самодостаточным файлом с иллюстрациями — в какой переплёт?</p>
+    <div class="sidebtns">
+      <button data-onclick="exportBookTheme" data-arg="dark"><span data-ic="moon"></span>Тёмная — как интерфейс</button>
+      <button data-onclick="exportBookTheme" data-arg="light"><span data-ic="sun"></span>Светлая — кремовая бумага</button>
+      <button data-onclick="exportBookTheme" data-arg="neon"><span data-ic="spark"></span>Неоновая — чёрная с неоном</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== МОДАЛКА: ОТОБРАЖЕНИЕ РАССКАЗА ===== -->
+<div id="markup-modal" class="modal" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true">
+    <header class="modal-head">
+      <h2><span data-ic="eye"></span>Отображение рассказа</h2>
+      <button class="icon-btn" data-onclick="closeMarkup" title="Закрыть"><span data-ic="close"></span></button>
+    </header>
+    <p class="muted">Разметка мастера в чате. Настройка общая для всех партий, применяется сразу.</p>
+    <div id="markup-opts" class="markup-opts"></div>
+    <footer class="modal-foot">
+      <button data-onclick="closeMarkup">Закрыть</button>
+    </footer>
   </div>
 </div>
 
@@ -591,7 +633,7 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="icons.js?v=45"></script>
-<script src="app.js?v=45"></script>
+<script src="icons.js?v=46"></script>
+<script src="app.js?v=46"></script>
 </body>
 </html>

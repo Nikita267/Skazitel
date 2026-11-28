@@ -140,7 +140,8 @@ for (const m of js.matchAll(/class="([^"]*)"/g)) {
 for (const m of js.matchAll(/classList\.(?:add|toggle|remove|contains)\(\s*(["'])([\w-]+)\1/g)) usedClasses.add(m[2]);
 // классы-состояния, которые код ставит через интерполяцию в class="… ${…}"
 for (const c of ["fail", "low", "warn", "crit", "off", "done", "failed", "editing", "show", "ok", "err", "info",
-  "empty", "last", "on", "danger", "primary", "active", "muted", "wide", "grow", "inline", "system", "user", "ai", "rollmsg"]) usedClasses.add(c);
+  "empty", "last", "on", "danger", "primary", "active", "muted", "wide", "grow", "inline", "system", "user", "ai", "rollmsg",
+  "up", "down"]) usedClasses.add(c);
 // Базовые классы, которые ставятся на элемент вместе с состоянием и потому
 // встречаются в коде только внутри интерполяций (class="portrait ${…}",
 // class="quest ${…}", class="cube ${…}"). Перечислены явно: если добавить в CSS

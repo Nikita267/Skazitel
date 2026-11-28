@@ -709,6 +709,69 @@ h3 .qbtn { margin-left: 6px; }
 
 #memory-prompt { width: 100%; margin-bottom: 8px; }
 
+/* ---------- Волна 3: эволюция тёмной ---------- */
+/* главы-«корешки»: нить сквозь узлы, активная глава — золотая пульсирующая печать */
+.chapters-bar { display: flex; align-items: center; gap: 0; overflow-x: auto;
+  padding: 10px 12px 4px; position: relative; }
+.chapter-dot { position: relative; z-index: 1; flex: none; width: 30px; height: 30px;
+  border-radius: 50%; border: 1px solid var(--gold-dim); background: var(--panel);
+  color: var(--muted); font: italic 13px var(--serif); cursor: pointer;
+  transition: transform .12s ease, border-color .12s ease; }
+.chapters-bar:not(:empty)::before { content: ""; position: absolute; left: 16px;
+  right: 16px; top: 24px; height: 1px;
+  background: linear-gradient(90deg, transparent, var(--gold-dim) 12%, var(--gold-dim) 88%, transparent); }
+.chapter-dot + .chapter-dot { margin-left: 14px; }
+.chapter-dot:hover { transform: translateY(-2px); border-color: var(--gold); color: var(--gold); }
+.chapter-dot.active { border-color: var(--gold); color: var(--gold);
+  background: var(--gold-soft); animation: seal-pulse 2.6s ease-in-out infinite; }
+@keyframes seal-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(212, 176, 106, .35); }
+  50% { box-shadow: 0 0 0 6px rgba(212, 176, 106, 0); }
+}
+
+/* кодекс: карточки с инициалом-kind-кругом */
+.codex-row { display: grid; grid-template-columns: 40px 1fr; gap: 10px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 10px 12px; margin-bottom: 8px; align-items: start;
+  transition: transform .12s ease, border-color .12s ease; }
+.codex-row:hover { border-color: var(--gold-dim); transform: translateY(-1px); }
+.codex-glyph { width: 40px; height: 40px; border-radius: 50%; display: flex;
+  align-items: center; justify-content: center; font: italic 18px var(--serif);
+  background: var(--panel2); color: var(--gold); border: 1px solid var(--border); }
+.codex-row .codex-kind { grid-column: 2; }
+.codex-row b { grid-column: 2; }
+.codex-row .codex-text { grid-column: 2; }
+.codex-row .codex-btns { grid-column: 2; }
+.codex-row > .codex-glyph { grid-row: 1 / span 4; grid-column: 1; }
+
+/* микроанимации */
+.msg { animation: msg-in .18s ease-out; }
+@keyframes msg-in {
+  from { opacity: 0; transform: translateY(2px); }
+  to { opacity: 1; transform: none; }
+}
+.typing { color: var(--muted); font-style: italic; }
+.typing::after { content: "···"; animation: dots-blink 1.2s steps(3, end) infinite; }
+@keyframes dots-blink { 0% { opacity: .2; } 50% { opacity: 1; } 100% { opacity: .2; } }
+
+/* разметка рассказа */
+.mbar { margin: 6px 0; }
+.mbar .mtrack { height: 8px; border-radius: 999px; background: var(--panel2);
+  border: 1px solid var(--border); overflow: hidden; }
+.mbar .mtrack i { display: block; height: 100%;
+  background: linear-gradient(90deg, var(--gold-dim), var(--gold)); }
+.mbar-cap { display: block; font-size: 11px; color: var(--muted); margin-top: 2px; }
+.mtag { display: inline-block; font-size: .85em; padding: 0 6px; margin: 0 1px;
+  border: 1px solid var(--border); border-radius: 999px; color: var(--blue);
+  background: var(--blue-soft); }
+.mnum { font-variant-numeric: tabular-nums; font-weight: 600; }
+.mnum.up { color: var(--green); }
+.mnum.down { color: var(--red); }
+.markup-opts { display: flex; flex-direction: column; gap: 10px; }
+.side-sub { font-size: 11px; text-transform: uppercase; letter-spacing: 1px;
+  color: var(--muted); margin: 12px 0 6px; font-family: var(--sans); font-weight: 600; }
+.side-sec .side-sub:first-child { margin-top: 0; }
+
 /* ---------- Волна 2: снаряжение, находки, ИИ-игроки ---------- */
 .equip-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 4px; }
 .equip-slot { border: 1px dashed var(--border); border-radius: var(--radius-sm);

@@ -79,6 +79,16 @@ const fmt = {
   },
 };
 
+// Живые подписи фаз хода: 2–3 варианта на фазу, выбор случайный
+const PHASE_FLAVOR = {
+  memory: ["листает летопись…", "перечитывает былые главы…"],
+  judge: ["взвешивает шансы…", "приглядывается к проверке…", "вертит кубик в пальцах…"],
+  companion: ["спутник раздумывает…", "спутник оглядывается по сторонам…"],
+  ai_players: ["сопартийцы решают…", "ИИ-герои совещаются…"],
+  narrate: ["мастер пишет главу…", "выводит пером строку за строкой…", "слагает слова…"],
+  settle: ["записывает итоги в журнал…", "подбивает добычу и раны…"],
+};
+
 const MODE_META = {
   classic: { icon: "dice", name: "Классика" },
   novel: { icon: "book", name: "Новелла" },
@@ -557,6 +567,8 @@ const ui = {
       if (p.round !== undefined && p.round) $("#mp-round").textContent = `· раунд ${p.round}`;
       this._mpWait();
     } else if (event === "phase") {
+      const opts = PHASE_FLAVOR[p.phase] || [];
+      const line = opts.length ? opts[Math.floor(Math.random() * opts.length)] : "мастер ведёт рассказ";
       if (p.phase === "narrate") {
         this._mpNarrating = true;
         if (!this._mpBody) {
@@ -564,11 +576,13 @@ const ui = {
           el.className = "msg ai";
           el.innerHTML = `<div class="who"><span>Мастер</span></div><div class="body"></div>`;
           this._mpBody = $(".body", el);
-          this._mpBody.innerHTML = `<span class="typing">Мастер ведёт рассказ</span>`;
+          this._mpBody.innerHTML = `<span class="typing">${this.esc(line)}</span>`;
           chat.appendChild(el);
           this._mpText = "";
           this.scrollChat("smooth");
         }
+      } else if (this._mpBody && !this._mpText) {
+        this._mpBody.innerHTML = `<span class="typing">${this.esc(line)}</span>`;
       }
       this._mpWait();
     } else if (event === "token") {
@@ -1548,6 +1562,8 @@ const ui = {
     const RE_LI = /^\s*(?:[-*\u2022]|\d+[.)])\s+(.*)$/;
     const RE_QUOTE = /^\s*>\s?(.*)$/;
     const RE_RULE = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/;
+    // прогресс-бар: строка из блоков █░▓ (LitRPG-стиль мастера)
+    const RE_BAR = /^\s*[▀-▟% \d]{4,}\s*$/;
     let list = null;
     let para = [];
 
@@ -1575,12 +1591,44 @@ const ui = {
         list.appendChild(this._richInline("li", li[1]));
         continue;
       }
+      if (this._mk("bars") && RE_BAR.test(line) && /█/.test(line)) {
+        const bar = this._barEl(line);
+        if (bar) { flushPara(); flushList(); container.appendChild(bar); continue; }
+      }
       flushList();
       const quote = line.match(RE_QUOTE);
       if (quote) { container.appendChild(this._richInline("blockquote", quote[1])); continue; }
       para.push(line);
     }
     flushPara(); flushList();
+  },
+
+  // тумблеры отображения рассказа: localStorage, по умолчанию всё включено
+  _mk(key) {
+    try { return LS.get("mk_" + key, "1") === "1"; }
+    catch (e) { return true; }   // вне браузера (тесты разметки) — всё включено
+  },
+
+  _barEl(line) {
+    const blocks = (line.match(/[▀-▟]/g) || []);
+    const full = (line.match(/█/g) || []).length;
+    if (blocks.length < 4 || !full) return null;
+    const label = line.replace(/[▀-▟]/g, "").trim();
+    const wrap = document.createElement("div");
+    wrap.className = "mbar" + (label ? " labeled" : "");
+    const track = document.createElement("div");
+    track.className = "mtrack";
+    const fill = document.createElement("i");
+    fill.style.width = Math.round(100 * full / blocks.length) + "%";
+    track.appendChild(fill);
+    wrap.appendChild(track);
+    if (label) {
+      const cap = document.createElement("span");
+      cap.className = "mbar-cap";
+      cap.textContent = label;
+      wrap.appendChild(cap);
+    }
+    return wrap;
   },
 
   _richInline(tag, text) {
@@ -1591,7 +1639,7 @@ const ui = {
     let last = 0;
     let m;
     while ((m = re.exec(text)) !== null) {
-      if (m.index > last) el.appendChild(document.createTextNode(text.slice(last, m.index)));
+      if (m.index > last) this._inlineTail(el, text.slice(last, m.index));
       const tok = m[0];
       const fence = tok.startsWith("**") || tok.startsWith("__") ? 2 : 1;
       const inner = tok.slice(fence, tok.length - fence);
@@ -1601,7 +1649,7 @@ const ui = {
       el.appendChild(child);
       last = m.index + tok.length;
     }
-    if (last < text.length) el.appendChild(document.createTextNode(text.slice(last)));
+    if (last < text.length) this._inlineTail(el, text.slice(last));
     // подсветка известных имён — только в текстовых узлах
     // подсветка известных имён — в текстовых узлах на любой глубине
     // (например, внутри <em>, который создали выше)
@@ -1609,7 +1657,40 @@ const ui = {
     return el;
   },
 
+  // обычный текст без строчной разметки: метки [..] и числа ±N/% — тонкой подсветкой
+  _inlineTail(el, text) {
+    if (!this._mk("tags") && !this._mk("nums")) {
+      el.appendChild(document.createTextNode(text));
+      return;
+    }
+    const re = /(\[[^\]\n]{1,30}\])|((?<![\p{L}\p{N}])[+-]?\d+\s?(?:%|hp|xp|зол(?:ота|ото)?|монет)\b|(?<![\p{L}\p{N}])\d+%)/giu;
+    let last = 0;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > last) el.appendChild(document.createTextNode(text.slice(last, m.index)));
+      const tok = m[0];
+      if (tok.startsWith("[")) {
+        if (this._mk("tags")) {
+          const span = document.createElement("span");
+          span.className = "mtag";
+          span.textContent = tok.slice(1, -1);
+          el.appendChild(span);
+        } else el.appendChild(document.createTextNode(tok));
+      } else {
+        if (this._mk("nums")) {
+          const span = document.createElement("span");
+          span.className = "mnum" + (tok.includes("-") && !tok.includes("+") ? " down" : " up");
+          span.textContent = tok;
+          el.appendChild(span);
+        } else el.appendChild(document.createTextNode(tok));
+      }
+      last = m.index + tok.length;
+    }
+    if (last < text.length) el.appendChild(document.createTextNode(text.slice(last)));
+  },
+
   _highlightIn(root) {
+    if (!this._mk("npcs")) return;
     for (const node of [...root.childNodes]) {
       if (node.nodeType === Node.TEXT_NODE) {
         const frag = this._npcFragment(node.textContent);
@@ -1805,7 +1886,7 @@ const ui = {
     // НПС, встреченные в истории (заводятся автоматически из рассказа мастера)
     const npcs = (this.game.lore || []).filter((e) => e.enabled);
     const npcList = npcs.map((e) => `
-      <div class="cast-card" title="Показать, что известно" data-onclick="showLore" data-arg="${this.esc(e.title)}">
+      <div class="cast-card" title="Показать, что известно" data-onclick="showLore" data-arg="${(this.game.lore || []).indexOf(e)}">
         ${e.portrait
           ? `<img class="cast-face" src="/images/${this.game.id}/${e.portrait}" alt="" loading="lazy">`
           : `<span class="cast-face empty">${ic("user", 22)}</span>`}
@@ -2069,8 +2150,14 @@ const ui = {
   },
 
   // карточка знания по клику (имя НПС в тексте или «Герои истории»)
-  async showLore(title) {
-    const e = (this.game.lore || []).find((x) => x.title === title);
+  async showLore(arg) {
+    // из карточки героя приходит индекс (имена с кавычками ломали data-arg),
+    // из подсветки в тексте — заголовок; поддерживаем оба
+    const lore = this.game.lore || [];
+    const idx = parseInt(arg, 10);
+    const e = (Number.isInteger(idx) && String(idx) === String(arg).trim())
+      ? lore[idx]
+      : lore.find((x) => x.title === arg);
     if (e) await this.dialog({ title: e.title, text: e.content, ok: "Понятно" });
   },
 
@@ -2152,7 +2239,11 @@ const ui = {
     bodyEl.className = "msg ai";
     bodyEl.innerHTML = `<div class="who"><span>Мастер</span></div><div class="body"></div>`;
     const out = $(".body", bodyEl);
-    out.innerHTML = `<span class="typing">Мастер ведёт рассказ</span>`;
+    const flavor = (phase) => {
+      const opts = PHASE_FLAVOR[phase] || [];
+      return opts.length ? opts[Math.floor(Math.random() * opts.length)] : "мастер ведёт рассказ";
+    };
+    out.innerHTML = `<span class="typing">${this.esc(flavor("memory"))}</span>`;
     chat.appendChild(bodyEl);
     this.scrollChat("smooth");
 
@@ -2168,7 +2259,9 @@ const ui = {
       }
       if (!resp.body) throw new Error("стриминг не поддерживается браузером");
       narrative = await this.consumeSSE(resp, (event, p) => {
-        if (event === "token") {
+        if (event === "phase" && !narrative) {
+          out.innerHTML = `<span class="typing">${this.esc(flavor(p.phase))}</span>`;
+        } else if (event === "token") {
           narrative += p.text;
           out.textContent = narrative;
           this.scrollChat();
@@ -2677,7 +2770,47 @@ const ui = {
 
   exportStory() { window.open(`/api/games/${this.game.id}/export`, "_blank"); },
 
-  exportStoryHTML() { window.open(`/api/games/${this.game.id}/export/html`, "_blank"); },
+  exportStoryHTML() {
+    $("#book-modal").hidden = false;
+  },
+
+  closeBook() { $("#book-modal").hidden = true; },
+
+  exportBookTheme(theme) {
+    $("#book-modal").hidden = true;
+    window.open(`/api/games/${this.game.id}/export/html?theme=${encodeURIComponent(theme)}`, "_blank");
+  },
+
+  // ---------- отображение рассказа (тумблеры разметки) ----------
+  openMarkup() {
+    const box = $("#markup-opts");
+    box.textContent = "";
+    const opts = [
+      ["npcs", "Подсветка имён НПС"],
+      ["bars", "Прогресс-бары из блоков"],
+      ["tags", "Метки в [квадратных скобках]"],
+      ["nums", "Числа: урон, опыт, проценты"],
+    ];
+    for (const [key, label] of opts) {
+      const line = document.createElement("label");
+      line.className = "checkline";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = this._mk(key);
+      cb.onchange = () => {
+        LS.set("mk_" + key, cb.checked ? "1" : "0");
+        this._npcRe = null;   // кэш подсветки сбрасываем
+        this.rebuildChat();
+      };
+      const span = document.createElement("span");
+      span.textContent = label;
+      line.append(cb, span);
+      box.appendChild(line);
+    }
+    $("#markup-modal").hidden = false;
+  },
+
+  closeMarkup() { $("#markup-modal").hidden = true; },
 
   // ---------- живой индикатор движка ----------
   _engineStart() {
@@ -2957,6 +3090,9 @@ const ui = {
   codexRow(e) {
     const row = document.createElement("div");
     row.className = "codex-row";
+    const glyph = document.createElement("span");
+    glyph.className = "codex-glyph";
+    glyph.textContent = (e.title || "?").slice(0, 1).toUpperCase();
     const tag = document.createElement("span");
     tag.className = "codex-kind";
     tag.textContent = { location: "Локация", item: "Предмет", npc: "НПС" }[e.kind] || "";
@@ -2976,13 +3112,16 @@ const ui = {
     del.textContent = "Удалить";
     del.onclick = () => this.delCodexEntryUI(e);
     btns.append(edit, del);
-    row.append(tag, title, text, btns);
+    row.append(glyph, tag, title, text, btns);
     return row;
   },
 
   npcRow(e) {
     const row = document.createElement("div");
     row.className = "codex-row";
+    const glyph = document.createElement("span");
+    glyph.className = "codex-glyph";
+    glyph.textContent = (e.title || "?").slice(0, 1).toUpperCase();
     const tag = document.createElement("span");
     tag.className = "codex-kind";
     tag.textContent = "НПС";
@@ -2991,7 +3130,7 @@ const ui = {
     const text = document.createElement("div");
     text.className = "codex-text";
     text.textContent = e.content || "—";
-    row.append(tag, title, text);
+    row.append(glyph, tag, title, text);
     return row;
   },
 

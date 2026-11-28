@@ -1580,6 +1580,16 @@ try:
         check("книга: html-внедрение не проходит",
               "<script>alert" not in h and "&lt;script&gt;" in h, "")
         check("книга: картинка внутри (data-url)", "data:image/png;base64," in h, "")
+        # темы переплёта: light (по умолчанию) / dark / neon, мусорная = light
+        check("книга: дефолтная тема — кремовая", "#faf7f0" in h, "")
+        hd = client.get(f"/api/games/{gid}/export/html?theme=dark").text
+        check("книга: тёмная тема — асфальт и золото",
+              "#0d0f14" in hd and "#d4b06a" in hd and "#faf7f0" not in hd, "")
+        hn = client.get(f"/api/games/{gid}/export/html?theme=neon").text
+        check("книга: неоновая тема — изумруд с розовым",
+              "#39e6a3" in hn and "#ff5c8a" in hn, "")
+        hx = client.get(f"/api/games/{gid}/export/html?theme=pink").text
+        check("книга: неизвестная тема откатывается к светлой", "#faf7f0" in hx, "")
 
         # --- озвучка и распознавание через движок ---
         ENG.update(tts=True, stt=True)

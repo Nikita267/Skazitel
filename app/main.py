@@ -1438,22 +1438,55 @@ def _story_markup_to_html(text: str) -> str:
     return t
 
 
-@app.get("/api/games/{game_id}/export/html")
-async def export_story_html(game_id: str) -> Response:
-    """История партии одной самодостаточной HTML-книгой (иллюстрации внутри, data-URL)."""
-    game = storage.load(game_id)
-    if not game:
-        raise HTTPException(404, "партия не найдена")
-    char = game.get("character") or {}
-    parts: list[str] = [
-        "<!doctype html><html lang='ru'><head><meta charset='utf-8'>",
-        f"<title>{html_esc.escape(game['title'])}</title>",
-        "<style>body{font:16px/1.7 Georgia,serif;max-width:760px;margin:32px auto;padding:0 16px;"
+_BOOK_THEMES: dict[str, str] = {
+    # светлая «кремовая» — изначальный вид книги
+    "light": (
+        "body{font:16px/1.7 Georgia,serif;max-width:760px;margin:32px auto;padding:0 16px;"
         "color:#222;background:#faf7f0}h1{color:#5a4520}.meta{color:#777;font-style:italic}"
         ".act{color:#3a5a40;font-weight:bold}.gm{margin:12px 0}blockquote{border-left:3px solid #b9a;"
         "margin:8px 0;padding:2px 12px;color:#555}li{margin-left:18px}"
         ".gal{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px}"
-        ".gal img{width:100%;border-radius:6px;border:1px solid #ddd}hr{border:none;border-top:1px solid #ddd}</style>",
+        ".gal img{width:100%;border-radius:6px;border:1px solid #ddd}hr{border:none;border-top:1px solid #ddd}"
+    ),
+    # тёмная — асфальт и золото, как игровой интерфейс
+    "dark": (
+        "body{font:16px/1.7 Georgia,serif;max-width:760px;margin:32px auto;padding:0 16px;"
+        "color:#d8d4c8;background:#0d0f14}h1{color:#d4b06a}.meta{color:#8b8878;font-style:italic}"
+        ".act{color:#7db56d;font-weight:bold}.gm{margin:12px 0}blockquote{border-left:3px solid #8a7343;"
+        "margin:8px 0;padding:2px 12px;color:#8b8878}li{margin-left:18px}"
+        ".gal{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px}"
+        ".gal img{width:100%;border-radius:6px;border:1px solid #2a2f3d}hr{border:none;border-top:1px solid #2a2f3d}"
+    ),
+    # неоновая — чёрная бумага и изумрудно-розовые акценты
+    "neon": (
+        "body{font:16px/1.7 Georgia,serif;max-width:760px;margin:32px auto;padding:0 16px;"
+        "color:#cfd6e4;background:#08090d}h1{color:#39e6a3;text-shadow:0 0 14px rgba(57,230,163,.45)}"
+        ".meta{color:#6f7a91;font-style:italic}"
+        ".act{color:#ff5c8a;font-weight:bold;text-shadow:0 0 8px rgba(255,92,138,.35)}"
+        ".gm{margin:12px 0}blockquote{border-left:3px solid #39e6a3;"
+        "margin:8px 0;padding:2px 12px;color:#6f7a91}li{margin-left:18px}"
+        ".gal{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px}"
+        ".gal img{width:100%;border-radius:6px;border:1px solid #1c2430}hr{border:none;border-top:1px solid #1c2430}"
+    ),
+}
+
+
+@app.get("/api/games/{game_id}/export/html")
+async def export_story_html(game_id: str, theme: str = "light") -> Response:
+    """История партии одной самодостаточной HTML-книгой (иллюстрации внутри, data-URL).
+
+    theme: light (кремовая) | dark (асфальт и золото) | neon (чёрная с неоном).
+    """
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    if theme not in _BOOK_THEMES:
+        theme = "light"
+    char = game.get("character") or {}
+    parts: list[str] = [
+        "<!doctype html><html lang='ru'><head><meta charset='utf-8'>",
+        f"<title>{html_esc.escape(game['title'])}</title>",
+        f"<style>{_BOOK_THEMES[theme]}</style>",
         "</head><body>",
         f"<h1>{html_esc.escape(game['title'])}</h1>",
         f"<p class='meta'>Сеттинг: {html_esc.escape((game.get('setting') or {}).get('name', ''))} · "
