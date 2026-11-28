@@ -825,7 +825,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                     if decision.get("needs_check"):
                         char = game["character"]
                         stat = decision["stat"]
-                        mod = modifier(char["stats"][stat])
+                        mod = modifier(char["stats"][stat]) + _equip_bonus(char, stat)
                         r = _roll_d20(mod)
                         success = r["total"] >= decision["dc"]
                         roll_info = {
@@ -885,7 +885,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             fresh = storage.load(game_id)
             if fresh:
                 fchar = fresh.get("character") or {}
-                for key in ("inventory", "stat_points", "level", "max_hp"):
+                for key in ("inventory", "stat_points", "level", "max_hp", "equipment", "pending_loot"):
                     if key in fchar:
                         game["character"][key] = fchar[key]
                 game["quests"] = fresh.get("quests") or game["quests"]
@@ -1027,6 +1027,23 @@ async def _name_chapter(game_id: str, chapter_id: str, narrative: str) -> None:
         storage.save(fresh)
     except Exception:
         pass
+
+
+def _equip_slots(level: int) -> int:
+    """Открытых ячеек снаряжения: 3 на первом уровне, +1 за уровень, кап 6."""
+    return min(6, 2 + max(1, int(level or 1)))
+
+
+def _inventory_cap(char: dict[str, Any]) -> int:
+    """Вместимость склада: 10 + положительный модификатор Силы."""
+    str_val = int((char.get("stats") or {}).get("str", 10) or 10)
+    return 10 + max(0, (str_val - 10) // 2)
+
+
+def _equip_bonus(char: dict[str, Any], stat: str) -> int:
+    """Суммарный бонус снаряжения к характеристике (для броска d20)."""
+    return sum(int(e.get("mod", 0)) for e in (char.get("equipment") or [])
+               if e.get("stat") == stat)
 
 
 def _state_snapshot(game: dict[str, Any]) -> dict[str, Any]:
@@ -1932,6 +1949,57 @@ async def put_inventory(game_id: str, req: InventoryReq) -> dict[str, Any]:
     return {"items": items}
 
 
+class EquipmentSlotReq(BaseModel):
+    name: str = ""
+    stat: str = ""
+    mod: int = 0
+
+
+class EquipmentReq(BaseModel):
+    inventory: list[str] = []
+    slots: list[EquipmentSlotReq] = []
+
+
+@app.put("/api/games/{game_id}/equipment")
+async def put_equipment(game_id: str, req: EquipmentReq) -> dict[str, Any]:
+    """Атомарно заменить склад и снаряжение героя (одним запросом — без гонки).
+
+    Занятых ячеек не больше открытых (3 + уровень, кап 6); mod клэмпится ±3.
+    """
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    char = game.get("character")
+    if not char:
+        raise HTTPException(400, "сначала создайте героя")
+
+    items: list[str] = []
+    for it in req.inventory[:30]:
+        s = str(it).strip()[:60]
+        if s and s not in items:
+            items.append(s)
+
+    from .gm import STAT_KEYS as _SK
+    slots: list[dict[str, Any]] = []
+    for s in req.slots[:6]:
+        name = str(s.name).strip()[:60]
+        if not name:
+            continue
+        stat = str(s.stat).strip()
+        if stat not in _SK:
+            raise HTTPException(400, f"неизвестная характеристика: {stat or '—'}")
+        slots.append({"name": name, "stat": stat, "mod": max(-3, min(3, int(s.mod or 0)))})
+
+    if len(slots) > _equip_slots(int(char.get("level", 1) or 1)):
+        raise HTTPException(400, f"открыто ячеек: {_equip_slots(int(char.get('level', 1) or 1))} — больше нельзя")
+    if len(items) > _inventory_cap(char):
+        raise HTTPException(400, f"вместимость склада: {_inventory_cap(char)} предметов")
+    char["inventory"] = items
+    char["equipment"] = slots
+    storage.save(game)
+    return {"inventory": items, "equipment": slots}
+
+
 # ---------- Заметка мастеру ----------
 @app.put("/api/games/{game_id}/note")
 async def put_note(game_id: str, req: NoteReq) -> dict[str, str]:
@@ -2465,7 +2533,7 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
                 if decision.get("needs_check"):
                     char = game["character"]
                     stat = decision["stat"]
-                    mod = modifier(char["stats"][stat])
+                    mod = modifier(char["stats"][stat]) + _equip_bonus(char, stat)
                     r = _roll_d20(mod)
                     success = r["total"] >= decision["dc"]
                     roll_info = {"stat": STAT_RU[stat], "stat_key": stat, "mod": mod,
@@ -2509,7 +2577,7 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
             fresh = storage.load(game_id)
             if fresh:
                 fchar = fresh.get("character") or {}
-                for key in ("inventory", "stat_points", "level", "max_hp"):
+                for key in ("inventory", "stat_points", "level", "max_hp", "equipment", "pending_loot"):
                     if key in fchar:
                         game["character"][key] = fchar[key]
                 game["quests"] = fresh.get("quests") or game["quests"]

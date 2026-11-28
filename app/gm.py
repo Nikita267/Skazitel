@@ -78,6 +78,10 @@ def build_system_prompt(game: dict[str, Any]) -> str:
     if char:
         stats = " ".join(f"{STAT_RU[k]} {char['stats'][k]}({modifier(char['stats'][k]):+d})" for k in STAT_KEYS)
         inv = ", ".join(char.get("inventory", [])) or "—"
+        equip = ", ".join(f"{e.get('name')} ({STAT_RU.get(e.get('stat', ''), '?')} {int(e.get('mod', 0)):+d})"
+                          for e in (char.get("equipment") or []))
+        equip_line = (f"Снаряжение (активное, даёт бонусы к броскам): {equip}\n"
+                      if equip else "")
         hp_line = "" if mode == "novel" else (
             f"Здоровье: {char.get('hp')}/{char.get('max_hp')}. "
             f"Золото: {char.get('gold', 0)}. Опыт: {game.get('xp', 0)}. "
@@ -89,6 +93,7 @@ def build_system_prompt(game: dict[str, Any]) -> str:
             f"Характер: {char.get('personality')}\n"
             f"Характеристики: {stats}\n"
             f"{hp_line}"
+            f"{equip_line}"
             f"Инвентарь: {inv}\n"
             f"Способности: {', '.join(char.get('abilities', [])) or '—'}\n"
         )
