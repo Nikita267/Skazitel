@@ -15,7 +15,7 @@ CONFIG_PATH = PROJECT_ROOT / "config.json"
 
 # Версия приложения: поднимается stack/make_release.py (релиз тегом v*),
 # видна в меню игры и в GET /api/settings
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 
 
 @dataclass
