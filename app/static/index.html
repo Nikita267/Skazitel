@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
-<link rel="stylesheet" href="style.css?v=43">
+<link rel="stylesheet" href="style.css?v=44">
 </head>
 <body>
 
@@ -160,6 +160,7 @@
     <aside class="charpanel" id="charpanel"></aside>
 
     <div class="chatcol">
+      <div class="chapters-bar" id="chapters-bar" hidden></div>
       <div id="chat" aria-live="polite"></div>
       <div class="notebar" id="notebar">
         <button class="linklike" data-onclick="toggleNote"><span data-ic="note"></span>Заметка мастеру<span id="note-mark" class="note-mark" hidden>активна</span></button>
@@ -250,6 +251,9 @@
         <div class="sidebtns">
           <button data-onclick="hintChoices"><span data-ic="bulb"></span>Подсказать действия</button>
           <button data-onclick="genLoot"><span data-ic="gem"></span>Генератор находок</button>
+          <button data-onclick="openCodex"><span data-ic="book"></span>Кодекс мира</button>
+          <button data-onclick="openTaboos"><span data-ic="shieldOff"></span>Стоп-темы</button>
+          <button data-onclick="openMemory"><span data-ic="scroll"></span>Летопись и тома</button>
           <button data-onclick="exportStory"><span data-ic="fileDown"></span>Экспорт истории (.md)</button>
           <button data-onclick="exportStoryHTML"><span data-ic="download"></span>История книгой (.html)</button>
           <button data-onclick="openBackups"><span data-ic="clock"></span>История версий</button>
@@ -436,6 +440,64 @@
   </div>
 </div>
 
+<!-- ===== МОДАЛКА: КОДЕКС МИРА ===== -->
+<div id="codex-modal" class="modal" hidden>
+  <div class="modal-box wide" role="dialog" aria-modal="true">
+    <header class="modal-head">
+      <h2><span data-ic="book"></span>Кодекс мира</h2>
+      <button class="icon-btn" data-onclick="closeCodex" title="Закрыть"><span data-ic="close"></span></button>
+    </header>
+    <p class="muted">Энциклопедия партии: локации и предметы появляются сами по мере
+      исследования мира, НПС приходят из знаний мира. Правая кнопка мыши на главе — откат.</p>
+    <div class="codex-tabs" id="codex-tabs"></div>
+    <div id="codex-list" class="codex-list"></div>
+    <footer class="modal-foot">
+      <button class="mini" data-onclick="addCodexEntryUI"><span data-ic="plus"></span>Добавить запись</button>
+      <button data-onclick="closeCodex">Закрыть</button>
+    </footer>
+  </div>
+</div>
+
+<!-- ===== МОДАЛКА: СТОП-ТЕМЫ ===== -->
+<div id="taboos-modal" class="modal" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true">
+    <header class="modal-head">
+      <h2><span data-ic="shieldOff"></span>Стоп-темы</h2>
+      <button class="icon-btn" data-onclick="closeTaboos" title="Закрыть"><span data-ic="close"></span></button>
+    </header>
+    <p class="muted">Чего мастер никогда не вплетёт в сюжет этой партии — даже намёком.</p>
+    <div id="taboos-edit" class="taboos-edit"></div>
+    <footer class="modal-foot">
+      <button class="mini" data-onclick="addTabooGroup"><span data-ic="plus"></span>Группа</button>
+      <button class="primary" data-onclick="saveTaboosUI">Сохранить</button>
+    </footer>
+  </div>
+</div>
+
+<!-- ===== МОДАЛКА: ЛЕТОПИСЬ И ТОМА ===== -->
+<div id="memory-modal" class="modal" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true">
+    <header class="modal-head">
+      <h2><span data-ic="scroll"></span>Летопись и тома памяти</h2>
+      <button class="icon-btn" data-onclick="closeMemory" title="Закрыть"><span data-ic="close"></span></button>
+    </header>
+    <p class="muted">Том — сжатый пересказ прошлых глав, на который мастер опирается вместо
+      старых ходов. Указание говорит, что обязательно сохранить при сжатии.</p>
+    <label class="field-label" for="memory-prompt">Что обязательно сохранить</label>
+    <textarea id="memory-prompt" rows="3" maxlength="600"
+      placeholder="Например: клятва героя барону, настоящее имя Яса, долг перед гильдией…"></textarea>
+    <div class="sidebtns">
+      <button class="mini" data-onclick="saveMemoryPrompt"><span data-ic="check"></span>Сохранить указание</button>
+      <button class="mini" data-onclick="createVolume"><span data-ic="scroll"></span>Создать том сейчас</button>
+    </div>
+    <label class="field-label">Тома</label>
+    <div id="volumes-list" class="backups-list"></div>
+    <footer class="modal-foot">
+      <button data-onclick="closeMemory">Закрыть</button>
+    </footer>
+  </div>
+</div>
+
 <!-- ===== МОДАЛКА: РЕДАКТОР ПРОМПТОВ ===== -->
 <div id="prompts-modal" class="modal" hidden>
   <div class="modal-box wide" role="dialog" aria-modal="true">
@@ -528,7 +590,7 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="icons.js?v=43"></script>
-<script src="app.js?v=43"></script>
+<script src="icons.js?v=44"></script>
+<script src="app.js?v=44"></script>
 </body>
 </html>

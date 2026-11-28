@@ -1482,6 +1482,7 @@ const ui = {
   rebuildChat() {
     const chat = $("#chat");
     chat.innerHTML = "";
+    this.renderChapters();
     if (!this.game.messages.length) {
       const intro = this.game.mode === "novel"
         ? `Мир: ${this.game.setting.name}.\n${this.game.setting.description}\n\nОпишите первую сцену и действия героя — или напишите «начни», и история начнётся сама.`
@@ -2694,6 +2695,310 @@ const ui = {
       this.toast("Версия восстановлена", "ok");
       this.closeBackups();
       await this.openGame(this.game.id);
+    } catch (e) { this.toast("Не вышло: " + e.message, "err"); }
+  },
+
+  // ---------- главы: таймлайн и откат ----------
+  renderChapters() {
+    const bar = $("#chapters-bar");
+    if (!bar) return;
+    const chapters = this.game?.chapters || [];
+    bar.hidden = chapters.length === 0;
+    bar.textContent = "";
+    chapters.forEach((ch, i) => {
+      const dot = document.createElement("button");
+      dot.className = "chapter-dot" + (i === chapters.length - 1 ? " active" : "");
+      dot.title = ch.title + " — клик: перейти, правая кнопка: откат к началу";
+      dot.textContent = String(i + 1);
+      dot.onclick = () => this.jumpToChapter(ch);
+      dot.oncontextmenu = (e) => { e.preventDefault(); this.rewindChapterUI(ch); };
+      bar.appendChild(dot);
+    });
+  },
+
+  jumpToChapter(ch) {
+    const el = $(`#chat .msg[data-idx="${ch.start}"]`);
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+  },
+
+  async rewindChapterUI(ch) {
+    const ok = await this.dialog({
+      title: "Откатить к началу главы?",
+      text: `Все ходы и их последствия после начала «${ch.title}» будут отменены. ` +
+        "Перед откатом партия сохранится отдельной версией — откат отката возможен.",
+      ok: "Откатить", danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api.req("POST", `/api/games/${this.game.id}/rewind-chapter/${ch.id}`);
+      this.toast("Глава откачена", "ok");
+      await this.openGame(this.game.id);
+    } catch (e) { this.toast("Не вышло: " + e.message, "err"); }
+  },
+
+  // ---------- кодекс мира ----------
+  openCodex() {
+    $("#codex-modal").hidden = false;
+    this.renderCodex();
+  },
+
+  closeCodex() { $("#codex-modal").hidden = true; },
+
+  renderCodex() {
+    const entries = this.game?.codex || [];
+    const npcs = (this.game?.lore || []).filter((e) => e.portrait || e.enabled !== false);
+    const tabs = [
+      ["all", "Все", entries.length + npcs.length],
+      ["npc", "НПС", npcs.length],
+      ["location", "Локации", entries.filter((e) => e.kind === "location").length],
+      ["item", "Предметы", entries.filter((e) => e.kind === "item").length],
+    ];
+    const tabsEl = $("#codex-tabs");
+    tabsEl.textContent = "";
+    tabs.forEach(([key, label, n]) => {
+      const b = document.createElement("button");
+      b.className = "mini" + (key === (this._codexTab || "all") ? " active" : "");
+      b.textContent = `${label} (${n})`;
+      b.onclick = () => { this._codexTab = key; this.renderCodex(); };
+      tabsEl.appendChild(b);
+    });
+    const list = $("#codex-list");
+    list.textContent = "";
+    const tab = this._codexTab || "all";
+    const rows = tab === "npc" ? [] : entries.filter((e) => tab === "all" || e.kind === tab);
+    rows.forEach((e) => list.appendChild(this.codexRow(e)));
+    if (tab === "npc" || tab === "all") {
+      npcs.forEach((e) => {
+        if (tab === "npc" || !entries.some((x) => x.title === e.title))
+          list.appendChild(this.npcRow(e));
+      });
+    }
+    if (!list.children.length) {
+      const empty = document.createElement("div");
+      empty.className = "codex-empty";
+      empty.textContent = "Пока пусто — кодекс растёт по мере исследования мира.";
+      list.appendChild(empty);
+    }
+  },
+
+  codexRow(e) {
+    const row = document.createElement("div");
+    row.className = "codex-row";
+    const tag = document.createElement("span");
+    tag.className = "codex-kind";
+    tag.textContent = { location: "Локация", item: "Предмет", npc: "НПС" }[e.kind] || "";
+    const title = document.createElement("b");
+    title.textContent = e.title;
+    const text = document.createElement("div");
+    text.className = "codex-text";
+    text.textContent = e.text || "—";
+    const btns = document.createElement("div");
+    btns.className = "codex-btns";
+    const edit = document.createElement("button");
+    edit.className = "mini";
+    edit.textContent = "Править";
+    edit.onclick = () => this.editCodexEntryUI(e);
+    const del = document.createElement("button");
+    del.className = "mini";
+    del.textContent = "Удалить";
+    del.onclick = () => this.delCodexEntryUI(e);
+    btns.append(edit, del);
+    row.append(tag, title, text, btns);
+    return row;
+  },
+
+  npcRow(e) {
+    const row = document.createElement("div");
+    row.className = "codex-row";
+    const tag = document.createElement("span");
+    tag.className = "codex-kind";
+    tag.textContent = "НПС";
+    const title = document.createElement("b");
+    title.textContent = e.title;
+    const text = document.createElement("div");
+    text.className = "codex-text";
+    text.textContent = e.content || "—";
+    row.append(tag, title, text);
+    return row;
+  },
+
+  async editCodexEntryUI(e) {
+    const text = await this.dialog({
+      title: `Описание: ${e.title}`,
+      ok: "Сохранить", input: { value: e.text || "", placeholder: "Что важно помнить об этом…" },
+    });
+    if (text === null) return;
+    try {
+      await api.req("PUT", `/api/games/${this.game.id}/codex/${e.id}`,
+        { kind: e.kind, title: e.title, text });
+      await this.openGame(this.game.id);
+      this.renderCodex();
+    } catch (err) { this.toast("Не вышло: " + err.message, "err"); }
+  },
+
+  async delCodexEntryUI(e) {
+    const ok = await this.dialog({
+      title: "Удалить запись?",
+      text: `«${e.title}» исчезнет из кодекса.`,
+      ok: "Удалить", danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api.req("DELETE", `/api/games/${this.game.id}/codex/${e.id}`);
+      await this.openGame(this.game.id);
+      this.renderCodex();
+    } catch (err) { this.toast("Не вышло: " + err.message, "err"); }
+  },
+
+  async addCodexEntryUI() {
+    const title = await this.dialog({
+      title: "Новая запись кодекса",
+      ok: "Дальше", input: { placeholder: "Название: локация или предмет" },
+    });
+    if (!title) return;
+    const isLoc = await this.dialog({
+      title: "Что это?",
+      text: "ОК — локация, «Отмена» — предмет.",
+      ok: "Локация",
+    });
+    const text = await this.dialog({
+      title: "Описание (необязательно)",
+      ok: "Добавить", input: { placeholder: "Что важно помнить…" },
+    });
+    try {
+      await api.req("POST", `/api/games/${this.game.id}/codex`,
+        { kind: isLoc ? "location" : "item", title, text: text || "" });
+      await this.openGame(this.game.id);
+      this.renderCodex();
+    } catch (err) { this.toast("Не вышло: " + err.message, "err"); }
+  },
+
+  // ---------- стоп-темы ----------
+  openTaboos() {
+    $("#taboos-modal").hidden = false;
+    this.renderTaboosEditor();
+  },
+
+  closeTaboos() { $("#taboos-modal").hidden = true; },
+
+  renderTaboosEditor() {
+    const box = $("#taboos-edit");
+    box.textContent = "";
+    (this.game?.taboos || []).forEach((grp) => {
+      box.appendChild(this.tabooGroupEl(grp.title || "", grp.items || []));
+    });
+    if (!(this.game?.taboos || []).length) {
+      const empty = document.createElement("div");
+      empty.className = "muted";
+      empty.textContent = "Групп пока нет — добавьте первую.";
+      box.appendChild(empty);
+    }
+  },
+
+  tabooGroupEl(title, items) {
+    const wrap = document.createElement("div");
+    wrap.className = "taboo-group";
+    const name = document.createElement("input");
+    name.className = "taboo-title";
+    name.value = title;
+    name.maxLength = 40;
+    name.placeholder = "Название группы";
+    const chips = document.createElement("div");
+    chips.className = "chips";
+    const addChip = (val) => {
+      const chip = document.createElement("span");
+      chip.className = "chip";
+      chip.dataset.val = val;
+      chip.textContent = val;
+      const x = document.createElement("button");
+      x.className = "chip-x";
+      x.title = "Убрать";
+      x.textContent = "×";
+      x.onclick = () => chip.remove();
+      chip.appendChild(x);
+      chips.appendChild(chip);
+    };
+    items.forEach(addChip);
+    const input = document.createElement("input");
+    input.className = "taboo-input";
+    input.placeholder = "Добавить тему и нажать Enter";
+    input.maxLength = 60;
+    input.onkeydown = (ev) => {
+      if (ev.key === "Enter" && input.value.trim()) {
+        ev.preventDefault();
+        addChip(input.value.trim());
+        input.value = "";
+      }
+    };
+    wrap.append(name, chips, input);
+    return wrap;
+  },
+
+  addTabooGroup() {
+    $("#taboos-edit").appendChild(this.tabooGroupEl("", []));
+  },
+
+  async saveTaboosUI() {
+    const taboos = [...$$("#taboos-edit .taboo-group")].map((w) => ({
+      title: $(".taboo-title", w).value,
+      items: [...$$(".chip", w)].map((c) => c.dataset.val),
+    })).filter((g) => g.title.trim() && g.items.length);
+    try {
+      await api.req("PUT", `/api/games/${this.game.id}/taboos`, { taboos });
+      this.toast("Стоп-темы сохранены", "ok");
+      await this.openGame(this.game.id);
+      this.closeTaboos();
+    } catch (e) { this.toast("Не вышло: " + e.message, "err"); }
+  },
+
+  // ---------- летопись и тома памяти ----------
+  openMemory() {
+    $("#memory-prompt").value = this.game?.memory_prompt || "";
+    this.renderVolumes();
+    $("#memory-modal").hidden = false;
+  },
+
+  closeMemory() { $("#memory-modal").hidden = true; },
+
+  renderVolumes() {
+    const list = $("#volumes-list");
+    list.textContent = "";
+    (this.game?.volumes || []).forEach((v) => {
+      const row = document.createElement("div");
+      row.className = "backup-row";
+      const when = document.createElement("span");
+      when.className = "when";
+      when.textContent = new Date((v.ts || 0) * 1000).toLocaleString("ru-RU");
+      const meta = document.createElement("span");
+      meta.className = "meta";
+      meta.textContent = `ходы ${v.turns?.[0] ?? "?"}–${v.turns?.[1] ?? "?"}` +
+        (v.prompt ? ` · «${v.prompt.slice(0, 40)}»` : "");
+      row.append(when, meta);
+      list.appendChild(row);
+    });
+    if (!list.children.length) {
+      const empty = document.createElement("div");
+      empty.className = "muted";
+      empty.textContent = "Томов ещё нет.";
+      list.appendChild(empty);
+    }
+  },
+
+  async saveMemoryPrompt() {
+    try {
+      await api.req("PUT", `/api/games/${this.game.id}/memory`,
+        { memory_prompt: $("#memory-prompt").value });
+      this.toast("Указание памяти сохранено", "ok");
+      await this.openGame(this.game.id);
+    } catch (e) { this.toast("Не вышло: " + e.message, "err"); }
+  },
+
+  async createVolume() {
+    try {
+      await api.req("POST", `/api/games/${this.game.id}/memory/volume`);
+      this.toast("Том памяти создан", "ok");
+      await this.openGame(this.game.id);
+      this.renderVolumes();
     } catch (e) { this.toast("Не вышло: " + e.message, "err"); }
   },
 

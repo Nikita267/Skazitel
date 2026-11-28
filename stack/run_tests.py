@@ -22,6 +22,9 @@ COMMANDS = [
     ("цепочка художника", [sys.executable, "stack/test_images_chain.py"]),
     ("эндпоинты настроек", [sys.executable, "stack/test_settings_api.py"]),
     ("редактор промптов", [sys.executable, "stack/test_prompts.py"]),
+    ("главы и тома памяти", [sys.executable, "stack/test_chapters.py"]),
+    ("кодекс мира", [sys.executable, "stack/test_codex.py"]),
+    ("стоп-темы", [sys.executable, "stack/test_taboos.py"]),
     ("самопроверка тестов (портит и чинит статику)", ["node", "stack/test_static_selfcheck.js"]),
 ]
 
