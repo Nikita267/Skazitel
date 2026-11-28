@@ -713,6 +713,7 @@ h3 .qbtn { margin-left: 6px; }
 /* главы-«корешки»: нить сквозь узлы, активная глава — золотая пульсирующая печать */
 .chapters-bar { display: flex; align-items: center; gap: 0; overflow-x: auto;
   padding: 10px 12px 4px; position: relative; }
+.chapters-bar[hidden] { display: none; }
 .chapter-dot { position: relative; z-index: 1; flex: none; width: 30px; height: 30px;
   border-radius: 50%; border: 1px solid var(--gold-dim); background: var(--panel);
   color: var(--muted); font: italic 13px var(--serif); cursor: pointer;
@@ -742,10 +743,10 @@ h3 .qbtn { margin-left: 6px; }
 .codex-row b { grid-column: 2; }
 .codex-row .codex-text { grid-column: 2; }
 .codex-row .codex-btns { grid-column: 2; }
-.codex-row > .codex-glyph { grid-row: 1 / span 4; grid-column: 1; }
+.codex-row > .codex-glyph { grid-row: 1; grid-column: 1; align-self: start; }
 
-/* микроанимации */
-.msg { animation: msg-in .18s ease-out; }
+/* микроанимации: только свежие живые сообщения (не пересобранный чат) */
+.msg.fresh { animation: msg-in .18s ease-out; }
 @keyframes msg-in {
   from { opacity: 0; transform: translateY(2px); }
   to { opacity: 1; transform: none; }
@@ -768,8 +769,12 @@ h3 .qbtn { margin-left: 6px; }
 .mnum.up { color: var(--green); }
 .mnum.down { color: var(--red); }
 .markup-opts { display: flex; flex-direction: column; gap: 10px; }
-.side-sub { font-size: 11px; text-transform: uppercase; letter-spacing: 1px;
-  color: var(--muted); margin: 12px 0 6px; font-family: var(--sans); font-weight: 600; }
+/* специфичность выше .sidepanel h3 (0,1,1): подписи групп — мелкие серые,
+   а не золотые заголовки секций */
+.sidepanel h3.side-sub, .charpanel h3.side-sub {
+  font-size: 11px; text-transform: uppercase; letter-spacing: 1px;
+  color: var(--muted); margin: 12px 0 6px; font-family: var(--sans);
+  font-weight: 600; }
 .side-sec .side-sub:first-child { margin-top: 0; }
 
 /* ---------- Волна 2: снаряжение, находки, ИИ-игроки ---------- */

@@ -172,7 +172,10 @@ const ui = {
   esc(s) {
     const d = document.createElement("div");
     d.textContent = s ?? "";
-    return d.innerHTML;
+    // кавычки экранируем поверх сериализации: в текстовых узлах &quot;
+    // при парсинге вернётся в ", а в атрибутах закрыть дыру обрыва —
+    // единственный безопасный esc и для текста, и для data-аргументов
+    return d.innerHTML.replace(/"/g, "&quot;");
   },
 
   // ================= диалоги (вместо confirm/prompt) =================
@@ -571,17 +574,19 @@ const ui = {
       const line = opts.length ? opts[Math.floor(Math.random() * opts.length)] : "мастер ведёт рассказ";
       if (p.phase === "narrate") {
         this._mpNarrating = true;
-        if (!this._mpBody) {
-          const el = document.createElement("div");
-          el.className = "msg ai";
-          el.innerHTML = `<div class="who"><span>Мастер</span></div><div class="body"></div>`;
-          this._mpBody = $(".body", el);
-          this._mpBody.innerHTML = `<span class="typing">${this.esc(line)}</span>`;
-          chat.appendChild(el);
-          this._mpText = "";
-          this.scrollChat("smooth");
-        }
-      } else if (this._mpBody && !this._mpText) {
+      }
+      // пузырь мастера живёт с первой фазы раунда (память/судья/ИИ/рассказ):
+      // подпись фазы обновляется, пока не пришёл первый токен
+      if (!this._mpBody) {
+        const el = document.createElement("div");
+        el.className = "msg ai fresh";
+        el.innerHTML = `<div class="who"><span>Мастер</span></div><div class="body"></div>`;
+        this._mpBody = $(".body", el);
+        this._mpText = "";
+        chat.appendChild(el);
+        this.scrollChat("smooth");
+      }
+      if (!this._mpText) {
         this._mpBody.innerHTML = `<span class="typing">${this.esc(line)}</span>`;
       }
       this._mpWait();
@@ -1663,7 +1668,7 @@ const ui = {
       el.appendChild(document.createTextNode(text));
       return;
     }
-    const re = /(\[[^\]\n]{1,30}\])|((?<![\p{L}\p{N}])[+-]?\d+\s?(?:%|hp|xp|зол(?:ота|ото)?|монет)\b|(?<![\p{L}\p{N}])\d+%)/giu;
+    const re = /(\[[^\]\n]{1,30}\])|((?<![\p{L}\p{N}])[+-]?\d+\s?(?:%|hp|xp|золот[а-я]*|монет[а-я]*)(?![\p{L}])|(?<![\p{L}\p{N}])\d+%)/giu;
     let last = 0;
     let m;
     while ((m = re.exec(text)) !== null) {
@@ -2236,7 +2241,7 @@ const ui = {
       chat.appendChild(el);
     }
     const bodyEl = document.createElement("div");
-    bodyEl.className = "msg ai";
+    bodyEl.className = "msg ai fresh";
     bodyEl.innerHTML = `<div class="who"><span>Мастер</span></div><div class="body"></div>`;
     const out = $(".body", bodyEl);
     const flavor = (phase) => {
