@@ -4,13 +4,16 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
-<link rel="stylesheet" href="style.css?v=47">
+<link rel="stylesheet" href="style.css?v=48">
 </head>
 <body>
 
 <!-- ===== ГЛАВНОЕ МЕНЮ ===== -->
 <section id="screen-menu" class="screen active">
   <div class="menu-box">
+    <div class="menu-theme-row">
+      <button class="icon-btn theme-toggle" data-onclick="toggleTheme" title="День / ночь"><span data-ic="sun"></span></button>
+    </div>
     <div class="logo"></div>
     <h1>Сказитель</h1>
     <div class="sub">локальная ролевая игра с ИИ-мастером</div>
@@ -53,6 +56,7 @@
   <div class="setup-box">
     <header class="screen-head">
       <h2>Новая партия</h2>
+      <div class="wizard-steps"><b class="cur">Мир и партия</b><i class="wsep"></i><b>Герой</b></div>
       <p class="muted">Выберите мир и режим — герой будет следующим шагом</p>
     </header>
 
@@ -102,6 +106,7 @@
   <div class="char-box">
     <header class="screen-head">
       <h2 id="char-title">Создание героя</h2>
+      <div class="wizard-steps"><b>Мир и партия</b><i class="wsep"></i><b class="cur">Герой</b></div>
       <p class="muted">Опишите героя своими словами — мастер соберёт лист персонажа. Или заполните вручную.</p>
     </header>
 
@@ -152,12 +157,15 @@
 <section id="screen-game" class="screen">
   <header class="topbar">
     <button class="icon-btn" id="btn-menu" data-onclick="showMenu" title="В меню"><span data-ic="back"></span></button>
+    <button class="icon-btn btn-drawer" id="btn-charpanel" data-onclick="toggleLeftPanel" title="Лист героя"><span data-ic="user"></span></button>
     <div class="title" id="g-title"></div>
     <div class="modebadge" id="g-mode"></div>
     <span id="engine-chip" class="echip" hidden></span>
     <div class="topbar-spacer"></div>
     <button class="icon-btn" id="btn-tts" data-onclick="toggleTTS" title="Озвучивать ответы мастера"><span data-ic="volumeOff"></span></button>
     <button class="icon-btn" id="btn-vn" data-onclick="openVN" title="Режим визуальной новеллы"><span data-ic="monitor"></span></button>
+    <button class="icon-btn theme-toggle" data-onclick="toggleTheme" title="День / ночь"><span data-ic="sun"></span></button>
+    <button class="icon-btn btn-drawer" id="btn-tools" data-onclick="toggleRightPanel" title="Инструменты"><span data-ic="gear"></span></button>
   </header>
   <div class="ctxbar-wrap" title="Сколько мастер помнит до сжатия в летопись">
     <div class="ctxbar"><i id="ctxfill"></i></div>
@@ -641,7 +649,7 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="icons.js?v=47"></script>
-<script src="app.js?v=47"></script>
+<script src="icons.js?v=48"></script>
+<script src="app.js?v=48"></script>
 </body>
 </html>

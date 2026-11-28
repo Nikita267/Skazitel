@@ -105,6 +105,16 @@ function renderStaticIcons(root) {
   $$("[data-ic]", root).forEach((el) => { el.outerHTML = ic(el.dataset.ic); });
 }
 
+// Тема «гравюра»: день (бумага) по умолчанию, ночь — по выбору
+function syncThemeButtons() {
+  const night = document.body.dataset.theme === "night";
+  $$(".theme-toggle").forEach((b) => { b.innerHTML = ic(night ? "moon" : "sun"); });
+}
+(function initTheme() {
+  if (LS.get("sf_theme", "day") === "night") document.body.dataset.theme = "night";
+  document.addEventListener("DOMContentLoaded", syncThemeButtons);
+})();
+
 const ui = {
   game: null,
   settingsList: null,
@@ -178,6 +188,23 @@ const ui = {
     // при парсинге вернётся в ", а в атрибутах закрыть дыру обрыва —
     // единственный безопасный esc и для текста, и для data-аргументов
     return d.innerHTML.replace(/"/g, "&quot;");
+  },
+
+  // ---------- день / ночь и выдвижные панели ----------
+  toggleTheme() {
+    const night = document.body.dataset.theme === "night";
+    if (night) delete document.body.dataset.theme;
+    else document.body.dataset.theme = "night";
+    LS.set("sf_theme", night ? "day" : "night");
+    syncThemeButtons();
+  },
+
+  toggleLeftPanel() {
+    $("#screen-game").querySelector(".game-grid").classList.toggle("panel-left");
+  },
+
+  toggleRightPanel() {
+    $("#screen-game").querySelector(".game-grid").classList.toggle("panel-right");
   },
 
   // ================= диалоги (вместо confirm/prompt) =================
@@ -273,6 +300,7 @@ const ui = {
       // карточка — div role=button; внутри настоящие кнопки (вкладывать button в button нельзя)
       const el = document.createElement("div");
       el.className = "game-card";
+      el.dataset.spine = g.mode || "classic";   // корешок «книги» цветом режима
       el.setAttribute("role", "button");
       el.tabIndex = 0;
       el.setAttribute("aria-label", `Открыть партию: ${g.title}, ${g.setting}, ${g.character ? "герой " + g.character : "герой не создан"}`);
