@@ -1126,12 +1126,15 @@ try:
             (elsewhere / "qwen-image-2.1-turbo-Q4_K_S.gguf").write_bytes(b"\0" * 700)
             (elsewhere / "qwen_image_2.1_vae_bf16.safetensors").write_bytes(b"\0" * 100)
             (elsewhere / "Qwen3VL-8B-Instruct-Q4_K_M.gguf").write_bytes(b"\0" * 800)
-            made = subprocess.run(
-                ["powershell", "-NoProfile", "-Command",
-                 "$s=(New-Object -ComObject WScript.Shell).CreateShortcut("
-                 f"'{mdir}\\qwen-image-2.1-turbo-Q4_K_S.gguf.lnk');"
-                 f"$s.TargetPath='{elsewhere}\\qwen-image-2.1-turbo-Q4_K_S.gguf';$s.Save()"],
-                capture_output=True, timeout=30).returncode == 0
+            try:
+                made = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command",
+                     "$s=(New-Object -ComObject WScript.Shell).CreateShortcut("
+                     f"'{mdir}\\qwen-image-2.1-turbo-Q4_K_S.gguf.lnk');"
+                     f"$s.TargetPath='{elsewhere}\\qwen-image-2.1-turbo-Q4_K_S.gguf';$s.Save()"],
+                    capture_output=True, timeout=30).returncode == 0
+            except (FileNotFoundError, subprocess.TimeoutExpired):
+                made = False   # не Windows (CI на Linux) — ярлыки не проверяем
             check("ярлык на модель создан (PowerShell доступен)", made is True, "")
             if made:
                 scan3 = md.scan_models(mdir)
