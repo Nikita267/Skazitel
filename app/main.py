@@ -618,6 +618,7 @@ async def create_game(req: NewGameReq) -> dict[str, Any]:
         # готовый мир: сеттинг и лор из шаблона, название партии — по умолчанию имя мира
         game["setting"] = {"name": template["title"], "description": template["description"]}
         game["lore"] = _clean_card_lore(template.get("lore"))
+        game["taboos"] = _clean_taboos(template.get("taboos"))
         if not req.title.strip():
             game["title"] = template["title"]
     storage.save(game)
@@ -1785,6 +1786,34 @@ async def delete_codex(game_id: str, entry_id: str) -> dict[str, Any]:
     return {"ok": True}
 
 
+# ---------- Стоп-темы (чего мастер не вплетает в сюжет) ----------
+class TaboosReq(BaseModel):
+    taboos: list[dict] = []
+
+
+def _clean_taboos(raw: list) -> list[dict[str, Any]]:
+    """Нормализация групп стоп-тем: клэмпы и отсев пустых."""
+    clean = []
+    for grp in (raw or [])[:6]:
+        if not isinstance(grp, dict):
+            continue
+        title = str(grp.get("title", "")).strip()[:40]
+        items = [str(i).strip()[:60] for i in grp.get("items", []) if str(i).strip()][:20]
+        if title and items:
+            clean.append({"id": grp.get("id") or _ch_id(), "title": title, "items": items})
+    return clean
+
+
+@app.put("/api/games/{game_id}/taboos")
+async def put_taboos(game_id: str, req: TaboosReq) -> list[dict[str, Any]]:
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    game["taboos"] = _clean_taboos(req.taboos)
+    storage.save(game)
+    return game["taboos"]
+
+
 # служебные слова роли: в ключи не идут (слишком частые, вызывают ложные подсветки)
 _ROLE_STOPWORDS = {"старшая", "старший", "старший", "младший", "младшая", "главный", "главная",
                    "местный", "местная", "первый", "первый", "последний"}
@@ -2759,6 +2788,7 @@ async def import_card(req: CardReq) -> dict[str, Any]:
     game = storage.new_game(title, "custom", desc, mode)
     game["setting"]["name"] = title  # имя мира — из заголовка карточки, а не «Свой мир»
     game["lore"] = _clean_card_lore(card.get("lore"))
+    game["taboos"] = _clean_taboos(card.get("taboos"))
     storage.save(game)
     return game
 
@@ -2775,6 +2805,7 @@ async def export_card(game_id: str) -> Response:
         "description": game["setting"].get("description", ""),
         "mode": game.get("mode", "classic"),
         "lore": _clean_card_lore(game.get("lore")),
+        "taboos": _clean_taboos(game.get("taboos")),
     }
     from fastapi.responses import JSONResponse
     fname = _safe_filename(card["title"])

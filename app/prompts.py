@@ -30,6 +30,7 @@ _NARRATOR_SYSTEM = (
     "СЕТТИНГ: ${setting_name}. ${setting_desc}\n"
     "${hero_sheet}\n"
     "КВЕСТЫ:\n${quests}\n\n"
+    "${taboos}"
     "${rules}\n"
 )
 
@@ -159,7 +160,7 @@ ROLES: dict[str, dict[str, Any]] = {
         "name": "Мастер: рассказчик",
         "hint": "главный системный промпт рассказчика — каждый ход",
         "parts": {"system": _NARRATOR_SYSTEM},
-        "vars": {"system": ["setting_name", "setting_desc", "hero_sheet", "quests", "rules"]},
+        "vars": {"system": ["setting_name", "setting_desc", "hero_sheet", "quests", "rules", "taboos"]},
     },
     "rules_classic": {
         "name": "Правила: классика",

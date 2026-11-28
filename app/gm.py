@@ -123,6 +123,15 @@ def build_system_prompt(game: dict[str, Any]) -> str:
     quests = game.get("quests") or []
     q_text = "\n".join(f"- {q['title']} [{q['status']}]" for q in quests) or "—"
 
+    # стоп-темы партии: чего мастер никогда не вплетает в сюжет
+    taboos_lines = []
+    for group in game.get("taboos") or []:
+        items = [i for i in group.get("items", []) if str(i).strip()]
+        if items:
+            taboos_lines.append(f"- {group.get('title', 'Без темы')}: " + "; ".join(items))
+    taboos = ("ИЗБЕГАТЬ В СЮЖЕТЕ (никогда не вплетай, даже намёком):\n"
+              + "\n".join(taboos_lines) + "\n\n") if taboos_lines else ""
+
     if mode == "novel":
         rules_role = "rules_novel"
     elif mode == "hardcore":
@@ -137,6 +146,7 @@ def build_system_prompt(game: dict[str, Any]) -> str:
         setting_desc=setting.get('description', ''),
         hero_sheet=sheet,
         quests=q_text,
+        taboos=taboos,
         rules=rules,
     )
 
