@@ -39,6 +39,13 @@ def new_game(title: str, setting_key: str, custom_desc: str = "", mode: str = "c
         "images": [],            # {file, prompt, mode, ts}
         "favorite": False,       # избранное в списке партий
         "status": "active",      # active | finished
+        # Волна 1: главы, тома памяти, кодекс, стоп-темы
+        "chapters": [],        # [{id, title, start, ts}] — start = индекс сообщения
+        "chapter_size": 8,     # ходов мастера на главу
+        "memory_prompt": "",   # что обязательно сохранить при сжатии летописи
+        "volumes": [],         # [{id, ts, turns: [from, to], prompt}] — история томов
+        "codex": [],           # [{id, kind: location|item|npc, title, text, first_chapter}]
+        "taboos": [],          # [{id, title, items: [строки]}] — стоп-темы сюжета
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "updated_at": datetime.now().isoformat(timespec="seconds"),
     }

@@ -940,6 +940,31 @@ def _level_for_xp(xp: int) -> int:
     return level
 
 
+def _ch_id() -> str:
+    """Короткий hex-id для глав/томов/записей кодекса/групп стоп-тем."""
+    import uuid
+    return uuid.uuid4().hex[:8]
+
+
+def _now_ts() -> int:
+    import time
+    return int(time.time())
+
+
+def _ensure_chapters(game: dict[str, Any]) -> list[dict[str, Any]]:
+    """Список глав партии; старому сейву без глав создаём «Главу 1» на месте.
+
+    Пустая партия (нет сообщений мастера) главы не имеет. Созданная глава
+    попадает в сейв — сохранение делает вызывающий (обычный storage.save хода).
+    """
+    chapters = game.setdefault("chapters", [])
+    game.setdefault("chapter_size", 8)
+    has_master = any(m.get("role") == "assistant" for m in game.get("messages", []))
+    if not chapters and has_master:
+        chapters.append({"id": _ch_id(), "title": "Глава 1", "start": 0, "ts": _now_ts()})
+    return chapters
+
+
 def _state_snapshot(game: dict[str, Any]) -> dict[str, Any]:
     """Снимок изменяемого состоянием игры ДО применения изменений ответа мастера."""
     import copy
