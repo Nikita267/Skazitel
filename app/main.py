@@ -3041,10 +3041,17 @@ async def get_external_models(kind: str = "text") -> dict[str, Any]:
         headers["Authorization"] = f"Bearer {key}"
     headers.update(attribution_headers(ext_kind))
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=8.0), headers=headers) as http:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0), headers=headers) as http:
             resp = await http.get(f"{base}/models")
             resp.raise_for_status()
             data = resp.json()
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (401, 403):
+            hint = ("этот провайдер отдаёт каталог моделей только с ключом: "
+                    "введите корректный ключ в поле ниже и нажмите «Применить» — "
+                    "после этого список откроется (или впишите модель вручную)")
+            raise HTTPException(502, f"ключ не принят ({exc.response.status_code}): {hint}")
+        raise HTTPException(502, f"каталог моделей недоступен: {_short_err(exc)}")
     except Exception as exc:
         raise HTTPException(502, f"каталог моделей недоступен: {_short_err(exc)}")
     models: list[dict[str, Any]] = []
