@@ -68,10 +68,33 @@ def t5_prompt() -> None:
     check("prompt: локация в контексте", "Таверна «Ржавый якорь»" in system)
 
 
+def t6_crud() -> None:
+    from fastapi.testclient import TestClient
+    from app.main import app
+    g = _game()
+    storage.save(g)
+    with TestClient(app) as tc:
+        r = tc.post(f"/api/games/{g['id']}/codex",
+                    json={"kind": "location", "title": "Сухой док", "text": "Логово контрабандистов"})
+        check("codex: POST 200", r.status_code == 200, r.text[:200])
+        eid = r.json()["id"]
+        check("codex: source=manual", r.json()["source"] == "manual")
+        r2 = tc.put(f"/api/games/{g['id']}/codex/{eid}",
+                    json={"kind": "location", "title": "Сухой док", "text": "Обновлено"})
+        check("codex: PUT 200", r2.status_code == 200)
+        check("codex: текст обновлён", r2.json()["text"] == "Обновлено")
+        r3 = tc.delete(f"/api/games/{g['id']}/codex/{eid}")
+        check("codex: DELETE 200", r3.status_code == 200 and r3.json()["ok"] is True)
+        check("codex: запись ушла", all(e["id"] != eid for e in storage.load(g["id"])["codex"]))
+        r4 = tc.post(f"/api/games/{g['id']}/codex", json={"kind": "dragon", "title": "X", "text": ""})
+        check("codex: 400 на чужой kind", r4.status_code == 400)
+
+
 def main() -> int:
     try:
         t5_apply()
         t5_prompt()
+        t6_crud()
     finally:
         config.config.saves_dir = _SNAP["saves_dir"]
         shutil.rmtree(TMP, ignore_errors=True)

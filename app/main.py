@@ -1721,6 +1721,70 @@ async def put_lore(game_id: str, req: LoreReq) -> list[dict[str, Any]]:
     return game["lore"]
 
 
+# ---------- Кодекс мира (локации и предметы) ----------
+class CodexReq(BaseModel):
+    kind: str = "location"
+    title: str = ""
+    text: str = ""
+
+
+def _clean_codex_entry(e: dict, source: str) -> dict | None:
+    """Валидация записи кодекса; None — если данные не годятся."""
+    kind = str(e.get("kind", "")).strip()
+    if kind not in ("location", "item", "npc"):
+        return None
+    title = str(e.get("title", "")).strip()[:60]
+    if not title:
+        return None
+    return {"id": e.get("id") or _ch_id(), "kind": kind, "title": title,
+            "text": str(e.get("text", "")).strip()[:600],
+            "first_chapter": e.get("first_chapter", ""), "source": source}
+
+
+@app.post("/api/games/{game_id}/codex")
+async def post_codex(game_id: str, req: CodexReq) -> dict[str, Any]:
+    """Ручная запись кодекса (то, что игрок считает нужным помнить о мире)."""
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    entry = _clean_codex_entry({"kind": req.kind, "title": req.title, "text": req.text}, "manual")
+    if not entry:
+        raise HTTPException(400, "kind должен быть location/item/npc, заголовок не пуст")
+    codex = game.setdefault("codex", [])
+    if len(codex) >= 60:
+        raise HTTPException(400, "в кодексе уже 60 записей")
+    codex.append(entry)
+    storage.save(game)
+    return entry
+
+
+@app.put("/api/games/{game_id}/codex/{entry_id}")
+async def put_codex(game_id: str, entry_id: str, req: CodexReq) -> dict[str, Any]:
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    entry = next((e for e in game.get("codex", []) if e["id"] == entry_id), None)
+    if not entry:
+        raise HTTPException(404, "запись не найдена")
+    clean = _clean_codex_entry({**entry, "kind": req.kind, "title": req.title,
+                                "text": req.text}, entry.get("source", "manual"))
+    if not clean:
+        raise HTTPException(400, "kind должен быть location/item/npc, заголовок не пуст")
+    entry.update(clean)
+    storage.save(game)
+    return entry
+
+
+@app.delete("/api/games/{game_id}/codex/{entry_id}")
+async def delete_codex(game_id: str, entry_id: str) -> dict[str, Any]:
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    game["codex"] = [e for e in game.get("codex", []) if e["id"] != entry_id]
+    storage.save(game)
+    return {"ok": True}
+
+
 # служебные слова роли: в ключи не идут (слишком частые, вызывают ложные подсветки)
 _ROLE_STOPWORDS = {"старшая", "старший", "старший", "младший", "младшая", "главный", "главная",
                    "местный", "местная", "первый", "первый", "последний"}
