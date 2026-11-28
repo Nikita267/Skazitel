@@ -311,6 +311,30 @@ def companion_messages(recent: str, companion: dict[str, Any]) -> list[dict[str,
     ]
 
 
+def ai_player_messages(recent: str, hero: dict[str, Any]) -> list[dict[str, str]]:
+    """Промпт ИИ-сопартийца: игрок за героя, мастер потом расскажет сцену."""
+    who = (f"Герой: {hero.get('name', '')}. Раса: {hero.get('race', '')}. "
+           f"Класс: {hero.get('class', '')}. "
+           f"Внешность: {hero.get('appearance', 'не описана')}. "
+           f"Характер: {hero.get('personality', 'не описан')}. "
+           f"Инвентарь: {', '.join(hero.get('inventory', [])) or '—'}")
+    parts = get_parts("ai_player")
+    return [
+        {"role": "system", "content": parts["system"]},
+        {"role": "user", "content": render(parts["user"], who=who, recent=recent[-1500:])},
+    ]
+
+
+async def ai_player_action(recent: str, hero: dict[str, Any]) -> str:
+    """Что делает ИИ-игрок в раунде. Сбой модели — пустая строка (пропуск хода)."""
+    try:
+        res = await llm.chat_json(ai_player_messages(recent, hero),
+                                  temperature=0.8, max_tokens=150)
+        return str(res.get("action", "")).strip()[:400]
+    except Exception:
+        return ""
+
+
 async def companion_action(recent: str, companion: dict[str, Any]) -> str:
     """Что делает спутник в ответ на происходящее. Сбой модели — просто пустая строка."""
     try:

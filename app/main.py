@@ -22,9 +22,9 @@ from . import images, storage
 from .achievements import ACHIEVEMENTS, evaluate as evaluate_achievements
 from .config import APP_VERSION, config, save_config
 from .gm import (MODES, STAT_RU, build_system_prompt, chapter_title as gm_chapter_title,
-                 companion_action, decide_check, extract_state, generate_character,
-                 generate_choices, generate_loot, match_lore, modifier, summarize_chunk,
-                 translate_scene)
+                 companion_action, ai_player_action, decide_check, extract_state,
+                 generate_character, generate_choices, generate_loot, match_lore,
+                 modifier, summarize_chunk, translate_scene)
 from .llm import (LLMError, attribution_headers, estimate_tokens, llm, provider_chain,
                   set_image_provider, set_text_provider)
 from .templates import TEMPLATES, template_by_id
@@ -2055,9 +2055,15 @@ def _mp_player(mp: dict[str, Any], secret: str) -> dict[str, Any] | None:
 
 
 def _mp_active_players(game: dict[str, Any]) -> list[dict[str, Any]]:
-    """Участники, чьи действия ждём в раунде: все, у кого есть герой."""
+    """Участники-люди, чьи действия ждём в раунде: все, у кого есть герой.
+
+    ИИ-игроки (ai: true) не ждутся — их действия мастер-цикл генерирует сам
+    в момент решения раунда.
+    """
     out = []
     for p in (game.get("mp") or {}).get("players", []):
+        if p.get("ai"):
+            continue
         if p.get("is_host"):
             if game.get("character"):
                 out.append(p)
@@ -2087,6 +2093,7 @@ def _mp_roster_public(game: dict[str, Any]) -> list[dict[str, Any]]:
             "player_id": p["player_id"],
             "name": p.get("name", ""),
             "is_host": bool(p.get("is_host")),
+            "ai": bool(p.get("ai")),
             "hero": hero.get("name", ""),
             "ready": p["player_id"] in pending_ids,
             "connected": p["player_id"] in connected,
@@ -2306,6 +2313,72 @@ async def mp_leave(game_id: str, req: MpSecretReq) -> dict[str, Any]:
     return {"ok": True}
 
 
+class MpAiReq(BaseModel):
+    secret: str
+    hint: str = ""
+
+
+@app.post("/api/games/{game_id}/mp/ai")
+async def mp_add_ai(game_id: str, req: MpAiReq) -> dict[str, Any]:
+    """ИИ-игрок в свободном слоте: герой генерируется сразу, ходит сам в раундах.
+
+    Только ведущий. hint — вольное описание героя для генератора.
+    """
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    mp = game.get("mp")
+    if not mp:
+        raise HTTPException(400, "это не многопользовательская партия")
+    player = _mp_player(mp, req.secret)
+    if not player or not player.get("is_host"):
+        raise HTTPException(403, "добавлять ИИ-игроков может только ведущий")
+    if len(mp.get("players", [])) >= MP_MAX_PLAYERS:
+        raise HTTPException(409, "в партии нет свободных мест")
+    hero = await generate_character(req.hint.strip()[:500], game["setting"])
+    # генерация шла долго: перечитываем сейв и добавляем игрока в свежий состав
+    fresh = storage.load(game_id) or game
+    mp = fresh.get("mp") or mp
+    if len(mp.get("players", [])) >= MP_MAX_PLAYERS:
+        raise HTTPException(409, "в партии нет свободных мест")
+    ai = {"player_id": uuid.uuid4().hex[:8], "secret": "",
+          "name": hero.get("name", "ИИ-игрок"), "is_host": False, "ai": True,
+          "hero": hero, "joined_at": _now()}
+    mp.setdefault("players", []).append(ai)
+    fresh["mp"] = mp
+    storage.save(fresh)
+    _mp_publish(game_id, "roster", {"roster": _mp_roster_public(fresh)})
+    return {"player_id": ai["player_id"], "name": ai["name"], "ai": True,
+            "hero": hero.get("name", "")}
+
+
+class MpRemoveAiReq(BaseModel):
+    secret: str
+    player_id: str
+
+
+@app.post("/api/games/{game_id}/mp/remove-ai")
+async def mp_remove_ai(game_id: str, req: MpRemoveAiReq) -> dict[str, Any]:
+    """Убрать ИИ-игрока из состава (только ведущий; людей удалять нельзя)."""
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    mp = game.get("mp")
+    if not mp:
+        raise HTTPException(400, "это не многопользовательская партия")
+    player = _mp_player(mp, req.secret)
+    if not player or not player.get("is_host"):
+        raise HTTPException(403, "убирать ИИ-игроков может только ведущий")
+    target = next((p for p in mp.get("players", []) if p["player_id"] == req.player_id), None)
+    if not target or not target.get("ai"):
+        raise HTTPException(400, "это не ИИ-игрок")
+    mp["players"] = [p for p in mp["players"] if p["player_id"] != req.player_id]
+    mp["pending"] = [a for a in mp.get("pending", []) if a["player_id"] != req.player_id]
+    storage.save(game)
+    _mp_publish(game_id, "roster", {"roster": _mp_roster_public(game)})
+    return {"ok": True}
+
+
 @app.get("/api/games/{game_id}/mp/events")
 async def mp_events(game_id: str, secret: str) -> StreamingResponse:
     """Живой поток партии для всех участников: раунды, рассказ мастера, состав."""
@@ -2370,6 +2443,19 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
                 game["messages"].append({"role": "user", "content": act["action"],
                                          "ts": _now(), "who": who})
                 combined.append(f"{who} — {act['action']}")
+
+            # ИИ-игроки решают, что делают их герои (люди уже походили);
+            # сбой модели — пустое действие, герой просто пережидает этот раунд
+            ai_players = [p for p in mp.get("players", []) if p.get("ai") and p.get("hero")]
+            if ai_players:
+                _mp_publish(game_id, "phase", {"phase": "ai_players"})
+                recent = "\n".join(m["content"][:400] for m in game["messages"][-4:])
+                for p in ai_players:
+                    act = await ai_player_action(recent, p["hero"])
+                    if act:
+                        game["messages"].append({"role": "user", "content": act,
+                                                 "ts": _now(), "who": p["hero"].get("name", p.get("name", "ИИ"))})
+                        combined.append(f"{p['hero'].get('name', p.get('name', 'ИИ'))} — {act}")
             history = _history(game)
 
             if mode != "novel":
