@@ -1319,6 +1319,9 @@ async def choices_hint(game_id: str) -> dict[str, Any]:
     last = next((m["content"] for m in reversed(game["messages"]) if m["role"] == "assistant"), "")
     if not last:
         raise HTTPException(400, "мастер ещё ничего не рассказал")
+    if game.get("master_mode") == "human":
+        # партию ведёт человек: подсказываем, что может сделать ГЕРОЙ в ответ
+        last = ("Сцену описал человек-мастер, герой должен отреагировать.\n" + last)
     ch = await generate_choices(last, game.get("mode", "classic"), game["setting"].get("name", ""))
     return {"choices": ch}
 
@@ -1336,12 +1339,16 @@ async def regenerate(game_id: str) -> StreamingResponse:
     last = game["messages"][-1]
     if last["role"] == "assistant":
         # свайп: старый текст уйдёт в варианты, сгенерируется альтернатива
+        if game.get("master_mode") == "human":
+            return await master_turn(game_id, MasterTurnReq(scene=""), _swipe_mode=True)
         return await turn(game_id, TurnReq(action=""), _swipe_mode=True)
     while game["messages"] and game["messages"][-1]["role"] != "user":
         dropped = game["messages"].pop()
         _rollback_state(game, dropped)  # снять изменения состояния убираемых ответов
     if not game["messages"]:
         raise HTTPException(400, "нечего перегенерировать")
+    if game.get("master_mode") == "human":
+        raise HTTPException(400, "в этой партии отвечает герой — перегенерируется его реплика")
     # ход убираем тоже: turn() добавит его заново — иначе сообщение задвоится
     action_text = game["messages"].pop()["content"]
     return await turn(game_id, TurnReq(action=action_text))
@@ -1415,7 +1422,8 @@ async def export_story(game_id: str) -> StreamingResponse:
             author = m.get("who") or char.get("name", "Герой")   # в мультиплеере — кто ходил
             lines += [f"**▶ {author}:** {m['content']}", ""]
         elif m["role"] == "assistant":
-            lines += [f"**📖 Мастер:**", "", m["content"], ""]
+            author = m.get("who") or "Мастер"   # в режиме «вы ведёте» — имя героя
+            lines += [f"**📖 {author}:**", "", m["content"], ""]
         elif m["role"] == "companion":
             lines += [f"**✦ {m.get('name', 'Спутник')}:** {m['content']}", ""]
         elif m["role"] == "system_roll":
@@ -1505,7 +1513,9 @@ async def export_story_html(game_id: str, theme: str = "light") -> Response:
             author = m.get("who") or char.get("name", "Герой")
             parts.append(f"<p class='act'>{html_esc.escape(author)}: {html_esc.escape(content)}</p>")
         elif role == "assistant":
-            parts.append(f"<div class='gm'>{_story_markup_to_html(content)}</div>")
+            author = m.get("who") or ""   # режим «вы ведёте»: имя героя над репликой
+            head = f"<p><b>{html_esc.escape(author)}:</b></p>" if author else ""
+            parts.append(f"<div class='gm'>{head}{_story_markup_to_html(content)}</div>")
         elif role == "companion":
             parts.append(f"<p><i>{html_esc.escape(m.get('name', 'Спутник'))}:</i> "
                          f"{html_esc.escape(content)}</p>")
@@ -1587,6 +1597,8 @@ async def continue_turn(game_id: str) -> StreamingResponse:
         raise HTTPException(404, "партия не найдена")
     if game.get("mp"):
         raise HTTPException(400, "в многопользовательской партии продолжение отключено")
+    if game.get("master_mode") == "human":
+        raise HTTPException(400, "в этой партии говорит герой — попросите его иначе через новую сцену или перегенерируйте ответ")
     if not game["messages"] or game["messages"][-1]["role"] != "assistant":
         raise HTTPException(400, "продолжать можно только ответ мастера")
 
@@ -1642,11 +1654,12 @@ class MasterTurnReq(BaseModel):
 
 
 @app.post("/api/games/{game_id}/master-turn")
-async def master_turn(game_id: str, req: MasterTurnReq) -> StreamingResponse:
+async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = False) -> StreamingResponse:
     """Ход игрока-мастера: сцена человека -> реакция ИИ-героя -> состояние.
 
     Роли не меняются, переворачивается их смысл: сцена — user с who=Мастер,
     реплика героя — assistant с who=имя героя (свайпы/регенерация работают).
+    _swipe_mode (из /regenerate): сцена уже в истории — только новая реплика.
     """
     game = storage.load(game_id)
     if not game:
@@ -1658,35 +1671,98 @@ async def master_turn(game_id: str, req: MasterTurnReq) -> StreamingResponse:
     if not game.get("character"):
         raise HTTPException(400, "сначала создайте героя — им будет играть ИИ")
     scene = req.scene.strip()
-    if not scene:
+    old_swipes: list[str] | None = None
+    if _swipe_mode:
+        if not game["messages"] or game["messages"][-1].get("role") != "assistant":
+            raise HTTPException(400, "нечего перегенерировать")
+        # пролог до первого мастера-хода перегенерировать нечем — нет сцены
+        if not any(x.get("role") == "user" and x.get("who") == "Мастер"
+                   for x in game["messages"][:-1]):
+            raise HTTPException(400, "нечего перегенерировать")
+        old = game["messages"].pop()
+        _rollback_state(game, old)
+        old_swipes = old.get("swipes") or [old["content"]]
+    elif not scene:
         raise HTTPException(400, "пустая сцена")
+    base_len = len(game["messages"])  # для влива правок, сделанных во время генерации
+
+    def _merge_fresh(g: dict[str, Any]) -> None:
+        """Влить прямые правки игрока (находки/квесты/заметка/лор), сделанные,
+        пока герой думал — ход их не затирает (паттерн одиночного /turn)."""
+        fresh = storage.load(game_id)
+        if not fresh:
+            return
+        fchar = fresh.get("character") or {}
+        for key in ("inventory", "stat_points", "level", "max_hp", "equipment", "pending_loot"):
+            if key in fchar:
+                g["character"][key] = fchar[key]
+        g["quests"] = fresh.get("quests") or g["quests"]
+        if fresh.get("authors_note") is not None:
+            g["authors_note"] = fresh["authors_note"]
+        for key in ("companion", "favorite", "status"):
+            if key in fresh:
+                g[key] = fresh[key]
+        for key in ("taboos", "memory_prompt", "chapter_size"):
+            if key in fresh:
+                g[key] = fresh[key]
+        if isinstance(fresh.get("lore"), list):
+            known = {str(e.get("title", "")).lower() for e in fresh["lore"] if isinstance(e, dict)}
+            g["lore"] = list(fresh["lore"]) + [e for e in g.get("lore", [])
+                                               if str(e.get("title", "")).lower() not in known]
+        g["messages"] = (fresh.get("messages") or [])[:base_len] + g["messages"][base_len:]
 
     async def stream() -> AsyncIterator[str]:
         try:
-            yield _sse("phase", {"phase": "master"})
-            game["messages"].append({"role": "user", "content": scene[:4000],
-                                     "ts": _now(), "who": "Мастер"})
+            if not _swipe_mode:
+                yield _sse("phase", {"phase": "master"})
+                game["messages"].append({"role": "user", "content": scene[:4000],
+                                         "ts": _now(), "who": "Мастер"})
             # герой отвечает на происходящее: свежая история целиком — он
             # помнит контекст лучше, чем по четырём последним сообщениям
             yield _sse("phase", {"phase": "hero"})
             recent = "\n".join(f"{('Мастер' if x.get('who') == 'Мастер' else x.get('who') or 'Герой') if x.get('role') in ('user', 'assistant') else 'История'}: {x['content'][:400]}"
                                for x in game["messages"][-12:])
-            action = await pc_reply(game["character"], recent)
+            action = await pc_reply(game["character"], recent,
+                                    game.get("authors_note", ""))
             if not action:
-                # модель промолчала: сцену оставляем, герой «замер» — можно перегенерировать
+                # модель промолчала: сцену оставляем (правки не теряем), герой
+                # «замер» — можно перегенерировать
+                _merge_fresh(game)
                 storage.save(game)
                 yield _sse("error", {"detail": "герой не ответил — попробуйте ещё раз или переформулируйте сцену"})
                 yield _sse("done", {"messages": len(game["messages"])})
                 return
             hero_name = game["character"].get("name", "Герой")
-            game["messages"].append({"role": "assistant", "content": action,
-                                     "ts": _now(), "who": hero_name})
+            if old_swipes is not None:
+                swipes = old_swipes + [action]
+                new_msg = {"role": "assistant", "content": action, "ts": _now(),
+                           "who": hero_name, "swipes": swipes, "swipe_id": len(swipes) - 1}
+            else:
+                new_msg = {"role": "assistant", "content": action, "ts": _now(),
+                           "who": hero_name}
+            game["messages"].append(new_msg)
             yield _sse("hero", {"name": hero_name, "action": action})
+
+            # спутник героя отыгрывает свой ход (если есть) — как в обычном ходу
+            companion = game.get("companion")
+            if companion and not _swipe_mode:
+                yield _sse("phase", {"phase": "companion"})
+                comp_recent = "\n".join(m["content"][:400] for m in game["messages"][-4:])
+                comp_act = await companion_action(comp_recent, companion)
+                if comp_act:
+                    game["messages"].append({"role": "companion", "content": comp_act,
+                                             "ts": _now(), "name": companion["name"]})
+                    yield _sse("companion", {"name": companion["name"], "action": comp_act})
 
             # состояние из сцены и действия героя (находки/урон/квесты)
             yield _sse("phase", {"phase": "settle"})
-            state = await extract_state(scene + "\n" + action)
-            new_msg = game["messages"][-1]
+            scene_text = scene
+            if _swipe_mode:
+                # сцена уже в истории — берём последний ход мастера-человека
+                scene_text = next((x["content"] for x in reversed(game["messages"])
+                                   if x.get("role") == "user" and x.get("who") == "Мастер"), "")
+            state = await extract_state(scene_text + "\n" + action)
+            _merge_fresh(game)
             new_msg["state_before"] = _state_snapshot(game)
             died, leveled_to = _apply_state_changes(game, state)
             new_npc_titles = _apply_npc_lore(game, state)
@@ -2396,6 +2472,8 @@ async def mp_enable(game_id: str) -> dict[str, Any]:
         raise HTTPException(404, "партия не найдена")
     if game.get("mp"):
         raise HTTPException(409, "мультиплеер уже включён — ссылка у ведущего")
+    if game.get("master_mode") == "human":
+        raise HTTPException(400, "мультиплеер пока не совмещается с режимом «вы ведёте»")
     if not game.get("character"):
         raise HTTPException(400, "сначала создайте героя — ведущий тоже играет")
     host = {"player_id": uuid.uuid4().hex[:8], "secret": uuid.uuid4().hex[:16],

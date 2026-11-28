@@ -66,7 +66,7 @@ def t_master_turn() -> None:
     g = _game()
     storage.save(g)
 
-    async def fake_pc(hero, recent):
+    async def fake_pc(hero, recent, note=""):
         fake_pc.hero = hero.get("name")  # type: ignore[attr-defined]
         return "Яса вскидывает лук и целится в дверь"
     async def fake_stream(history, **kw):
@@ -134,11 +134,11 @@ def t_guards() -> None:
     with TestClient(app) as tc:
         r2 = tc.post(f"/api/games/{g_ai['id']}/master-turn", json={"scene": "сцена"})
         check("guard: master-turn в ai-режиме — 400", r2.status_code == 400)
-    # мультиплеер в human-режиме
+    # мультиплеер в human-режиме: mp_enable теперь запрещён, состав пишем руками
     g3 = _game()
+    g3["mp"] = {"invite_token": "x" * 12, "players": [], "round": 0, "pending": []}
     storage.save(g3)
     with TestClient(app) as tc:
-        tc.post(f"/api/games/{g3['id']}/mp/enable")
         r3 = tc.post(f"/api/games/{g3['id']}/master-turn", json={"scene": "сцена"})
         check("guard: master-turn в мультиплеере — 400", r3.status_code == 400)
 
@@ -150,11 +150,91 @@ def t_prompt_role() -> None:
     check("сборщик: роль героя в промпте", "Яса" in msgs[1]["content"])
 
 
+def t_swipe_regen() -> None:
+    import asyncio
+    from fastapi.testclient import TestClient
+    from app.main import app
+    g = _game()
+    g["messages"].append({"role": "user", "content": "сцена", "ts": "1", "who": "Мастер"})
+    g["messages"].append({"role": "assistant", "content": "старая реплика", "ts": "1",
+                          "who": "Яса", "swipes": ["старая реплика"], "swipe_id": 0,
+                          "state_before": {"xp": 0, "character": None, "quests": []}})
+    storage.save(g)
+
+    async def fake_pc(hero, recent, note=""):
+        return "новая реплика героя"
+    async def fake_state(narrative):
+        return {"hp_change": 0, "gold_change": 0, "xp_award": 0, "inventory_add": [],
+                "inventory_remove": [], "quest_updates": [], "npc_updates": [],
+                "scene_en": "", "locations": [], "items": []}
+    orig = (m.pc_reply, m.extract_state)
+    m.pc_reply, m.extract_state = fake_pc, fake_state
+    try:
+        with TestClient(app) as tc:
+            r = tc.post(f"/api/games/{g['id']}/regenerate")
+            check("regen: 200 в human-режиме", r.status_code == 200, r.text[:200])
+    finally:
+        m.pc_reply, m.extract_state = orig
+    g2 = storage.load(g["id"])
+    last = g2["messages"][-1]
+    check("regen: старая реплика ушла в варианты",
+          last["content"] == "новая реплика героя" and "старая реплика" in last.get("swipes", []))
+
+
+def t_fresh_merge() -> None:
+    from fastapi.testclient import TestClient
+    from app.main import app
+    g = _game()
+    g["character"]["pending_loot"] = ["Зелье"]
+    storage.save(g)
+
+    async def fake_pc(hero, recent, note=""):
+        # пока герой «думает», игрок разбирает находку и правит квесты
+        with TestClient(app) as tc2:
+            tc2.post(f"/api/games/{g['id']}/loot/resolve", json={"take": ["Зелье"]})
+            tc2.put(f"/api/games/{g['id']}/quests",
+                    json={"quests": [{"title": "Найти выход", "status": "active", "note": ""}]})
+        return "герой решает осмотреть дверь"
+    async def fake_state(narrative):
+        return {"hp_change": 0, "gold_change": 0, "xp_award": 0, "inventory_add": [],
+                "inventory_remove": [], "quest_updates": [], "npc_updates": [],
+                "scene_en": "", "locations": [], "items": []}
+    orig = (m.pc_reply, m.extract_state)
+    m.pc_reply, m.extract_state = fake_pc, fake_state
+    try:
+        with TestClient(app) as tc:
+            r = tc.post(f"/api/games/{g['id']}/master-turn", json={"scene": "сцена"})
+            check("merge: ход прошёл", r.status_code == 200, r.text[:120])
+    finally:
+        m.pc_reply, m.extract_state = orig
+    g2 = storage.load(g["id"])
+    check("merge: находка не вернулась в pending",
+          g2["character"]["pending_loot"] == [] and "Зелье" in g2["character"]["inventory"])
+    check("merge: правка квестов жива",
+          any(q["title"] == "Найти выход" for q in g2["quests"]))
+
+
+def t_continue_guard() -> None:
+    from fastapi.testclient import TestClient
+    from app.main import app
+    g = _game()
+    g["messages"].append({"role": "assistant", "content": "реплика", "ts": "1", "who": "Яса"})
+    storage.save(g)
+    with TestClient(app) as tc:
+        r = tc.post(f"/api/games/{g['id']}/continue")
+        check("continue: в human-режиме 400", r.status_code == 400)
+        r2 = tc.post(f"/api/games/{g['id']}/mp/enable")
+        check("mp_enable: в human-режиме 400", r2.status_code == 400)
+
+
 def main() -> int:
     try:
         t_create()
         t_master_turn()
         t_guards()
+        t_swipe_regen()
+        t_fresh_merge()
+        t_continue_guard()
         t_prompt_role()
     finally:
         config.config.saves_dir = _SNAP["saves_dir"]

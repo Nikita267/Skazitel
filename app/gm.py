@@ -371,8 +371,13 @@ def pc_reply_messages(hero: dict[str, Any], recent: str) -> list[dict[str, str]]
     ]
 
 
-async def pc_reply(hero: dict[str, Any], recent: str) -> str:
-    """Ответ ИИ-героя на сцену человека-мастера. Сбой — пустая строка."""
+async def pc_reply(hero: dict[str, Any], recent: str, note: str = "") -> str:
+    """Ответ ИИ-героя на сцену человека-мастера. Сбой — пустая строка.
+
+    note — «заметка мастеру» партии: здесь она адресована герою (ведёт человек).
+    """
+    if note.strip():
+        recent = f"УКАЗАНИЕ ВЕДУЩЕГО: {note.strip()}\n\n{recent}"
     try:
         res = await llm.chat_json(pc_reply_messages(hero, recent),
                                   temperature=0.85, max_tokens=250)

@@ -1448,6 +1448,10 @@ const ui = {
     $("#action").placeholder = this.game.master_mode === "human"
       ? "Что происходит? Опишите сцену — герой ответит…  (Enter — отправить)"
       : "Что делает ваш герой?  (Enter — отправить, Shift+Enter — новая строка)";
+    const vnBox = $("#vn-action");
+    if (vnBox) vnBox.placeholder = this.game.master_mode === "human"
+      ? "Что происходит? Опишите сцену…  (Enter — отправить)"
+      : "Что делает ваш герой?  (Enter — отправить, Shift+Enter — новая строка)";
     $("#dice-sec").hidden = mode === "novel";
     $("#auto-image").checked = this.autoImage;
     this.renderSheet();
@@ -1497,6 +1501,8 @@ const ui = {
 
   _canContinue() {
     const last = this.game?.messages?.at(-1);
+    // в режиме «вы ведёте» продолжать реплику героя нельзя — только новая сцена
+    if (this.game?.master_mode === "human") return false;
     return !!last && last.role === "assistant" && !!last.content;
   },
 
@@ -1533,7 +1539,7 @@ const ui = {
     el.dataset.idx = idx;
     const who = isIntro ? "Сказитель"
       : m.role === "user" ? (m.who || (this.game?.mp ? (this.game.character?.name || "Вы") : "Вы"))
-      : m.role === "assistant" ? "Мастер"
+      : m.role === "assistant" ? (m.who || "Мастер")
       : m.role === "companion" ? (m.name || this.game?.companion?.name || "Спутник")
       : "Кубики";
     const lastAi = this.game.messages.map((x) => x.role).lastIndexOf("assistant");
@@ -2278,7 +2284,9 @@ const ui = {
         throw new Error(readableError(resp.status, detail));
       }
       if (!resp.body) throw new Error("стриминг не поддерживается браузером");
-      narrative = await this.consumeSSE(resp, (event, p) => {
+      // токены копятся внутри consumeSSE; в human-режиме ответ приходит
+      // событием hero — его narrative уже стоит, пустой возврат не затирает
+      const consumed = await this.consumeSSE(resp, (event, p) => {
         if (event === "phase" && !narrative) {
           out.innerHTML = `<span class="typing">${this.esc(flavor(p.phase))}</span>`;
         } else if (event === "hero") {
@@ -2328,6 +2336,7 @@ const ui = {
           this.toast(p.detail, "err");
         }
       });
+      narrative = consumed || narrative;
     } catch (e) {
       this.toast("Ошибка хода: " + e.message, "err");
       if (!narrative) {
@@ -2350,7 +2359,7 @@ const ui = {
     }
     this._achvToasts(this._achvQueue || []);
     this._achvQueue = [];
-    if (narrative && url.endsWith("/turn")) {
+    if (narrative && (url.endsWith("/turn") || url.endsWith("/master-turn"))) {
       this.renderChoices(this._pendingChoices || []);
       this._pendingChoices = null;
       if (this.tts) this._speakSmart(narrative);
