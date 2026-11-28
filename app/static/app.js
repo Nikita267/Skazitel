@@ -1762,7 +1762,7 @@ const ui = {
     const inv = (c.inventory || []).map((i) => `<div>${this.esc(i)}</div>`).join("");
     // снаряжение: занятые ячейки с бонусами + пустые до предела уровня
     const equip = c.equipment || [];
-    const slotsOpen = Math.min(6, 2 + Math.max(1, parseInt(c.level || li.level, 10) || 1));
+    const slotsOpen = Math.min(6, 2 + Math.max(1, parseInt(c.level || 1, 10) || 1));
     const STAT_RU_SHORT = { str: "Сил", dex: "Лов", con: "Тел", int: "Инт", wis: "Муд", cha: "Хар" };
     const equipCells = [];
     for (let i = 0; i < slotsOpen; i++) {
