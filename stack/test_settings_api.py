@@ -1026,9 +1026,9 @@ try:
               md.autotune_gpul(12, 17.28, {"vram_gb": 128.0}, None) == 64, "")
         hw_real = md.detect_hardware(refresh=True)
         # RAM читается через Windows GlobalMemoryStatusEx; на Linux-CI её нет —
-        # достаточно что вызов не упал и вернул ожидаемую форму
+        # там достаточно что вызов не упал и вернул ожидаемую форму
         check("железо определяется без падений (RAM — на Windows)",
-              isinstance(hw_real, dict) and (sys.platform == "win32" or hw_real.get("ram_gb", 0) > 0),
+              isinstance(hw_real, dict) and (sys.platform != "win32" or hw_real.get("ram_gb", 0) > 0),
               str(hw_real)[:120])
         check("в выборе есть блок железа", isinstance(pk.get("hw"), dict), "")
         # prefer_* терпим к регистру и пути
