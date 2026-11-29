@@ -8,10 +8,11 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -57,10 +58,16 @@ app.include_router(prompts_routes.router)
 app.include_router(games_domain.router)
 
 # ссылка-приглашение отдаёт тот же SPA — он сам покажет экран входа;
-# ДО app.mount, иначе статика перекроет (правило #1)
+# ДО app.mount, иначе статика перекроет (правило #1).
+# Маска токена: страница /join/<token> резолвит ОТНОСИТЕЛЬНЫЕ ссылки в
+# /join/style.css и т.п. — без маски сюда же прилетают запросы активов,
+# и вместо css/js возвращается HTML (гость видел голую страницу без стилей).
+# Активы подключены абсолютными путями, но маска страхует от рецидива.
 @app.get("/join/{invite_token}")
 async def join_page(invite_token: str) -> FileResponse:
     """Ссылка-приглашение отдаёт тот же SPA — он сам покажет экран входа."""
+    if not re.fullmatch(r"[0-9a-fA-F]{8,64}", invite_token):
+        raise HTTPException(404, "нет такой страницы приглашения")
     return FileResponse("app/static/index.html")
 
 

@@ -1988,13 +1988,19 @@ try:
         check("дым: MD-экспорт отдаёт текст", r.status_code == 200 and "Здравствуй" not in r.text
               and "привет" in r.text, str(r.status_code))
         upd = storage.load(gid32)
-        upd["mp"] = {"invite_token": "smoketoken1", "players": [], "round": 0, "pending": []}
+        upd["mp"] = {"invite_token": "abc123def456", "players": [], "round": 0, "pending": []}
         storage.save(upd)
-        r = client.get("/join/smoketoken1")
+        r = client.get("/join/abc123def456")
         check("дым: /join/{token} отдаёт SPA", r.status_code == 200 and "html" in r.headers.get("content-type", ""), "")
-        r = client.get("/join/несуществующийтокен")
-        check("дым: /join левый токен — тоже SPA (токен проверяется на входе)",
+        check("дым: SPA подключает активы абсолютными путями (не /join/style.css)",
+              r.text.count('href="/style.css?') + r.text.count('src="/app.js?')
+              + r.text.count('src="/icons.js?') == 3, "")
+        r = client.get("/join/ffffffffffff")
+        check("дым: /join hex-токен не из сейва — тоже SPA (валидность покажет экран входа)",
               r.status_code == 200, str(r.status_code))
+        r = client.get("/join/несуществующийтокен")
+        check("дым: /join не-токен (запрос актива) -> 404, а не HTML",
+              r.status_code == 404, str(r.status_code))
         r = client.get(f"/api/games/{gid32}/bogus")
         check("дым: неизвестный маршрут -> 404 (не статика)", r.status_code in (404, 405), str(r.status_code))
     finally:

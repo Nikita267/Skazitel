@@ -5,6 +5,7 @@
 сгруппируется по модулям — поэтому сравниваем мультимножество, а не список;
 дубли (method, path) запрещены: первый затенил бы второй."""
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -62,6 +63,29 @@ check("дублей (method, path) нет", len(set(routes)), len(routes))
 check("приватная обёртка FastAPI развёрнута без ошибок", unwrapped_failures, 0)
 check("StaticFiles-монтаж замыкает таблицу маршрутов",
       mount_seen_at, len(main_mod.app.routes) - 1)
+
+# --- ссылка-приглашение: активы обязаны быть абсолютными -------------------
+# Регрессия: страница /join/<token> резолвит ОТНОСИТЕЛЬНЫЕ ссылки в
+# /join/style.css — SPA-маршрут возвращал туда HTML, и гость видел
+# голую страницу без стилей и скриптов (баг-репорт 2026-11-30).
+from fastapi.testclient import TestClient  # noqa: E402
+
+html_text = (ROOT / "app" / "static" / "index.html").read_text(encoding="utf-8")
+check("в index.html нет не-абсолютных href/src (допустимы /, http(s):, data:)",
+      re.findall(r'(?:href|src)="(?!/|https?:|data:)[^"]+"', html_text), [])
+
+tc = TestClient(main_mod.app)  # без контекста — lifespan/примиритель движка не поднимаются
+r = tc.get("/join/322408fde90b")
+check("join: валидный токен отдаёт SPA", (r.status_code, "text/html" in r.headers.get("content-type", "")),
+      (200, True))
+check("join: активы подключены абсолютными путями",
+      ('href="/style.css?v=' in r.text, 'src="/icons.js?v=' in r.text, 'src="/app.js?v=' in r.text),
+      (True, True, True))
+check("join: не-токен (запрос актива) — 404, а не HTML", tc.get("/join/style.css").status_code, 404)
+_css = tc.get("/style.css?v=1")
+check("join: реальный актив доступен по корневому пути",
+      (_css.status_code, "text/css" in _css.headers.get("content-type", "")),
+      (200, True))
 
 print(f"\nИтог: ok={passed} FAIL={failed}")
 sys.exit(1 if failed else 0)
