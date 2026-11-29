@@ -438,7 +438,9 @@ Skazitel/
 ├── README.md                 этот файл
 ├── requirements.txt / .lock  зависимости Python (fastapi, uvicorn, httpx)
 ├── config.json               настройки приложения (создаётся сам, в git не входит)
-├── app/                      код игры
+├── app/                      код игры: main.py — сборка приложения, домены
+│                             turn (конвейер хода), games, mp, engine, settings,
+│                             prompts_routes; gm/llm/images/storage — логика
 ├── saves/                    партии: <id>.json + папка <id>/ с картинками
 │                             (в git не входит)
 └── stack/
