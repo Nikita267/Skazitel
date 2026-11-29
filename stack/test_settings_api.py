@@ -139,6 +139,7 @@ ENG = {"model": "qwen3-30b-a3b-q4_k_m.gguf", "admin": True, "reloads": []}
 
 import app.config as cfg  # noqa: E402
 import app.main as main_mod  # noqa: E402
+import app.turn as turn_mod   # noqa: E402 — патчи конвейера хода
 import app.storage as storage  # noqa: E402
 from app import images  # noqa: E402
 from app.llm import llm, provider_chain  # noqa: E402
@@ -336,8 +337,8 @@ try:
     async def broken_generate(g, p, m):
         raise images.ImageGenError("ни одна ветка не нарисовала — external: HTTP 400 | local: занят")
 
-    saved_tr, saved_gen = main_mod.translate_scene, images.generate
-    main_mod.translate_scene, images.generate = fake_translate, broken_generate
+    saved_tr, saved_gen = turn_mod.translate_scene, images.generate
+    turn_mod.translate_scene, images.generate = fake_translate, broken_generate
     try:
         try:
             r = client.post(f"/api/games/{gid}/image", json={"mode": "custom", "prompt": "фонарь"})
@@ -347,7 +348,7 @@ try:
         except Exception as exc:  # до фикса ImageGenError вылетает как 500
             check("обе ветки упали -> 502 (не 500)", False, f"необработанное {type(exc).__name__}")
     finally:
-        main_mod.translate_scene, images.generate = saved_tr, saved_gen
+        turn_mod.translate_scene, images.generate = saved_tr, saved_gen
 
     # ---------- T9. лорбук: пришпиленные записи ----------
     print("T9 PUT /lore: pinned")
@@ -487,12 +488,12 @@ try:
         async def fake_gen(g, p, mode="scene"):
             return {"file": "npc_000000_x.png", "prompt": p, "mode": mode, "origin": "local", "ts": ""}
 
-        saved_tr, saved_gen = main_mod.translate_scene, images.generate
-        main_mod.translate_scene, images.generate = slow_translate, fake_gen
+        saved_tr, saved_gen = turn_mod.translate_scene, images.generate
+        turn_mod.translate_scene, images.generate = slow_translate, fake_gen
         try:
-            _aio.run(main_mod._npc_portrait(gid, "Фугаку"))
+            _aio.run(turn_mod._npc_portrait(gid, "Фугаку"))
         finally:
-            main_mod.translate_scene, images.generate = saved_tr, saved_gen
+            turn_mod.translate_scene, images.generate = saved_tr, saved_gen
         after = storage.load(gid) or {}
         return expect(after)
 
@@ -580,15 +581,15 @@ try:
             return dict(st)
         return _ext
 
-    saved = (main_mod.llm.chat_stream, main_mod.decide_check, main_mod.extract_state, main_mod.generate_choices)
+    saved = (main_mod.llm.chat_stream, turn_mod.decide_check, turn_mod.extract_state, turn_mod.generate_choices)
     main_mod.llm.chat_stream = fake_stream
-    main_mod.decide_check = fake_decide
-    main_mod.generate_choices = fake_choices
+    turn_mod.decide_check = fake_decide
+    turn_mod.generate_choices = fake_choices
     try:
         # ход через порог уровня
         gid2 = "bbbb2222cccc"
         storage.save(game_shell(gid2))
-        main_mod.extract_state = make_extract(xp_award=50, hp_change=-5)
+        turn_mod.extract_state = make_extract(xp_award=50, hp_change=-5)
         r = client.post(f"/api/games/{gid2}/turn", json={"action": "иду вперёд"})
         g = storage.load(gid2)
         check("ход: xp и уровень начислены", (g["xp"], g["character"].get("level"), g["character"]["hp"]),
@@ -596,7 +597,7 @@ try:
         check("снапшот состояния хранится в сообщении", bool(g["messages"][-1].get("state_before")), True)
 
         # свайп: старый вариант откатывается, новый начисляется один раз
-        main_mod.extract_state = make_extract(xp_award=50, hp_change=-5)
+        turn_mod.extract_state = make_extract(xp_award=50, hp_change=-5)
         client.post(f"/api/games/{gid2}/regenerate")
         g = storage.load(gid2)
         check("свайп не удваивает опыт (140, не 190)", g["xp"], 140)
@@ -612,7 +613,7 @@ try:
         # смерть не маскируется хилом уровня
         gid3 = "dddd3333eeee"
         storage.save(game_shell(gid3, hp=2))
-        main_mod.extract_state = make_extract(xp_award=50, hp_change=-10)
+        turn_mod.extract_state = make_extract(xp_award=50, hp_change=-10)
         r = client.post(f"/api/games/{gid3}/turn", json={"action": "драться"})
         g = storage.load(gid3)
         check("смерть приходит, несмотря на уровень в тот же ход",
@@ -621,7 +622,7 @@ try:
         # новелла не копит числа
         gid4 = "eeee4444ffff"
         storage.save(game_shell(gid4, mode="novel"))
-        main_mod.extract_state = make_extract(xp_award=50, hp_change=-5)
+        turn_mod.extract_state = make_extract(xp_award=50, hp_change=-5)
         client.post(f"/api/games/{gid4}/turn", json={"action": "иду"})
         g = storage.load(gid4)
         check("новелла: опыт не начисляется и уровень не растёт",
@@ -638,7 +639,7 @@ try:
               (r.status_code, g5["character"]["stat_points"], g5["character"]["stats"]["str"]),
               (400, 1, 20))
     finally:
-        main_mod.llm.chat_stream, main_mod.decide_check, main_mod.extract_state, main_mod.generate_choices = saved
+        main_mod.llm.chat_stream, turn_mod.decide_check, turn_mod.extract_state, turn_mod.generate_choices = saved
 
     # ---------- T18. готовые миры (шаблоны партий) ----------
     print("T18 готовые миры")
@@ -726,13 +727,13 @@ try:
     async def fake_comp(recent, companion):
         return "Берта щурится на дверной проём и кладёт руку на лук."
 
-    saved2 = (main_mod.llm.chat_stream, main_mod.decide_check, main_mod.extract_state,
-              main_mod.generate_choices, main_mod.companion_action)
+    saved2 = (main_mod.llm.chat_stream, turn_mod.decide_check, turn_mod.extract_state,
+              turn_mod.generate_choices, turn_mod.companion_action)
     main_mod.llm.chat_stream = fake_stream
-    main_mod.decide_check = fake_decide
-    main_mod.generate_choices = fake_choices
-    main_mod.extract_state = make_extract()
-    main_mod.companion_action = fake_comp
+    turn_mod.decide_check = fake_decide
+    turn_mod.generate_choices = fake_choices
+    turn_mod.extract_state = make_extract()
+    turn_mod.companion_action = fake_comp
     try:
         r = client.post(f"/api/games/{gidc}/turn", json={"action": "вхожу в таверну"})
         g = storage.load(gidc)
@@ -753,8 +754,8 @@ try:
         check("свайп не добавляет второе действие спутника",
               sum(1 for m in g["messages"] if m["role"] == "companion"), 1)
     finally:
-        (main_mod.llm.chat_stream, main_mod.decide_check, main_mod.extract_state,
-         main_mod.generate_choices, main_mod.companion_action) = saved2
+        (main_mod.llm.chat_stream, turn_mod.decide_check, turn_mod.extract_state,
+         turn_mod.generate_choices, turn_mod.companion_action) = saved2
 
     r = client.put(f"/api/games/{gidc}/companion", json={"companion": None})
     check("спутника можно отпустить",
@@ -846,12 +847,12 @@ try:
           (r.status_code, len(r.json()["roster"]), r.json()["round"]) == (200, 3, 0), "")
 
     # раунд: двое присылают действия, третий не готов — автозапуска нет
-    saved4 = (main_mod.llm.chat_stream, main_mod.decide_check, main_mod.extract_state,
-              main_mod.generate_choices)
+    saved4 = (main_mod.llm.chat_stream, turn_mod.decide_check, turn_mod.extract_state,
+              turn_mod.generate_choices)
     main_mod.llm.chat_stream = fake_stream
-    main_mod.decide_check = fake_decide
-    main_mod.generate_choices = fake_choices
-    main_mod.extract_state = make_extract()
+    turn_mod.decide_check = fake_decide
+    turn_mod.generate_choices = fake_choices
+    turn_mod.extract_state = make_extract()
     try:
         r = client.post(f"/api/games/{gidm}/mp/action",
                         json={"secret": host["secret"], "action": "открываю дверь"})
@@ -907,7 +908,7 @@ try:
         r = client.post(f"/api/games/{gidm}/mp/leave", json={"secret": host["secret"]})
         check("ведущий не уходит", r.status_code == 400, r.status_code)
     finally:
-        main_mod.llm.chat_stream, main_mod.decide_check, main_mod.extract_state, main_mod.generate_choices = saved4
+        main_mod.llm.chat_stream, turn_mod.decide_check, turn_mod.extract_state, turn_mod.generate_choices = saved4
 
     # ---------- T24. автодетект моделей движка ----------
     print("T24 автодетект моделей")
@@ -1995,7 +1996,7 @@ try:
     storage.save(game33)
 
     def patch_llm(stream_text, state=None, during_stream=None):
-        saved_stream, saved_state = main_mod.llm.chat_stream, main_mod.extract_state
+        saved_stream, saved_state = main_mod.llm.chat_stream, turn_mod.extract_state
 
         async def fake_stream(history, **kw):
             if during_stream:
@@ -2005,7 +2006,7 @@ try:
         async def fake_state(text):
             return dict(state or {})
 
-        main_mod.llm.chat_stream, main_mod.extract_state = fake_stream, fake_state
+        main_mod.llm.chat_stream, turn_mod.extract_state = fake_stream, fake_state
         return saved_stream, saved_state
 
     try:
@@ -2016,7 +2017,7 @@ try:
         try:
             r = client.post(f"/api/games/{gid33}/continue")
         finally:
-            main_mod.llm.chat_stream, main_mod.extract_state = saved
+            main_mod.llm.chat_stream, turn_mod.extract_state = saved
         g = storage.load(gid33)
         check("продолжение: текст дописан в последнюю реплику",
               "Герой нашёл меч." in (g["messages"][-1]["content"]), str(g["messages"][-1])[:120])
@@ -2038,7 +2039,7 @@ try:
         try:
             r = client.post(f"/api/games/{gid33}/continue")
         finally:
-            main_mod.llm.chat_stream, main_mod.extract_state = saved
+            main_mod.llm.chat_stream, turn_mod.extract_state = saved
         g = storage.load(gid33)
         check("продолжение: правка игрока пережила стрим",
               "правка игрока" in g["messages"][-1]["content"], str(g["messages"][-1])[:120])
@@ -2056,7 +2057,7 @@ try:
             r = client.post(f"/api/games/{gid33}/continue")
             body = r.text
         finally:
-            main_mod.llm.chat_stream, main_mod.extract_state = saved
+            main_mod.llm.chat_stream, turn_mod.extract_state = saved
         g = storage.load(gid33)
         check("продолжение: смерть — hp 0", g["character"]["hp"] == 0, str(g["character"]["hp"]))
         check("продолжение: death-событие с именем",
@@ -2071,7 +2072,7 @@ try:
         try:
             r = client.post(f"/api/games/{gid33}/regenerate")
         finally:
-            main_mod.llm.chat_stream, main_mod.extract_state = saved
+            main_mod.llm.chat_stream, turn_mod.extract_state = saved
         g = storage.load(gid33)
         check("регенерация: сообщений столько же (дублей нет)",
               len(g["messages"]) == 2, str([m["content"][:20] for m in g["messages"]]))

@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 
 from app import config, storage  # noqa: E402
 import app.main as m  # noqa: E402
+import app.turn as t   # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -78,9 +79,9 @@ def t_master_turn() -> None:
                 "locations": [], "items": []}
     async def fake_choices(*a, **kw):
         return []
-    orig = (m.pc_reply, m.llm.chat_stream, m.extract_state, m.generate_choices)
-    m.pc_reply, m.llm.chat_stream = fake_pc, fake_stream
-    m.extract_state, m.generate_choices = fake_state, fake_choices
+    orig = (t.pc_reply, m.llm.chat_stream, t.extract_state, t.generate_choices)
+    t.pc_reply, m.llm.chat_stream = fake_pc, fake_stream
+    t.extract_state, t.generate_choices = fake_state, fake_choices
     try:
         events = []
         import json as _json
@@ -99,7 +100,7 @@ def t_master_turn() -> None:
                         except Exception:
                             pass
     finally:
-        m.pc_reply, m.llm.chat_stream, m.extract_state, m.generate_choices = orig
+        t.pc_reply, m.llm.chat_stream, t.extract_state, t.generate_choices = orig
     g2 = storage.load(g["id"])
     msgs = g2["messages"]
     check("turn: сцена в истории с who=Мастер",
@@ -167,14 +168,14 @@ def t_swipe_regen() -> None:
         return {"hp_change": 0, "gold_change": 0, "xp_award": 0, "inventory_add": [],
                 "inventory_remove": [], "quest_updates": [], "npc_updates": [],
                 "scene_en": "", "locations": [], "items": []}
-    orig = (m.pc_reply, m.extract_state)
-    m.pc_reply, m.extract_state = fake_pc, fake_state
+    orig = (t.pc_reply, t.extract_state)
+    t.pc_reply, t.extract_state = fake_pc, fake_state
     try:
         with TestClient(app) as tc:
             r = tc.post(f"/api/games/{g['id']}/regenerate")
             check("regen: 200 в human-режиме", r.status_code == 200, r.text[:200])
     finally:
-        m.pc_reply, m.extract_state = orig
+        t.pc_reply, t.extract_state = orig
     g2 = storage.load(g["id"])
     last = g2["messages"][-1]
     check("regen: старая реплика ушла в варианты",
@@ -199,14 +200,14 @@ def t_fresh_merge() -> None:
         return {"hp_change": 0, "gold_change": 0, "xp_award": 0, "inventory_add": [],
                 "inventory_remove": [], "quest_updates": [], "npc_updates": [],
                 "scene_en": "", "locations": [], "items": []}
-    orig = (m.pc_reply, m.extract_state)
-    m.pc_reply, m.extract_state = fake_pc, fake_state
+    orig = (t.pc_reply, t.extract_state)
+    t.pc_reply, t.extract_state = fake_pc, fake_state
     try:
         with TestClient(app) as tc:
             r = tc.post(f"/api/games/{g['id']}/master-turn", json={"scene": "сцена"})
             check("merge: ход прошёл", r.status_code == 200, r.text[:120])
     finally:
-        m.pc_reply, m.extract_state = orig
+        t.pc_reply, t.extract_state = orig
     g2 = storage.load(g["id"])
     check("merge: находка не вернулась в pending",
           g2["character"]["pending_loot"] == [] and "Зелье" in g2["character"]["inventory"])

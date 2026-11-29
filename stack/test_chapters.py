@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from app import config, storage  # noqa: E402
+import app.turn as t   # noqa: E402 — патчи конвейера хода
 
 PASS = 0
 FAIL = 0
@@ -146,6 +147,7 @@ def t4_memory() -> None:
         async def fake_summarize(prev: str, chunk: str, memory_hint: str = "") -> str:
             fake_summarize.hint = memory_hint  # type: ignore[attr-defined]
             return "СВОДКА"
+        # том создаёт эндпоинт в main — у него собственный биндинг летописца
         orig = m.summarize_chunk
         m.summarize_chunk = fake_summarize
         try:

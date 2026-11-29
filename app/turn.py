@@ -1,0 +1,1014 @@
+"""Конвейер хода: одиночный ход, регенерация/свайпы, «Продолжить», мастер-ход
+(партию ведёт человек), главы/летопись, применение и откат состояния.
+
+Вся swipe/merge-семантика живёт здесь: base_len считается после pop()
+заменённого ответа, в swipe-режиме состояние с диска не вливается,
+второй влив правок делается после settle. Изменять аккуратно —
+инварианты неочевидны снаружи (см. тесты T13/T33)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+import time
+import uuid
+from typing import Any, AsyncIterator
+
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+from . import images, storage
+from .achievements import evaluate as evaluate_achievements
+from .config import config
+from .gm import (STAT_RU, build_system_prompt, chapter_title as gm_chapter_title,
+                 companion_action, decide_check, extract_state, generate_choices,
+                 match_lore, modifier, pc_reply, summarize_chunk, translate_scene)
+from .llm import LLMError, estimate_tokens, llm
+
+router = APIRouter()
+
+
+def _int(value: Any, default: int = 0) -> int:
+    """Терпимое приведение модельных значений к int: «−4» (типографский минус),
+    «25.0» (float из JSON), строки с пробелами, None — не роняют ход после
+    готового нарратива и не обнуляют урон/опыт."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    try:
+        s = str(value).strip()
+        for dash in ("−", "–", "—"):
+            s = s.replace(dash, "-")
+        return int(float(s))
+    except (TypeError, ValueError):
+        return default
+
+
+_ROLE_STOPWORDS = {"старшая", "старший", "старший", "младший", "младшая", "главный", "главная",
+                   "местный", "местная", "первый", "первый", "последний"}
+
+
+def _split_npc_title(name: str) -> tuple[str, str]:
+    """«Лариса, старшая инженер» -> («Лариса», «старшая инженер»)."""
+    for sep in (" — ", " - ", ",", " · "):
+        if sep in name:
+            title, role = name.split(sep, 1)
+            title, role = title.strip(), role.strip()
+            if title and role:
+                return title[:40], role[:60]
+    return name, ""
+
+
+def _lore_keywords(title: str, extra: list[str], limit: int = 10) -> list[str]:
+    """Ключевые слова записи: заголовок целиком, его слова по одному и доп. слова.
+
+    «Лариса, старшая инженер» -> ["лариса, старшая инженер", "лариса", "инженер"]
+    Короткие (<3 симв.) и служебные слова отсеиваются.
+    """
+    out: list[str] = []
+
+    def norm(w: str) -> str:
+        return w.strip().strip(".,;:!?()«»\"'").lower()
+
+    def meaningful(w: str) -> bool:
+        """Слово может быть ключом: не короткое и не служебное."""
+        return len(w) >= 3 and w not in _ROLE_STOPWORDS
+
+    def add(w: str) -> None:
+        # ключом может быть только слово или фраза из «значимых» слов:
+        # иначе «Я и ОН» подсвечивал бы «и он» в любом тексте
+        if all(meaningful(p) for p in w.split(" ")) and w not in out and len(out) < limit:
+            out.append(w)
+
+    for phrase in [title, *extra]:
+        if not phrase:
+            continue
+        words = [norm(w) for w in phrase.replace(",", " ").split()]
+        words = [w for w in words if w]
+        if not words:
+            continue
+        # фраза целиком — только если это одно слово (составная роль вроде
+        # «старшая инженер» остаётся в ключах ниже, как пара слов)
+        if len(words) == 1:
+            add(words[0])
+        for w in words:
+            add(w)
+        for a, b in zip(words, words[1:]):
+            add(a + " " + b)
+    return out
+
+
+def _achv_public(fresh: list[dict]) -> list[dict[str, str]]:
+    return [{"id": d["id"], "title": d["title"], "desc": d["desc"]} for d in fresh]
+
+
+async def _check_achievements() -> list[dict]:
+    """Пересчитать статистику по сейвам и открыть достигнутое. Возвращает новое.
+
+    gather_stats читает и парсит все сейвы (мегабайты у длинных партий) —
+    уводим из event loop, чтобы токены активных SSE-ходов не замирали."""
+    def _recalc() -> list[dict]:
+        unlocked = storage.load_unlocked()
+        fresh = evaluate_achievements(storage.gather_stats(), unlocked)
+        if fresh:
+            for d in fresh:
+                unlocked[d["id"]] = _now()
+            storage.save_unlocked(unlocked)
+        return fresh
+    return await asyncio.to_thread(_recalc)
+
+
+
+# ---------- ход игрока: SSE ----------
+def _sse(event: str, data: Any) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+CHRONICLE_KEEP = 8       # сколько свежих сообщений остаются вне летописи
+CHRONICLE_TRIGGER = 22   # сжинаем, когда неархивированных сообщений больше
+
+LENGTH_TOKENS = {"short": 350, "normal": 650, "long": 1000}
+
+
+async def maybe_summarize(game: dict[str, Any]) -> None:
+    """Сжимает старые сообщения в летопись (для LLM; в сейве остаются целиком)."""
+    fresh = [m for m in game["messages"] if not m.get("archived")]
+    if len(fresh) <= CHRONICLE_TRIGGER:
+        return
+    to_archive = fresh[:-CHRONICLE_KEEP]
+
+    def _who(m: dict) -> str:
+        if m["role"] == "user":
+            return "Герой"
+        if m["role"] == "assistant":
+            return "Мастер"
+        if m["role"] == "companion":
+            return m.get("name") or "Спутник"
+        return "Кости"
+
+    chunk = "\n".join(f"{_who(m)}: {m['content'][:400]}" for m in to_archive)[:6000]
+    new_chronicle = await summarize_chunk(game.get("chronicle", ""), chunk,
+                                          game.get("memory_prompt", ""))
+    if not new_chronicle:
+        return   # летописец сбойнул: не архивируем — иначе события выпадут из памяти мастера
+    game["chronicle"] = new_chronicle
+    for m in to_archive:
+        m["archived"] = True
+
+
+def _history(game: dict[str, Any], action: str = "") -> list[dict[str, str]]:
+    """История для LLM: система + летопись + знания мира + заметка + свежие сообщения.
+
+    action — текущий ход игрока (если есть), тоже участвует в матчинге знаний мира.
+    """
+    fresh = [m for m in game["messages"] if not m.get("archived")]
+    system = build_system_prompt(game)
+    if game.get("chronicle"):
+        system += f"\n\nЛЕТОПИСЬ (сжатая память прошлых событий):\n{game['chronicle']}"
+    # знания мира: ключевые слова ищем в последних сообщениях + текущем действии
+    recent = (" ".join(m["content"] for m in fresh[-6:]) + " " + action)[:4000]
+    matched = match_lore(game.get("lore"), recent)
+    if matched:
+        lore_text = "\n".join(f"- {e['title']}: {e['content']}" for e in matched)
+        system += f"\n\nЗНАНИЯ МИРА (используй как установленные факты):\n{lore_text}"
+    # кодекс: известные места и вещи, упомянутые в последних событиях
+    codex_matched = _match_codex(game.get("codex"), recent)
+    if codex_matched:
+        codex_text = "\n".join(f"- {e['title']}" + (f": {e['text']}" if e.get("text") else "")
+                               for e in codex_matched)
+        system += f"\n\nКОДЕКС МИРА (известные места и вещи):\n{codex_text}"
+    if game.get("authors_note", "").strip():
+        system += f"\n\nПРИОРИТЕТНАЯ ЗАМЕТКА АВТОРА (следуй неукоснительно): {game['authors_note'].strip()}"
+    msgs: list[dict[str, str]] = [{"role": "system", "content": system}]
+    for m in fresh:
+        if m["role"] == "user":
+            # в мультиплеере действие помечено автором — модель различает игроков
+            prefix = f"{m['who']}: " if m.get("who") else ""
+            msgs.append({"role": "user", "content": prefix + m["content"]})
+        elif m["role"] == "assistant":
+            msgs.append({"role": "assistant", "content": m["content"]})
+        elif m["role"] == "companion":
+            # действие спутника модель видит как факт сцены, а не свои слова
+            name = m.get("name") or (game.get("companion") or {}).get("name", "Спутник")
+            msgs.append({"role": "user", "content": f"[Спутник {name}]: {m['content']}"})
+        elif m["role"] == "system_roll":
+            msgs.append({"role": "user", "content": f"[БРОСОК: {m['content']}]"})
+    return msgs
+
+
+def _roll_d20(mod: int) -> dict[str, Any]:
+    d = random.randint(1, 20)
+    return {"die": d, "modifier": mod, "total": d + mod}
+
+
+def _merge_messages(fresh: dict[str, Any] | None, base_len: int,
+                    game_msgs: list[dict[str, Any]], old_swipes: list[str] | None = None) -> list[dict[str, Any]]:
+    """Срез влива сообщений: правки игрока ниже границы генерации побеждают,
+    сообщения самой генерации сохраняются. В swipe-режиме не даём вытолкнутому
+    ответу вернуться, даже если диск за время генерации укоротили удалением
+    (тогда старый ответ съезжает на границу среза)."""
+    fm = ((fresh or {}).get("messages") or [])[:base_len]
+    if old_swipes is not None and fm:
+        last = fm[-1]
+        if last.get("content") in old_swipes or (last.get("swipes") or None) == (old_swipes or None):
+            fm = fm[:-1]
+            return fm + game_msgs[base_len - 1:]
+    return fm + game_msgs[base_len:]
+
+
+@router.post("/api/games/{game_id}/turn")
+async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> StreamingResponse:
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    if game.get("mp"):
+        raise HTTPException(400, "это многопользовательская партия — ход идёт раундами через /mp/action")
+    if game.get("master_mode") == "human":
+        raise HTTPException(400, "вы ведёте эту партию — опишите сцену (мастер-ход)")
+    if not game.get("character"):
+        raise HTTPException(400, "сначала создайте персонажа")
+    action = req.action.strip()[:1000]
+    if not action and not _swipe_mode:
+        raise HTTPException(400, "пустое действие")
+    base_len = len(game["messages"])  # для влива правок, сделанных во время генерации
+
+    async def stream() -> AsyncIterator[str]:
+        try:
+            mode = game.get("mode", "classic")
+            old_swipes: list[str] | None = None
+            yield _sse("phase", {"phase": "memory"})
+            await maybe_summarize(game)
+
+            if _swipe_mode:
+                # свайп: убираем старый ответ из вида модели, его варианты сохраняем;
+                # изменения состояния старого варианта откатываем — иначе опыт/урон
+                # будут начислены повторно поверх уже применённых
+                old = game["messages"].pop()
+                _rollback_state(game, old)
+                old_swipes = old.get("swipes") or [old["content"]]
+                # срез влива считаем ПОСЛЕ выталкивания: иначе свежий сейв вернёт
+                # заменённый ответ в историю, и дубликаты накопятся (по одному на свайп)
+                nonlocal base_len
+                base_len = len(game["messages"])
+                history = _history(game)
+            else:
+                history = _history(game, action)
+                roll_info = None
+
+                if mode == "novel":
+                    # новелла: без судьи и кубиков — сразу повествование
+                    game["messages"].append({"role": "user", "content": action, "ts": _now()})
+                    history.append({"role": "user", "content": action})
+                else:
+                    yield _sse("phase", {"phase": "judge"})
+                    decision = await decide_check(history, action)
+                    if decision.get("needs_check"):
+                        char = game["character"]
+                        stat = decision["stat"]
+                        mod = modifier(char["stats"][stat]) + _equip_bonus(char, stat)
+                        r = _roll_d20(mod)
+                        success = r["total"] >= decision["dc"]
+                        roll_info = {
+                            "stat": STAT_RU[stat], "stat_key": stat, "mod": mod, "dc": decision["dc"],
+                            "die": r["die"], "total": r["total"], "success": success,
+                            "reason": decision.get("reason", ""),
+                        }
+                        roll_text = (f"[БРОСОК: {STAT_RU[stat]}, сложность {decision['dc']}. "
+                                     f"На кубике {r['die']} {'+' if mod >= 0 else ''}{mod} = {r['total']} — "
+                                     f"{'УСПЕХ' if success else 'ПРОВАЛ'}]")
+                        game["messages"].append({"role": "user", "content": action, "ts": _now()})
+                        game["messages"].append({"role": "system_roll", "content": roll_text,
+                                                 "ts": _now(), "roll": roll_info})
+                        yield _sse("roll", roll_info)
+                        history.append({"role": "user", "content": f"Действие: {action}\n{roll_text}"})
+                    else:
+                        game["messages"].append({"role": "user", "content": action, "ts": _now()})
+                        history.append({"role": "user", "content": action})
+
+            # спутник героя решает, что делает в ответ на происходящее
+            # (свайп/перегенерация не запускают новое действие — только пересказ)
+            companion = game.get("companion")
+            if companion and not _swipe_mode:
+                yield _sse("phase", {"phase": "companion"})
+                recent = "\n".join(m["content"][:400] for m in game["messages"][-4:])
+                act = await companion_action(recent, companion)
+                if act:
+                    game["messages"].append({"role": "companion", "content": act,
+                                             "ts": _now(), "name": companion["name"]})
+                    yield _sse("companion", {"name": companion["name"], "action": act})
+                    # нарратив строится по той же истории: мастер видит факт сцены
+                    history.append({"role": "user",
+                                    "content": f"[Спутник {companion['name']}]: {act}"})
+
+            yield _sse("phase", {"phase": "narrate"})
+            narrative_parts: list[str] = []
+            budget = LENGTH_TOKENS.get(game.get("length", "normal"), 650)
+            sampler = game.get("sampler") or {}
+            async for chunk in llm.chat_stream(
+                    history, max_tokens=budget,
+                    temperature=sampler.get("temperature"),
+                    top_p=sampler.get("top_p")):
+                narrative_parts.append(chunk)
+                yield _sse("token", {"text": chunk})
+
+            narrative = "".join(narrative_parts).strip()
+            if old_swipes is not None:
+                # вернуть сообщение с расширенным списком вариантов
+                swipes = old_swipes + [narrative]
+                new_msg = {"role": "assistant", "content": narrative, "ts": _now(),
+                           "swipes": swipes, "swipe_id": len(swipes) - 1}
+            else:
+                new_msg = {"role": "assistant", "content": narrative, "ts": _now()}
+
+            # генерация шла долго: влить прямые правки игрока (квесты/инвентарь/
+            # очки/заметка/спутник/откат), сделанные во время стрима — ход их не затирает
+            fresh = storage.load(game_id)
+            if fresh:
+                fchar = fresh.get("character") or {}
+                # в swipe-режиме состояние с диска НЕ вливаем вовсе: его уже
+                # откатил _rollback_state — иначе варианты фармили бы уровень/
+                # инвентарь/лут/квесты отвергнутого ответа
+                merge_keys: tuple[str, ...] = ()
+                if old_swipes is None:
+                    merge_keys = ("inventory", "stat_points", "level", "max_hp",
+                                  "equipment", "pending_loot")
+                for key in merge_keys:
+                    if key in fchar:
+                        game["character"][key] = fchar[key]
+                if old_swipes is None:
+                    game["quests"] = fresh.get("quests") or game["quests"]
+                if fresh.get("authors_note") is not None:
+                    game["authors_note"] = fresh["authors_note"]
+                for key in ("companion", "favorite", "status"):
+                    if key in fresh:
+                        game[key] = fresh[key]
+                # правки стоп-тем/памяти, сделанные во время генерации, не затираем
+                for key in ("taboos", "memory_prompt", "chapter_size"):
+                    if key in fresh:
+                        game[key] = fresh[key]
+                # правки знаний мира, сделанные во время генерации, не затираем
+                if isinstance(fresh.get("lore"), list):
+                    known = {str(e.get("title", "")).lower() for e in fresh["lore"] if isinstance(e, dict)}
+                    game["lore"] = list(fresh["lore"]) + [e for e in game.get("lore", [])
+                                                         if str(e.get("title", "")).lower() not in known]
+                game["messages"] = _merge_messages(fresh, base_len, game["messages"], old_swipes)
+            game["messages"].append(new_msg)
+            # снапшот состояния ДО применения — для отката свайпами/перегенерацией
+            new_msg["state_before"] = _state_snapshot(game)
+
+            # извлечение изменений состояния + промпт сцены
+            yield _sse("phase", {"phase": "settle"})
+            state = await extract_state(narrative)
+            died, leveled_to = _apply_state_changes(game, state)
+            new_npc_titles = _apply_npc_lore(game, state)
+            _apply_codex(game, state)
+
+            # индикатор контекста
+            ctx = _ctx_usage(game)
+
+            # выборы: в новелле — всегда; смерть — в боях
+            choices: list[str] = []
+            if mode == "novel":
+                choices = await generate_choices(narrative, mode, game["setting"].get("name", ""))
+            _maybe_new_chapter(game, narrative)
+            # settle тоже долгий: правки/откаты сообщений за это окно вливаем
+            # последним шагом (квесты/лист не трогаем — их только что переписал settle)
+            fresh2 = storage.load(game_id)
+            if fresh2:
+                game["messages"] = _merge_messages(fresh2, base_len, game["messages"], old_swipes)
+                if fresh2.get("authors_note") is not None:
+                    game["authors_note"] = fresh2["authors_note"]
+                for key in ("companion", "taboos", "memory_prompt", "chapter_size"):
+                    if key in fresh2:
+                        game[key] = fresh2[key]
+                if isinstance(fresh2.get("lore"), list):
+                    known = {str(e.get("title", "")).lower() for e in fresh2["lore"] if isinstance(e, dict)}
+                    game["lore"] = list(fresh2["lore"]) + [e for e in game.get("lore", [])
+                                                         if str(e.get("title", "")).lower() not in known]
+            storage.save(game)
+            # авто-портрет нового НПС (в фоне, без блокировки ответа)
+            if new_npc_titles and config.auto_npc_portraits:
+                _bg(_npc_portrait(game["id"], new_npc_titles[0]))
+            yield _sse("state", _public_state(game, scene_en=state.get("scene_en", ""), ctx=ctx,
+                                              new_lore=new_npc_titles))
+            if leveled_to:
+                yield _sse("levelup", {"level": leveled_to})
+            if choices:
+                yield _sse("choices", {"choices": choices})
+            if died:
+                yield _sse("death", {"name": game["character"].get("name", "Герой")})
+            for d in await _check_achievements():
+                yield _sse("achievement", {"id": d["id"], "title": d["title"], "desc": d["desc"]})
+            yield _sse("done", {"messages": len(game["messages"])})
+        except LLMError as exc:
+            yield _sse("error", {"detail": str(exc)})
+        except Exception as exc:  # noqa: BLE001
+            yield _sse("error", {"detail": f"непредвиденная ошибка: {exc}"})
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+def _level_for_xp(xp: int) -> int:
+    """Уровень по накопленному опыту: переход L→L+1 стоит 100*L xp (100/200/300...)."""
+    level, spent = 1, 0
+    while xp >= spent + 100 * level:
+        spent += 100 * level
+        level += 1
+    return level
+
+
+def _ch_id() -> str:
+    """Короткий hex-id для глав/томов/записей кодекса/групп стоп-тем."""
+    import uuid
+    return uuid.uuid4().hex[:8]
+
+
+def _now_ts() -> int:
+    import time
+    return int(time.time())
+
+
+def _ensure_chapters(game: dict[str, Any]) -> list[dict[str, Any]]:
+    """Список глав партии; старому сейву без глав создаём «Главу 1» на месте.
+
+    Пустая партия (нет сообщений мастера) главы не имеет. Созданная глава
+    попадает в сейв — сохранение делает вызывающий (обычный storage.save хода).
+    """
+    chapters = game.setdefault("chapters", [])
+    game.setdefault("chapter_size", 8)
+    has_master = any(m.get("role") == "assistant" for m in game.get("messages", []))
+    if not chapters and has_master:
+        chapters.append({"id": _ch_id(), "title": "Глава 1", "start": 0, "ts": _now_ts()})
+    return chapters
+
+
+def _maybe_new_chapter(game: dict[str, Any], last_narrative: str) -> None:
+    """Закрыть главу при превышении размера и открыть новую на последнем ходе.
+
+    Счётчик — сообщения мастера от начала активной главы. Заголовок — от модели
+    (фолбэк «Глава N», имя догенерируется фоном). Вызывается после settle
+    ДО storage.save хода — сейв делает вызывающий.
+    """
+    chapters = _ensure_chapters(game)
+    if not chapters:
+        return
+    size = max(2, int(game.get("chapter_size", 8) or 8))
+    last = game["messages"][-1] if game.get("messages") else None
+    if not last or last.get("role") != "assistant":
+        return
+    active = chapters[-1]
+    n_master = sum(1 for m in game["messages"][active["start"]:]
+                   if m.get("role") == "assistant")
+    if n_master < size:
+        if not last.get("chapter"):
+            last["chapter"] = active["id"]
+        return
+    new = {"id": _ch_id(), "title": f"Глава {len(chapters) + 1}",
+           "start": len(game["messages"]) - 1, "ts": _now_ts()}
+    chapters.append(new)
+    last["chapter"] = new["id"]
+    try:
+        _bg(_name_chapter(game["id"], new["id"], last_narrative))
+    except RuntimeError:
+        pass  # синхронный вызов (тесты) — без петли событий имя остаётся фолбэком
+
+
+async def _name_chapter(game_id: str, chapter_id: str, narrative: str) -> None:
+    """Фоновое имя главы от модели; сбой молчит (останется «Глава N»)."""
+    try:
+        title = await gm_chapter_title(narrative)
+        if not title:
+            return
+        fresh = storage.load(game_id)
+        if not fresh:
+            return
+        ch = next((c for c in fresh.get("chapters", []) if c["id"] == chapter_id), None)
+        if not ch:
+            return
+        ch["title"] = title
+        storage.save(fresh)
+    except Exception:
+        pass
+
+
+def _equip_slots(level: int) -> int:
+    """Открытых ячеек снаряжения: 3 на первом уровне, +1 за уровень, кап 6."""
+    return min(6, 2 + max(1, int(level or 1)))
+
+
+def _inventory_cap(char: dict[str, Any]) -> int:
+    """Вместимость склада: 10 + положительный модификатор Силы."""
+    str_val = int((char.get("stats") or {}).get("str", 10) or 10)
+    return 10 + max(0, (str_val - 10) // 2)
+
+
+def _equip_bonus(char: dict[str, Any], stat: str) -> int:
+    """Суммарный бонус снаряжения к характеристике (для броска d20)."""
+    return sum(int(e.get("mod", 0)) for e in (char.get("equipment") or [])
+               if e.get("stat") == stat)
+
+
+def _state_snapshot(game: dict[str, Any]) -> dict[str, Any]:
+    """Снимок изменяемого состоянием игры ДО применения изменений ответа мастера."""
+    import copy
+    return {"xp": game.get("xp", 0),
+            "character": copy.deepcopy(game.get("character")),
+            "quests": copy.deepcopy(game.get("quests", []))}
+
+
+def _rollback_state(game: dict[str, Any], msg: dict[str, Any]) -> None:
+    """Откатить изменения состояния, принесённые конкретным ответом мастера.
+
+    Снапшот хранится в самом сообщении (state_before): свайпы и перегенерации
+    не должны накапливать опыт/урон от вариантов, которых не было в истории.
+    Старые сообщения без снапшота не трогаем.
+    """
+    snap = msg.get("state_before")
+    if not snap:
+        return
+    game["xp"] = snap.get("xp", 0)
+    if snap.get("character") is not None:
+        game["character"] = snap["character"]
+    game["quests"] = snap.get("quests", [])
+
+
+def _apply_state_changes(game: dict[str, Any], state: dict[str, Any]) -> tuple[bool, int]:
+    """Применить изменения состояния из ответа мастера (одиночный ход и раунд мультиплеера).
+
+    Числовой лист ведётся только у главного героя (хозяина партии). Возвращает
+    (герой_умер, новый_уровень_или_0).
+    """
+    mode = game.get("mode", "classic")
+    char = game["character"]
+    died, leveled_to = False, 0
+    if mode != "novel":
+        char["hp"] = max(0, min(char["max_hp"], char["hp"] + _int(state.get("hp_change", 0))))
+        died = char["hp"] <= 0  # смерть фиксируем ДО хила уровня
+        game["xp"] = game.get("xp", 0) + _int(state.get("xp_award", 0))
+        # прокачка: новый уровень даёт +3 к пределу HP и очко характеристики
+        new_level = _level_for_xp(game["xp"])
+        old_level = int(char.get("level") or 1)
+        if new_level > old_level:
+            gained = new_level - old_level
+            char["level"] = new_level
+            char["max_hp"] = min(60, int(char["max_hp"]) + 3 * gained)
+            if not died:  # хил уровня не маскирует смерть в тот же ход
+                char["hp"] = min(char["max_hp"], int(char["hp"]) + 3 * gained)
+            char["stat_points"] = int(char.get("stat_points") or 0) + gained
+            leveled_to = new_level
+    char["gold"] = max(0, char["gold"] + _int(state.get("gold_change", 0)))
+    inv = char.get("inventory", [])
+    for raw in state.get("inventory_remove", []):
+        item = str(raw).strip()[:60]
+        if item in inv:
+            inv.remove(item)
+        elif item in (char.get("pending_loot") or []):  # не разобран — убираем из находок
+            char["pending_loot"] = [x for x in char["pending_loot"] if x != item]
+    # новые предметы мастер кладёт в «находки» — герой берёт только то, что
+    # игрок решил взять (кнопки в листе героя); дубликаты не копим, имя
+    # нормализуем сразу: иначе loot/resolve его не сматчит
+    pending = char.setdefault("pending_loot", [])
+    for raw in state.get("inventory_add", []):
+        item = str(raw).strip()[:60]
+        if item and item not in inv and item not in pending and len(pending) < 10:
+            pending.append(item)
+    for q in state.get("quest_updates", []):
+        title = str(q.get("title", "")).strip()
+        if not title:
+            continue
+        found = next((x for x in game["quests"] if x["title"].lower() == title.lower()), None)
+        if found:
+            found["status"] = q.get("status", found["status"])
+            found["note"] = q.get("note", found.get("note", ""))
+        else:
+            game["quests"].append({"title": title, "status": q.get("status", "active"),
+                                   "note": q.get("note", "")})
+    return died, leveled_to
+
+
+def _apply_npc_lore(game: dict[str, Any], state: dict[str, Any]) -> list[str]:
+    """НПС из нарратива -> знания мира (авто-лор). Возвращает новых."""
+    new_npc_titles: list[str] = []
+    hero_name = (game.get("character") or {}).get("name", "").lower()
+    guest_names = {(p.get("hero") or {}).get("name", "").lower()
+                   for p in (game.get("mp") or {}).get("players", [])}
+    for npc in state.get("npc_updates", []) or []:
+        name = str(npc.get("name", "")).strip()[:60]
+        note = str(npc.get("note", "")).strip()[:300]
+        if not name or name.lower() in {hero_name} | guest_names:
+            continue
+        lore = game.setdefault("lore", [])
+        # модель часто пишет «Имя, роль»: заголовком оставляем только имя,
+        # роль уходит в описание, а ключами становятся и имя, и роль по словам
+        title, role = _split_npc_title(name)
+        if note and role and role.lower() not in note.lower():
+            note = (role[:1].upper() + role[1:] + ". " + note).strip()[:400]
+        found = next((e for e in lore if e["title"].lower() == title.lower()), None)
+        if found:
+            if note and len(note) > len(found.get("content", "")):
+                found["content"] = note
+            continue
+        lore.append({"title": title, "keywords": _lore_keywords(title, [role] if role else []),
+                     "content": note or role, "enabled": True})
+        new_npc_titles.append(title)
+    return new_npc_titles
+
+
+def _apply_codex(game: dict[str, Any], state: dict[str, Any]) -> list[str]:
+    """Локации и предметы мира из нарратива -> кодекс (авто-энциклопедия).
+
+    НПС остаются в знаниях мира (lore); кодекс хранит места и вещи. Новые
+    записи получают first_chapter активной главы. Возвращает новые заголовки.
+    """
+    new_titles: list[str] = []
+    codex = game.setdefault("codex", [])
+    if len(codex) >= 40:
+        return new_titles
+    chapters = game.get("chapters") or []
+    active = chapters[-1]["id"] if chapters else ""
+    known = {str(e.get("title", "")).lower() for e in codex}
+    hero_inv = {str(i).lower() for i in (game.get("character") or {}).get("inventory", [])}
+    for key, kind in (("locations", "location"), ("items", "item")):
+        for raw in state.get(key) or []:
+            title = str(raw).strip()[:60].rstrip(".,;")
+            if not title or title.lower() in known or title.lower() in hero_inv:
+                continue
+            codex.append({"id": _ch_id(), "kind": kind, "title": title,
+                          "text": "", "first_chapter": active, "source": "auto"})
+            known.add(title.lower())
+            new_titles.append(title)
+            if len(codex) >= 40:
+                return new_titles
+    return new_titles
+
+
+def _match_codex(codex: list[dict] | None, recent_text: str, limit: int = 6) -> list[dict]:
+    """Подобрать записи кодекса по вхождению заголовка в последние события."""
+    low = recent_text.lower()
+    out: list[dict] = []
+    for e in codex or []:
+        if len(out) >= limit:
+            break
+        if e.get("title", "").lower() in low:
+            out.append(e)
+    return out
+
+
+def _now() -> str:
+    import datetime
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+def _public_state(game: dict[str, Any], scene_en: str = "", ctx: dict | None = None,
+                   new_lore: list[str] | None = None) -> dict[str, Any]:
+    return {
+        "character": game["character"], "quests": game.get("quests", []),
+        "xp": game.get("xp", 0), "scene_en": scene_en,
+        "ctx": ctx or _ctx_usage(game), "lore": game.get("lore", []), "new_lore": new_lore or [],
+    }
+
+
+_BG_TASKS: set = set()
+
+
+def _bg(coro) -> None:
+    """Запустить фоновую задачу, удерживая ссылку (иначе GC её съест)."""
+    task = asyncio.create_task(coro)
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
+
+
+def _ctx_usage(game: dict[str, Any]) -> dict[str, int]:
+    """Оценка заполнения контекста LLM (токены грубо ~3 символа)."""
+    hist = _history(game)
+    used = sum(estimate_tokens(m["content"]) for m in hist)
+    return {"used": used, "max": config.llm_max_context}
+
+
+async def _npc_portrait(game_id: str, npc_name: str) -> None:
+    """Фоновая генерация портрета НПС и прикрепление к записи знаний мира."""
+    try:
+        game = storage.load(game_id)
+        entry = next((e for e in game.get("lore", []) if e["title"] == npc_name), None)
+        if not entry or entry.get("portrait"):
+            return
+        prompt = await translate_scene(
+            f"character portrait, {npc_name}: {entry.get('content', '')}")
+        meta = await images.generate(game_id, f"fantasy portrait of a character, {prompt}",
+                                     mode="npc")
+        # генерация шла долго: сейв мог измениться параллельным ходом —
+        # перечитываем и вписываем ТОЛЬКО портрет, не затирая чужие изменения
+        fresh = storage.load(game_id)
+        if not fresh:
+            return
+        target = next((e for e in fresh.get("lore", []) if e["title"] == npc_name), None)
+        if not target or target.get("portrait"):
+            return
+        target["portrait"] = meta["file"]
+        storage.save(fresh)
+    except Exception:
+        pass  # портрет — не критично
+
+
+class TurnReq(BaseModel):
+    action: str
+
+
+# ---------- перегенерация последнего ответа (сохраняет варианты-свайпы) ----------
+@router.post("/api/games/{game_id}/regenerate")
+async def regenerate(game_id: str) -> StreamingResponse:
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    if game.get("mp"):
+        raise HTTPException(400, "в многопользовательской партии свайпы и перегенерации отключены")
+    if not game["messages"]:
+        raise HTTPException(400, "нечего перегенерировать")
+    last = game["messages"][-1]
+    if last["role"] == "assistant":
+        # свайп: старый текст уйдёт в варианты, сгенерируется альтернатива
+        if game.get("master_mode") == "human":
+            return await master_turn(game_id, MasterTurnReq(scene=""), _swipe_mode=True)
+        return await turn(game_id, TurnReq(action=""), _swipe_mode=True)
+    while game["messages"] and game["messages"][-1]["role"] != "user":
+        dropped = game["messages"].pop()
+        _rollback_state(game, dropped)  # снять изменения состояния убираемых ответов
+    if not game["messages"]:
+        raise HTTPException(400, "нечего перегенерировать")
+    if game.get("master_mode") == "human":
+        raise HTTPException(400, "в этой партии отвечает герой — перегенерируется его реплика")
+    # ход убираем тоже: turn() добавит его заново — иначе сообщение задвоится
+    action_text = game["messages"].pop()["content"]
+    return await turn(game_id, TurnReq(action=action_text))
+
+
+def _last_user_text(game: dict[str, Any]) -> str:
+    for m in reversed(game["messages"]):
+        if m["role"] == "user":
+            return m["content"]
+    return ""
+
+
+@router.post("/api/games/{game_id}/swipe/{n}")
+async def swipe(game_id: str, n: int) -> dict[str, Any]:
+    """Переключить последний ответ мастера на вариант n (0-based)."""
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    if game.get("mp"):
+        raise HTTPException(400, "в многопользовательской партии свайпы отключены")
+    if not game["messages"]:
+        raise HTTPException(404, "партия не найдена")
+    last = game["messages"][-1]
+    swipes = last.get("swipes") or []
+    if last["role"] != "assistant" or not swipes:
+        raise HTTPException(400, "нет вариантов — сначала перегенерируйте ответ")
+    if not (0 <= n < len(swipes)):
+        raise HTTPException(404, f"вариант {n} из {len(swipes)} не существует")
+    last["content"] = swipes[n]
+    last["swipe_id"] = n
+    storage.save(game)
+    return {"swipe_id": n, "total": len(swipes), "content": last["content"]}
+
+# ---------- Продолжить (нарратив обрезался) ----------
+@router.post("/api/games/{game_id}/continue")
+async def continue_turn(game_id: str) -> StreamingResponse:
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    if game.get("mp"):
+        raise HTTPException(400, "в многопользовательской партии продолжение отключено")
+    if game.get("master_mode") == "human":
+        raise HTTPException(400, "в этой партии говорит герой — попросите его иначе через новую сцену или перегенерируйте ответ")
+    if not game["messages"] or game["messages"][-1]["role"] != "assistant":
+        raise HTTPException(400, "продолжать можно только ответ мастера")
+
+    async def stream() -> AsyncIterator[str]:
+        try:
+            base_len = len(game["messages"])  # для влива правок, сделанных во время продолжения
+            await maybe_summarize(game)
+            history = _history(game)  # заканчивается сообщением мастера
+            parts: list[str] = []
+            budget = max(200, LENGTH_TOKENS.get(game.get("length", "normal"), 650) // 2)
+            async for chunk in llm.chat_stream(history, max_tokens=budget):
+                parts.append(chunk)
+                yield _sse("token", {"text": chunk})
+            continuation = "".join(parts).strip()
+            if continuation:
+                # ПЕРЕД мутациями вливаем правки игрока, сделанные за время стрима:
+                # продолжение дописывается в СВЕЖУЮ версию последней реплики (срез
+                # сообщений из /turn здесь неприменим — новое сообщение не создаётся,
+                # а срез по base_len затирал бы только что дописанный текст)
+                fresh = storage.load(game_id)
+                if fresh:
+                    fchar = fresh.get("character") or {}
+                    for key in ("inventory", "stat_points", "level", "max_hp", "equipment", "pending_loot"):
+                        if key in fchar:
+                            game["character"][key] = fchar[key]
+                    game["quests"] = fresh.get("quests") or game["quests"]
+                    if fresh.get("authors_note") is not None:
+                        game["authors_note"] = fresh["authors_note"]
+                    for key in ("companion", "favorite", "status", "taboos", "memory_prompt", "chapter_size"):
+                        if key in fresh:
+                            game[key] = fresh[key]
+                    if isinstance(fresh.get("lore"), list):
+                        known = {str(e.get("title", "")).lower() for e in fresh["lore"] if isinstance(e, dict)}
+                        game["lore"] = list(fresh["lore"]) + [e for e in game.get("lore", [])
+                                                             if str(e.get("title", "")).lower() not in known]
+                    fmsgs = fresh.get("messages") or []
+                    if fmsgs and fmsgs[-1].get("role") == "assistant":
+                        # правки игрока выше + его же правка последней реплики — к ней и допишем
+                        game["messages"] = fmsgs
+                    # последнюю реплику удалили/заменили за время стрима: остаёмся на своей
+                last = game["messages"][-1]
+                last["content"] = (last["content"].rstrip() + "\n\n" + continuation)
+                state = await extract_state(continuation)
+                char = game["character"]
+                if game.get("mode", "classic") != "novel":
+                    char["hp"] = max(0, min(char["max_hp"], char["hp"] + _int(state.get("hp_change", 0))))
+                char["gold"] = max(0, char["gold"] + _int(state.get("gold_change", 0)))
+                # находки продолжения — туда же, куда обычного хода: в pending
+                pending = char.setdefault("pending_loot", [])
+                for item in state.get("inventory_add", []):
+                    s = str(item).strip()[:60]
+                    if s and s not in char.get("inventory", []) and s not in pending \
+                            and len(pending) < 10:
+                        pending.append(s)
+                died = False
+                if game.get("mode", "classic") != "novel":
+                    # продолжение тоже приносит опыт и может поднять уровень
+                    game["xp"] = game.get("xp", 0) + _int(state.get("xp_award", 0))
+                    new_level = _level_for_xp(game["xp"])
+                    old_level = int(char.get("level") or 1)
+                    died = char["hp"] <= 0     # смерть фиксируем ДО хила уровня
+                    if new_level > old_level:
+                        gained = new_level - old_level
+                        char["level"] = new_level
+                        char["max_hp"] = min(60, int(char["max_hp"]) + 3 * gained)
+                        if not died:            # мёртвого хил уровня не поднимает (как в ходе)
+                            char["hp"] = min(char["max_hp"], int(char["hp"]) + 3 * gained)
+                        char["stat_points"] = int(char.get("stat_points") or 0) + gained
+                        yield _sse("levelup", {"level": new_level})
+                storage.save(game)
+                yield _sse("state", _public_state(game))
+                if died:
+                    yield _sse("death", {"name": char.get("name", "Герой")})
+            else:
+                storage.save(game)
+                yield _sse("state", _public_state(game))
+            yield _sse("done", {"continued": True})
+        except LLMError as exc:
+            yield _sse("error", {"detail": str(exc)})
+        except Exception as exc:   # после заголовков HTTP ошибку отдаём только событием
+            yield _sse("error", {"detail": f"сбой продолжения: {exc}"})
+        except Exception as exc:   # после заголовков HTTP ошибку отдаём только событием
+            yield _sse("error", {"detail": f"сбой продолжения: {exc}"})
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
+
+# ---------- Мастер-ход: партию ведёт человек, ИИ отыгрывает героя ----------
+class MasterTurnReq(BaseModel):
+    scene: str = ""
+
+
+@router.post("/api/games/{game_id}/master-turn")
+async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = False) -> StreamingResponse:
+    """Ход игрока-мастера: сцена человека -> реакция ИИ-героя -> состояние.
+
+    Роли не меняются, переворачивается их смысл: сцена — user с who=Мастер,
+    реплика героя — assistant с who=имя героя (свайпы/регенерация работают).
+    _swipe_mode (из /regenerate): сцена уже в истории — только новая реплика.
+    """
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    if game.get("master_mode") != "human":
+        raise HTTPException(400, "эту партию ведёт нейросеть — обычный ход в поле действия")
+    if game.get("mp"):
+        raise HTTPException(400, "в мультиплеере мастер-ход пока недоступен")
+    if not game.get("character"):
+        raise HTTPException(400, "сначала создайте героя — им будет играть ИИ")
+    scene = req.scene.strip()
+    old_swipes: list[str] | None = None
+    if _swipe_mode:
+        if not game["messages"] or game["messages"][-1].get("role") != "assistant":
+            raise HTTPException(400, "нечего перегенерировать")
+        # пролог до первого мастера-хода перегенерировать нечем — нет сцены
+        if not any(x.get("role") == "user" and x.get("who") == "Мастер"
+                   for x in game["messages"][:-1]):
+            raise HTTPException(400, "нечего перегенерировать")
+        old = game["messages"].pop()
+        _rollback_state(game, old)
+        old_swipes = old.get("swipes") or [old["content"]]
+    elif not scene:
+        raise HTTPException(400, "пустая сцена")
+    base_len = len(game["messages"])  # для влива правок, сделанных во время генерации
+
+    def _merge_fresh(g: dict[str, Any]) -> None:
+        """Влить прямые правки игрока (находки/квесты/заметка/лор), сделанные,
+        пока герой думал — ход их не затирает (паттерн одиночного /turn).
+        В swipe-режиме состояние с диска не вливаем: его откатил _rollback_state,
+        иначе регенерации реплики фармили бы находки/снаряжение/квесты."""
+        fresh = storage.load(game_id)
+        if not fresh:
+            return
+        if not _swipe_mode:
+            fchar = fresh.get("character") or {}
+            for key in ("inventory", "stat_points", "level", "max_hp", "equipment", "pending_loot"):
+                if key in fchar:
+                    g["character"][key] = fchar[key]
+            g["quests"] = fresh.get("quests") or g["quests"]
+        if fresh.get("authors_note") is not None:
+            g["authors_note"] = fresh["authors_note"]
+        for key in ("companion", "favorite", "status"):
+            if key in fresh:
+                g[key] = fresh[key]
+        for key in ("taboos", "memory_prompt", "chapter_size"):
+            if key in fresh:
+                g[key] = fresh[key]
+        if isinstance(fresh.get("lore"), list):
+            known = {str(e.get("title", "")).lower() for e in fresh["lore"] if isinstance(e, dict)}
+            g["lore"] = list(fresh["lore"]) + [e for e in g.get("lore", [])
+                                               if str(e.get("title", "")).lower() not in known]
+        g["messages"] = _merge_messages(fresh, base_len, g["messages"], old_swipes)
+
+    async def stream() -> AsyncIterator[str]:
+        try:
+            if not _swipe_mode:
+                yield _sse("phase", {"phase": "master"})
+                game["messages"].append({"role": "user", "content": scene[:4000],
+                                         "ts": _now(), "who": "Мастер"})
+            # герой отвечает на происходящее: свежая история целиком — он
+            # помнит контекст лучше, чем по четырём последним сообщениям
+            yield _sse("phase", {"phase": "hero"})
+            recent = "\n".join(f"{('Мастер' if x.get('who') == 'Мастер' else x.get('who') or 'Герой') if x.get('role') in ('user', 'assistant') else 'История'}: {x['content'][:400]}"
+                               for x in game["messages"][-12:])
+            action = await pc_reply(game["character"], recent,
+                                    game.get("authors_note", ""))
+            if not action:
+                # модель промолчала: сцену оставляем (правки не теряем), герой
+                # «замер» — можно перегенерировать
+                _merge_fresh(game)
+                storage.save(game)
+                yield _sse("error", {"detail": "герой не ответил — попробуйте ещё раз или переформулируйте сцену"})
+                yield _sse("done", {"messages": len(game["messages"])})
+                return
+            hero_name = game["character"].get("name", "Герой")
+            if old_swipes is not None:
+                swipes = old_swipes + [action]
+                new_msg = {"role": "assistant", "content": action, "ts": _now(),
+                           "who": hero_name, "swipes": swipes, "swipe_id": len(swipes) - 1}
+            else:
+                new_msg = {"role": "assistant", "content": action, "ts": _now(),
+                           "who": hero_name}
+            game["messages"].append(new_msg)
+            yield _sse("hero", {"name": hero_name, "action": action})
+
+            # спутник героя отыгрывает свой ход (если есть) — как в обычном ходу
+            companion = game.get("companion")
+            if companion and not _swipe_mode:
+                yield _sse("phase", {"phase": "companion"})
+                comp_recent = "\n".join(m["content"][:400] for m in game["messages"][-4:])
+                comp_act = await companion_action(comp_recent, companion)
+                if comp_act:
+                    game["messages"].append({"role": "companion", "content": comp_act,
+                                             "ts": _now(), "name": companion["name"]})
+                    yield _sse("companion", {"name": companion["name"], "action": comp_act})
+
+            # состояние из сцены и действия героя (находки/урон/квесты)
+            yield _sse("phase", {"phase": "settle"})
+            scene_text = scene
+            if _swipe_mode:
+                # сцена уже в истории — берём последний ход мастера-человека
+                scene_text = next((x["content"] for x in reversed(game["messages"])
+                                   if x.get("role") == "user" and x.get("who") == "Мастер"), "")
+            state = await extract_state(scene_text + "\n" + action)
+            _merge_fresh(game)
+            new_msg["state_before"] = _state_snapshot(game)
+            died, leveled_to = _apply_state_changes(game, state)
+            new_npc_titles = _apply_npc_lore(game, state)
+            _apply_codex(game, state)
+            ctx = _ctx_usage(game)
+            _maybe_new_chapter(game, action)
+            storage.save(game)
+            if new_npc_titles and config.auto_npc_portraits:
+                _bg(_npc_portrait(game_id, new_npc_titles[0]))
+            yield _sse("state", _public_state(game, scene_en=state.get("scene_en", ""),
+                                              ctx=ctx, new_lore=new_npc_titles))
+            if leveled_to:
+                yield _sse("levelup", {"level": leveled_to})
+            if died:
+                yield _sse("death", {"name": hero_name})
+            for d in await _check_achievements():
+                yield _sse("achievement", {"id": d["id"], "title": d["title"], "desc": d["desc"]})
+            yield _sse("done", {"messages": len(game["messages"])})
+        except LLMError as exc:
+            yield _sse("error", {"detail": str(exc)})
+        except Exception as exc:  # noqa: BLE001
+            yield _sse("error", {"detail": f"непредвиденная ошибка: {exc}"})
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
