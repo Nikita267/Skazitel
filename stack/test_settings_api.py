@@ -140,6 +140,7 @@ ENG = {"model": "qwen3-30b-a3b-q4_k_m.gguf", "admin": True, "reloads": []}
 import app.config as cfg  # noqa: E402
 import app.main as main_mod  # noqa: E402
 import app.turn as turn_mod   # noqa: E402 — патчи конвейера хода
+import app.settings as settings_mod   # noqa: E402 — патч сохранения конфига
 import app.storage as storage  # noqa: E402
 from app import images  # noqa: E402
 from app.llm import llm, provider_chain  # noqa: E402
@@ -158,8 +159,8 @@ md_glob.MODELS_DIR = _md_island
 md_glob.PICK_PATH = _md_island / "models_pick.json"
 
 _save_calls = {"n": 0}
-_real_save_config = main_mod.save_config
-main_mod.save_config = lambda c: _save_calls.update(n=_save_calls["n"] + 1)  # noqa: E731
+_real_save_config = settings_mod.save_config
+settings_mod.save_config = lambda c: _save_calls.update(n=_save_calls["n"] + 1)  # noqa: E731
 
 SNAP_KEYS = ["llm_provider", "hybrid_text_primary", "external_base_url", "external_model",
              "external_kind", "llm_model", "image_provider", "hybrid_image_primary",
@@ -2110,7 +2111,7 @@ finally:
     cfg.config.saves_dir = _saved_saves_dir
     md_glob.MODELS_DIR, md_glob.PICK_PATH = _saved_md_glob
     shutil.rmtree(_md_island, ignore_errors=True)
-    main_mod.save_config = _real_save_config
+    settings_mod.save_config = _real_save_config
     llm._local = SAVED_LOCAL
     shutil.rmtree(SAVES, ignore_errors=True)
     srv.shutdown()

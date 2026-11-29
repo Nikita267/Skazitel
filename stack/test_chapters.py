@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 
 from app import config, storage  # noqa: E402
 import app.turn as t   # noqa: E402 — патчи конвейера хода
+import app.games as games_mod   # noqa: E402 — том памяти живёт тут
 
 PASS = 0
 FAIL = 0
@@ -148,8 +149,8 @@ def t4_memory() -> None:
             fake_summarize.hint = memory_hint  # type: ignore[attr-defined]
             return "СВОДКА"
         # том создаёт эндпоинт в main — у него собственный биндинг летописца
-        orig = m.summarize_chunk
-        m.summarize_chunk = fake_summarize
+        orig = games_mod.summarize_chunk
+        games_mod.summarize_chunk = fake_summarize
         try:
             rv = tc.post(f"/api/games/{g['id']}/memory/volume")
             check("volume: 200", rv.status_code == 200, rv.text[:200])
@@ -163,7 +164,7 @@ def t4_memory() -> None:
             check("volume: всё кроме свежих архивируется",
                   sum(1 for x in g2["messages"] if x.get("archived")) == 11 - m.CHRONICLE_KEEP)
         finally:
-            m.summarize_chunk = orig
+            games_mod.summarize_chunk = orig
 
 
 def main() -> int:
