@@ -25,11 +25,6 @@ class SettingsReq(BaseModel):
     llm_temperature: float | None = None
 
 
-class AppFlagReq(BaseModel):
-    auto_npc_portraits: bool | None = None
-
-
-
 # ---------- игры ----------
 @router.get("/api/settings")
 async def get_settings() -> dict[str, Any]:
@@ -91,17 +86,6 @@ async def settings_list() -> dict[str, Any]:
     from .gm import SETTINGS
     return SETTINGS
 
-
-
-
-class ProviderReq(BaseModel):
-    provider: str                       # local | external | hybrid
-    base_url: str = ""
-    model: str = ""
-    api_key: str | None = None          # живёт только в памяти процесса
-    hybrid_primary: str | None = None   # local | external (для hybrid)
-    size: str | None = None             # только для картинок: "1024x1024"
-    ext_kind: str | None = None         # openai | openrouter — диалект внешнего API
 
 
 

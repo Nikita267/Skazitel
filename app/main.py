@@ -60,6 +60,7 @@ app.include_router(games_domain.router)
 # ДО app.mount, иначе статика перекроет (правило #1)
 @app.get("/join/{invite_token}")
 async def join_page(invite_token: str) -> FileResponse:
+    """Ссылка-приглашение отдаёт тот же SPA — он сам покажет экран входа."""
     return FileResponse("app/static/index.html")
 
 

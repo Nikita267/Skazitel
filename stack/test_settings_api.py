@@ -141,6 +141,7 @@ import app.config as cfg  # noqa: E402
 import app.main as main_mod  # noqa: E402
 import app.turn as turn_mod   # noqa: E402 — патчи конвейера хода
 import app.settings as settings_mod   # noqa: E402 — патч сохранения конфига
+import app.mp as mp_mod   # noqa: E402 — раунды решаются здесь
 import app.storage as storage  # noqa: E402
 from app import images  # noqa: E402
 from app.llm import llm, provider_chain  # noqa: E402
@@ -159,8 +160,14 @@ md_glob.MODELS_DIR = _md_island
 md_glob.PICK_PATH = _md_island / "models_pick.json"
 
 _save_calls = {"n": 0}
+# патчим save_config во всех доменах, вызывающих его: иначе движок/настройки
+# пишут РЕАЛЬНЫЙ config.json во время тестов
+import app.engine as _eng_mod  # noqa: E402
 _real_save_config = settings_mod.save_config
-settings_mod.save_config = lambda c: _save_calls.update(n=_save_calls["n"] + 1)  # noqa: E731
+def _fake_save_config(c):  # noqa: E301
+    _save_calls.update(n=_save_calls["n"] + 1)
+for _mod in (settings_mod, _eng_mod):
+    _mod.save_config = _fake_save_config
 
 SNAP_KEYS = ["llm_provider", "hybrid_text_primary", "external_base_url", "external_model",
              "external_kind", "llm_model", "image_provider", "hybrid_image_primary",
@@ -338,8 +345,10 @@ try:
     async def broken_generate(g, p, m):
         raise images.ImageGenError("ни одна ветка не нарисовала — external: HTTP 400 | local: занят")
 
-    saved_tr, saved_gen = turn_mod.translate_scene, images.generate
-    turn_mod.translate_scene, images.generate = fake_translate, broken_generate
+    # эндпоинт /image живёт в app/games.py — патчим его биндинг переводчика
+    import app.games as games_mod8
+    saved_tr, saved_gen = games_mod8.translate_scene, images.generate
+    games_mod8.translate_scene, images.generate = fake_translate, broken_generate
     try:
         try:
             r = client.post(f"/api/games/{gid}/image", json={"mode": "custom", "prompt": "фонарь"})
@@ -349,7 +358,7 @@ try:
         except Exception as exc:  # до фикса ImageGenError вылетает как 500
             check("обе ветки упали -> 502 (не 500)", False, f"необработанное {type(exc).__name__}")
     finally:
-        turn_mod.translate_scene, images.generate = saved_tr, saved_gen
+        games_mod8.translate_scene, images.generate = saved_tr, saved_gen
 
     # ---------- T9. лорбук: пришпиленные записи ----------
     print("T9 PUT /lore: pinned")
@@ -848,12 +857,13 @@ try:
           (r.status_code, len(r.json()["roster"]), r.json()["round"]) == (200, 3, 0), "")
 
     # раунд: двое присылают действия, третий не готов — автозапуска нет
-    saved4 = (main_mod.llm.chat_stream, turn_mod.decide_check, turn_mod.extract_state,
-              turn_mod.generate_choices)
-    main_mod.llm.chat_stream = fake_stream
-    turn_mod.decide_check = fake_decide
-    turn_mod.generate_choices = fake_choices
-    turn_mod.extract_state = make_extract()
+    # раунд решает app/mp.py — патчим его биндинги (синглтон llm общий)
+    saved4 = (mp_mod.llm.chat_stream, mp_mod.decide_check, mp_mod.extract_state,
+              mp_mod.generate_choices)
+    mp_mod.llm.chat_stream = fake_stream
+    mp_mod.decide_check = fake_decide
+    mp_mod.generate_choices = fake_choices
+    mp_mod.extract_state = make_extract()
     try:
         r = client.post(f"/api/games/{gidm}/mp/action",
                         json={"secret": host["secret"], "action": "открываю дверь"})
@@ -909,7 +919,7 @@ try:
         r = client.post(f"/api/games/{gidm}/mp/leave", json={"secret": host["secret"]})
         check("ведущий не уходит", r.status_code == 400, r.status_code)
     finally:
-        main_mod.llm.chat_stream, turn_mod.decide_check, turn_mod.extract_state, turn_mod.generate_choices = saved4
+        mp_mod.llm.chat_stream, mp_mod.decide_check, mp_mod.extract_state, mp_mod.generate_choices = saved4
 
     # ---------- T24. автодетект моделей движка ----------
     print("T24 автодетект моделей")

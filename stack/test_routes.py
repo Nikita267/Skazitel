@@ -33,14 +33,22 @@ def route_entry(r) -> str:
     return ",".join(sorted(r.methods)) + " " + r.path
 
 
+unwrapped_failures = 0
 routes: list[str] = []
 mount_seen_at = -1
 for i, r in enumerate(main_mod.app.routes):
     if isinstance(r, APIRoute):
         routes.append(route_entry(r))
     elif type(r).__name__ == "_IncludedRouter":
-        # свежий FastAPI прячет include_router в ленивую обёртку — разворачиваем
-        for sub in r.effective_candidates():
+        # свежий FastAPI прячет include_router в ленивую обёртку — разворачиваем;
+        # это приватный API: при его смене тест скажет об этом, а не промолчит
+        try:
+            subs = list(r.effective_candidates())
+        except Exception as exc:  # noqa: BLE001
+            print(f"  FAIL _IncludedRouter.effective_candidates недоступен: {exc}")
+            unwrapped_failures += 1
+            subs = []
+        for sub in subs:
             routes.append(route_entry(sub))
     elif isinstance(r, Mount):
         routes.append("MOUNT " + (r.path or "/"))
@@ -51,6 +59,7 @@ snapshot = json.loads(SNAPSHOT.read_text(encoding="utf-8"))
 check("количество маршрутов как в снимке", len(routes), len(snapshot))
 check("маршруты 1:1 (мультимножество)", sorted(routes), sorted(snapshot))
 check("дублей (method, path) нет", len(set(routes)), len(routes))
+check("приватная обёртка FastAPI развёрнута без ошибок", unwrapped_failures, 0)
 check("StaticFiles-монтаж замыкает таблицу маршрутов",
       mount_seen_at, len(main_mod.app.routes) - 1)
 
