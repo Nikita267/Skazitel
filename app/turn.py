@@ -29,6 +29,21 @@ from .llm import LLMError, estimate_tokens, llm
 router = APIRouter()
 
 
+def _norm_hero_sheet(char: dict[str, Any]) -> dict[str, Any]:
+    """Клэмп ручного листа героя: статы/здоровье/золото приводятся к числам.
+
+    Золото раньше проходило как есть (строка рендерилась в DOM) — теперь
+    клэмпится на входе, как остальные числовые поля."""
+    from .gm import STAT_KEYS
+    stats = {k: min(18, max(6, int(char.get("stats", {}).get(k, 10)))) for k in STAT_KEYS}
+    max_hp = max(10, min(40, int(char.get("max_hp", 15 + stats["con"]))))
+    try:
+        gold = max(0, min(99999, int(char.get("gold", 10))))
+    except (TypeError, ValueError):
+        gold = 10
+    return {**char, "stats": stats, "max_hp": max_hp, "hp": max_hp, "gold": gold}
+
+
 def _int(value: Any, default: int = 0) -> int:
     """Терпимое приведение модельных значений к int: «−4» (типографский минус),
     «25.0» (float из JSON), строки с пробелами, None — не роняют ход после

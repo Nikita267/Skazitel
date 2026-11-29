@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 
 from app import config, storage  # noqa: E402
 import app.main as m  # noqa: E402
+import app.mp as mp   # noqa: E402 — MP-домен после расщепления
 
 PASS = 0
 FAIL = 0
@@ -61,12 +62,12 @@ def t1_create() -> None:
 
         async def fake_gen(answers, setting):
             return _hero("Яса-ИИ")
-        orig = m.generate_character
-        m.generate_character = fake_gen
+        orig = mp.generate_character
+        mp.generate_character = fake_gen
         try:
             r = tc.post(f"/api/games/{g['id']}/mp/ai", json={"secret": host_secret, "hint": "лучник"})
         finally:
-            m.generate_character = orig
+            mp.generate_character = orig
         check("ai: хосту 200", r.status_code == 200, r.text[:200])
         body = r.json()
         check("ai: флаг ai в ответе", body.get("ai") is True)
@@ -74,9 +75,9 @@ def t1_create() -> None:
         g2 = storage.load(g["id"])
         ai = [p for p in g2["mp"]["players"] if p.get("ai")]
         check("ai: игрок в сейве с героем", len(ai) == 1 and ai[0]["hero"]["name"] == "Яса-ИИ")
-        roster = m._mp_roster_public(g2)
+        roster = mp._mp_roster_public(g2)
         check("ai: ростер несёт ai", any(p.get("ai") for p in roster))
-        check("ai: ожидание не ждёт ИИ", m._mp_waiting_names(g2) == ["Вед"])
+        check("ai: ожидание не ждёт ИИ", mp._mp_waiting_names(g2) == ["Вед"])
         ai_row = next((p for p in roster if p.get("ai")), None)
         check("ai: в ростере готов без pending", bool(ai_row and ai_row["ready"] is True))
         # удалить ИИ может хост
@@ -89,12 +90,12 @@ def t1_create() -> None:
                        json={"secret": host_secret, "player_id": host_id})
         check("ai: человека удалить 400", rbad.status_code == 400)
         # во время рассказа состав менять нельзя (409)
-        m._MP_RUNNING.add(g["id"])
+        mp._MP_RUNNING.add(g["id"])
         try:
             rb = tc.post(f"/api/games/{g['id']}/mp/ai", json={"secret": host_secret, "hint": ""})
             check("ai: во время рассказа 409", rb.status_code == 409)
         finally:
-            m._MP_RUNNING.discard(g["id"])
+            mp._MP_RUNNING.discard(g["id"])
 
 
 def t1_round() -> None:
@@ -103,13 +104,13 @@ def t1_round() -> None:
 
     async def fake_gen(answers, setting):
         return _hero("Тири")
-    orig_gen = m.generate_character
-    m.generate_character = fake_gen
+    orig_gen = mp.generate_character
+    mp.generate_character = fake_gen
     from fastapi.testclient import TestClient
     from app.main import app
     with TestClient(app) as tc:
         tc.post(f"/api/games/{g['id']}/mp/ai", json={"secret": host_secret, "hint": ""})
-    m.generate_character = orig_gen
+    mp.generate_character = orig_gen
     g = storage.load(g["id"])
     g["mp"]["pending"] = [{"player_id": g["mp"]["players"][0]["player_id"],
                            "action": "иду к воротам", "ts": "1"}]
@@ -126,13 +127,13 @@ def t1_round() -> None:
         return {"hp_change": 0, "gold_change": 0, "xp_award": 0, "inventory_add": [],
                 "inventory_remove": [], "quest_updates": [], "npc_updates": [],
                 "scene_en": "", "locations": [], "items": []}
-    orig = (m.ai_player_action, m.decide_check, m.llm.chat_stream, m.extract_state)
-    m.ai_player_action, m.decide_check = fake_ai_act, fake_decide
-    m.llm.chat_stream, m.extract_state = fake_stream, fake_state
+    orig = (mp.ai_player_action, mp.decide_check, mp.llm.chat_stream, mp.extract_state)
+    mp.ai_player_action, mp.decide_check = fake_ai_act, fake_decide
+    mp.llm.chat_stream, mp.extract_state = fake_stream, fake_state
     try:
-        res = asyncio.run(m._mp_resolve_round(g["id"]))
+        res = asyncio.run(mp._mp_resolve_round(g["id"]))
     finally:
-        m.ai_player_action, m.decide_check, m.llm.chat_stream, m.extract_state = orig
+        mp.ai_player_action, mp.decide_check, mp.llm.chat_stream, mp.extract_state = orig
     check("round: раунд решён", res.get("ok") is True, str(res)[:200])
     g2 = storage.load(g["id"])
     ai_msg = [x for x in g2["messages"] if x.get("who") == "Тири"]
