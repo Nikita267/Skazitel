@@ -29,11 +29,19 @@ def check(name, got, expected):
     print(("  ok   " if ok else "  FAIL ") + name + ("" if ok else f" | {got!r} != {expected!r}"))
 
 
+def route_entry(r) -> str:
+    return ",".join(sorted(r.methods)) + " " + r.path
+
+
 routes: list[str] = []
 mount_seen_at = -1
 for i, r in enumerate(main_mod.app.routes):
     if isinstance(r, APIRoute):
-        routes.append(",".join(sorted(r.methods)) + " " + r.path)
+        routes.append(route_entry(r))
+    elif type(r).__name__ == "_IncludedRouter":
+        # свежий FastAPI прячет include_router в ленивую обёртку — разворачиваем
+        for sub in r.effective_candidates():
+            routes.append(route_entry(sub))
     elif isinstance(r, Mount):
         routes.append("MOUNT " + (r.path or "/"))
         mount_seen_at = i

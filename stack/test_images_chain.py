@@ -161,6 +161,7 @@ async def main():
         os.environ["SKAZITEL_TEST_IMG_KEY"] = "IMGKEY"
 
         config.image_ext_model = "dall-e-3"
+        config.image_ext_kind = "openai"   # детерминизм: реальный конфиг может хранить openrouter
         seen["requests"].clear()
         meta = await images._gen_external("game11111111", "a lantern", "scene")
         body = next(r["body"] for r in seen["requests"] if r["path"] == "/v1/images/generations")

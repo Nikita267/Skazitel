@@ -270,7 +270,8 @@ try:
     print("T4 фолбэк картинок external->local")
     r = client.put("/api/settings/image", json={
         "provider": "hybrid", "base_url": FAKE, "model": "fail-model",
-        "hybrid_primary": "external", "size": "1024x1024", "api_key": "IK"})
+        "hybrid_primary": "external", "size": "1024x1024", "api_key": "IK",
+        "ext_kind": "openai"})   # детерминизм: реальный config.json может хранить openrouter
     j = r.json()
     check("hybrid image применён", j.get("applied") is True and j.get("chain") == ["external", "local"], str(j))
     import asyncio
@@ -1614,8 +1615,9 @@ try:
         cfg.config.llm_provider, cfg.config.image_provider = "external", "local"
         md28.save_pick({**md28.load_pick(), "unloaded": False})
         import asyncio as _aio
-        real_lock28 = main_mod._engine_reload_lock
-        main_mod._engine_reload_lock = _aio.Lock()   # свой цикл — свой замок
+        from app import engine as engine28
+        real_lock28 = engine28._engine_reload_lock
+        engine28._engine_reload_lock = _aio.Lock()   # свой цикл — свой замок
         try:
             main_mod._engine_reload_at["ts"] = 0.0
             ENG["reloads"] = []
@@ -1645,7 +1647,7 @@ try:
                   and ENG["reloads"][0].get("filename") == "unload_model"
                   and md28.load_pick().get("unloaded") == "full", f"{m3} {ENG['reloads']}")
         finally:
-            main_mod._engine_reload_lock = real_lock28
+            engine28._engine_reload_lock = real_lock28
         cfg.config.llm_provider, cfg.config.image_provider = "external", "local"
 
         # горячая смена при внешнем мастере: сразу nomodel, без загрузки текста
