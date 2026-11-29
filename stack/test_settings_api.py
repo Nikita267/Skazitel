@@ -577,10 +577,16 @@ try:
                 "messages": [], "quests": [], "xp": xp, "chronicle": "", "sampler": {},
                 "authors_note": "", "images": [], "lore": [], "created_at": "", "updated_at": ""}
 
+    # сентинели: фейк обязан прорезаться в конвейер — иначе патч промахнулся
+    # биндингом, а gm-обёртки молча вернули дефолты (урок расщепления)
+    t13_calls = {"stream": 0, "decide": 0, "state": 0}
+
     async def fake_stream(*a, **kw):
+        t13_calls["stream"] += 1
         yield "Мастер отвечает."
 
     async def fake_decide(history, action):
+        t13_calls["decide"] += 1
         return {"needs_check": False, "stat": "dex", "dc": 10, "reason": ""}
 
     async def fake_choices(*a, **kw):
@@ -588,6 +594,7 @@ try:
 
     def make_extract(**st):
         async def _ext(narrative):
+            t13_calls["state"] += 1
             return dict(st)
         return _ext
 
@@ -637,6 +644,9 @@ try:
         g = storage.load(gid4)
         check("новелла: опыт не начисляется и уровень не растёт",
               (g["xp"], g["character"].get("level"), g["character"]["hp"]), (90, None, 10))
+        check("сентинели: стрим/судья/экстрактор реально вызваны фейками",
+              (t13_calls["stream"] >= 4, t13_calls["decide"] >= 4, t13_calls["state"] >= 4),
+              str(t13_calls))
 
         # кап характеристики не съедает очко
         g5 = game_shell("ffff5555aaaa")
@@ -858,6 +868,7 @@ try:
 
     # раунд: двое присылают действия, третий не готов — автозапуска нет
     # раунд решает app/mp.py — патчим его биндинги (синглтон llm общий)
+    t23_base = dict(t13_calls)   # сентинели: раунд обязан звать фейки, не gm-дефолты
     saved4 = (mp_mod.llm.chat_stream, mp_mod.decide_check, mp_mod.extract_state,
               mp_mod.generate_choices)
     mp_mod.llm.chat_stream = fake_stream
@@ -893,6 +904,10 @@ try:
         check("рассказ мастера и очистка pending",
               (g["messages"][-1]["role"], g["mp"]["pending"], g["mp"]["round"])
               == ("assistant", [], 1), "")
+        check("сентинели: раунд прорезался через фейки (mp-биндинги)",
+              (t13_calls["stream"] > t23_base["stream"],
+               t13_calls["decide"] > t23_base["decide"],
+               t13_calls["state"] > t23_base["state"]), str(t13_calls))
         hist = main_mod._history(g)
         check("промпт модели различает игроков по префиксу",
               any(m["content"].startswith("Лэн: ") for m in hist if m["role"] == "user") is True, "")
@@ -2006,15 +2021,19 @@ try:
               "sampler": {}, "authors_note": "", "lore": []}
     storage.save(game33)
 
+    t33_calls = {"stream": 0, "state": 0}
+
     def patch_llm(stream_text, state=None, during_stream=None):
         saved_stream, saved_state = main_mod.llm.chat_stream, turn_mod.extract_state
 
         async def fake_stream(history, **kw):
+            t33_calls["stream"] += 1
             if during_stream:
                 during_stream()          # правка игрока, случившаяся во время генерации
             yield stream_text
 
         async def fake_state(text):
+            t33_calls["state"] += 1
             return dict(state or {})
 
         main_mod.llm.chat_stream, turn_mod.extract_state = fake_stream, fake_state
@@ -2092,6 +2111,8 @@ try:
         check("регенерация: варианты накоплены в swipes",
               (g["messages"][-1].get("swipes") or [])[:1] == ["Ты идёшь по лесу."],
               str(g["messages"][-1].get("swipes"))[:120])
+        check("сентинели: продолжение/регенерация шли через фейки",
+              (t33_calls["stream"] >= 4, t33_calls["state"] >= 4), str(t33_calls))
     finally:
         shutil.rmtree(cfg.config.saves_dir / gid33, ignore_errors=True)
         (cfg.config.saves_dir / f"{gid33}.json").unlink(missing_ok=True)
