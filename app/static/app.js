@@ -982,6 +982,11 @@ const ui = {
     let card;
     try { card = JSON.parse(text); }
     catch (e) { this.toast("Это не JSON: " + e.message, "err"); return; }
+    await this._createFromCard(card);
+  },
+
+  // карточка мира -> новая партия (вставленная текстом или выбранная файлом)
+  async _createFromCard(card) {
     let game;
     try { game = await api.req("POST", "/api/import/card", { card }); }
     catch (e) { this.toast(e.message, "err"); return; }
@@ -989,6 +994,88 @@ const ui = {
     this.pendingGameId = game.id;
     this.pendingGameIsNew = true;
     this.openCharScreen(game);
+  },
+
+  importCardPick() { $("#card-file").click(); },
+
+  async importCardFile() {
+    const box = $("#card-file");
+    const f = box.files && box.files[0];
+    box.value = "";   // тот же файл можно выбрать снова
+    if (!f) return;
+    let card;
+    try { card = JSON.parse(await f.text()); }
+    catch (e) { this.toast("Это не JSON: " + e.message, "err"); return; }
+    const data = card && typeof card === "object" && !Array.isArray(card) ? card.data : null;
+    const spec = typeof card?.spec === "string" ? card.spec : "";
+    // карточка персонажа: заявлена спецификацией chara_card* либо (без спецификации) плоский
+    // объект персонажа; лорбук с полем name — не персонаж
+    const isCharacter = spec.startsWith("chara_card")
+      || (!spec && !!data && typeof data === "object" && "name" in data && !("entries" in data))
+      || (!spec && !!card && typeof card === "object" && !("title" in card) && "name" in card
+          && ("first_mes" in card || "personality" in card));
+    if (isCharacter) {
+      this.toast("Это карточка персонажа SillyTavern — её импортируют внутри партии: «Знания мира», кнопка «НПС из карточки»", "info");
+      return;
+    }
+    // лорбук без заголовка: имя миру даёт книга или файл, описание — черновое, правится в знаниях мира
+    const book = data?.entries ? data : card?.entries ? card : null;
+    if (book) {
+      const n = Array.isArray(book.entries) ? book.entries.length : Object.keys(book.entries || {}).length;
+      card = { title: String(book.name || f.name.replace(/\.json$/i, "")).slice(0, 60),
+               description: book.description || `Мир собран из лорбука «${f.name}»: ${n} записей знаний`,
+               lore: book };
+      if (!book.description) this.toast("Лорбук без описания мира: описание черновое — допишите его в знаниях мира", "info");
+    }
+    await this._createFromCard(card);
+  },
+
+  // ---------- карточки персонажей SillyTavern: PNG со встроенными данными, JSON, CHARX ----------
+  importCharCard(who) {
+    this._cardWho = who === "companion" ? "companion" : "npc";
+    $("#stcard-file").click();
+  },
+
+  async fileB64(file) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let bin = "";
+    const CHUNK = 32768;
+    for (let i = 0; i < bytes.length; i += CHUNK) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+    return btoa(bin);
+  },
+
+  async importCharCardFile() {
+    const box = $("#stcard-file");
+    const f = box.files && box.files[0];
+    box.value = "";   // ту же карточку можно выбрать снова
+    if (!f) return;
+    const who = this._cardWho;
+    let data;
+    try {
+      // двоичные форматы (PNG, CHARX) уходят base64, JSON — текстом: сервер разбирает все три
+      data = /\.json$/i.test(f.name) ? await f.text() : await this.fileB64(f);
+    } catch (e) { this.toast("Файл не читается: " + e.message, "err"); return; }
+    const url = `/api/games/${this.game.id}/import/character`;
+    let r;
+    try {
+      r = await api.req("POST", url, { data, who });
+    } catch (e) {
+      // запись или спутник уже есть (409): спрашиваем и повторяем с заменой
+      if (e.status !== 409) { this.toast("Карточка не импортирована: " + e.message, "err"); return; }
+      const yes = await this.dialog({ title: "Заменить?", text: e.message, ok: "Заменить", danger: true });
+      if (!yes) return;
+      try { r = await api.req("POST", url, { data, who, replace: true }); }
+      catch (e2) { this.toast("Карточка не импортирована: " + e2.message, "err"); return; }
+    }
+    this.game.lore = r.lore;
+    if (r.who === "companion") this.game.companion = r.companion;
+    this.renderLore();
+    if (r.who === "companion") this.editComp();   // окно спутника: поля и портрет уже из карточки
+    const face = r.portrait ? "портрет из карточки" : "портрета нет — карточка без картинки";
+    const note = r.backfilled ? " (данные из чанка chara — карточка V2)" : "";
+    this.toast(r.who === "companion"
+      ? `«${r.name}» теперь спутник героя: записей знаний ${r.lore_added}, ${face}${note}`
+      : `«${r.name}» добавлен в знания мира: записей ${r.lore_added}, ${face}${note}`, "ok");
   },
 
   exportCard() { window.open(`/api/games/${this.game.id}/export/card`, "_blank"); },
@@ -2379,6 +2466,10 @@ const ui = {
     $("#comp-appearance").value = c?.appearance || "";
     $("#comp-anchor").value = c?.anchor || "";
     $("#comp-personality").value = c?.personality || "";
+    // портрет из карточки SillyTavern: показать; без него — спрятать (прежний мог остаться)
+    const face = $("#comp-portrait");
+    face.hidden = !c?.portrait;
+    if (c?.portrait) face.src = `/images/${this.game.id}/${encodeURIComponent(c.portrait)}`;
     $("#comp-modal").hidden = false;
     nextFrame(() => $("#comp-name").focus());
   },

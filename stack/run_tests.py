@@ -90,6 +90,8 @@ COMMANDS = [
     ("кубики на клиенте", ["node", "stack/test_dice_rules.js"]),
     ("архив партии", [sys.executable, "stack/test_archive.py"]),
     ("архив партии на клиенте", ["node", "stack/test_archive.js"]),
+    ("карточки SillyTavern", [sys.executable, "stack/test_stcard.py"]),
+    ("карточки SillyTavern на клиенте", ["node", "stack/test_stcard.js"]),
     ("цепочка провайдеров", [sys.executable, "stack/test_providers.py"]),
     ("кто ответил", [sys.executable, "stack/test_who_answered.py"]),
     ("расходы и потолок", [sys.executable, "stack/test_usage.py"]),

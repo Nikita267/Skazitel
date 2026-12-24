@@ -1238,14 +1238,19 @@ async def put_companion(game_id: str, req: CompanionReq) -> dict[str, Any]:
         name = str(req.companion.get("name", "")).strip()[:40]
         if len(name) < 2:
             raise HTTPException(400, "у спутника нужно имя (от 2 символов)")
+        old = game.get("companion") or {}
         game["companion"] = {
             "name": name,
             "appearance": str(req.companion.get("appearance", "")).strip()[:400],
             "personality": str(req.companion.get("personality", "")).strip()[:400],
             # якоря в форме нет — прежний остаётся (внешность для художника сочиняется один раз)
             "anchor": (anchors.clean_anchor(req.companion["anchor"]) if "anchor" in req.companion
-                       else str((game.get("companion") or {}).get("anchor") or "")),
+                       else str(old.get("anchor") or "")),
         }
+        # портрет из карточки персонажа живёт, пока спутник тот же; у нового — чужой не остаётся
+        portrait = str(old.get("portrait") or "") if old.get("name") == name else ""
+        if _IMAGE_NAME_RE.fullmatch(portrait):
+            game["companion"]["portrait"] = portrait
     storage.save(game)
     return {"companion": game.get("companion")}
 
