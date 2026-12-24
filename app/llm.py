@@ -269,7 +269,17 @@ class LLMClient:
     def _session_for(self, prov: str) -> tuple[httpx.AsyncClient, str]:
         if prov == "external":
             return self._external_session(), config.external_model or "external-model"
-        return self._local_session(), config.llm_model
+        return self._local_session(), self.local_model
+
+    @property
+    def local_model(self) -> str:
+        """Имя локальной модели для запроса и отчётов — та, что загрузил лаунчер
+        или горячая смена (stack/models_pick.json). Нет pick (движок подняли
+        вручную, стенд без стека) — поле config.llm_model: его при смене модели
+        никто не обновляет, оно часто устаревает. Движку имя безразлично."""
+        from . import models_detect
+        pick = models_detect.load_pick() or {}
+        return str(pick.get("text") or config.llm_model)
 
     async def reset_external(self) -> None:
         """Закрыть внешнюю сессию (после смены адреса/ключа или отката настроек)."""
@@ -581,19 +591,21 @@ class LLMClient:
         role: str = "",
     ) -> dict[str, Any]:
         """JSON-вызов по цепочке провайдеров (сам вызов — в _chat_json); попадает в
-        журнал запросов под ролью role — с ответом тем JSON, что вернулся."""
+        журнал запросов под ролью role — с ответом тем JSON, что вернулся, и с
+        веткой и моделью, которые ответили (из отчёта самого вызова, а не
+        last_provider — его сбрасывает любой параллельный вызов)."""
         started = time.monotonic()
-        answer, error = "", ""
+        answer, error, marks = "", "", {}
         try:
             result = await self._chat_json(messages, temperature=temperature, max_tokens=max_tokens,
-                                           top_p=top_p)
+                                           top_p=top_p, report=marks)
             answer = json.dumps(result, ensure_ascii=False)
             return result
         except LLMError as exc:
             error = str(exc)
             raise
         finally:
-            llm_log.add(role, messages, answer, provider=self.last_provider,
+            llm_log.add(role, messages, answer, provider=marks.get("provider"), model=marks.get("model"),
                         seconds=time.monotonic() - started, error=error)
 
     async def _chat_json(
@@ -603,11 +615,14 @@ class LLMClient:
         temperature: float = 0.3,
         max_tokens: int = 400,
         top_p: float | None = None,
+        report: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """JSON-вызов по цепочке провайдеров. Повтор со строгим напоминанием при браке.
 
         Ответ из одних рассуждений (thinking-модель сожгла лимит) — та же
         ветка повторяется с параметром их отключения, как в chat_stream.
+        report — словарь отчёта вызова: в него пишутся провайдер и модель
+        ответившей ветки (для журнала запросов).
         Ремонт JSON и подбор параметра делят один бюджет: максимум 3 запроса
         на ветку. Каждая принятая попытка внешней ветки попадает в дневной счёт
         расхода (usage из ответа, нет — оценка по знакам), каждый вызов — в
@@ -671,6 +686,8 @@ class LLMClient:
                         if extra and prov == "external" and not reasoned:
                             self._reasoning_off = extra  # параметр сработал — запомнить
                         self.last_provider = prov
+                        if report is not None:
+                            report.update(provider=prov, model=model)   # кто ответил — из этого вызова
                         usage.stat_call("text", answered=prov, failed=failed, fallback=prov != chain[0],
                                         seconds=round(time.monotonic() - leg_started, 3))
                         return result
