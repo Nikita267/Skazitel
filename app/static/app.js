@@ -1566,7 +1566,7 @@ const ui = {
     $("#btn-cont").disabled = on || !this._canContinue();
     $("#vn-cont").disabled = on || !this._canContinue();
     $("#vn-send").disabled = on;
-    $$(".choices button, .sidebtns button, .dice-tools button, .vn-input button, .qbtn, .statup, .charpanel .mini, .msgtools button, .swipebar button")
+    $$(".choices button, .sidebtns button, .dice-tools button, .vn-input button, .qbtn, .statup, .charpanel .mini, .msgtools button, .swipebar button, .cutbar button")
       .forEach((b) => { b.disabled = on || b.dataset.edge === "1"; });
   },
 
@@ -1639,8 +1639,25 @@ const ui = {
     } else {
       body.textContent = m.content;
     }
+    // оборванный ответ: пометка и «Продолжить» прямо у сообщения
+    const cut = !isIntro && m.role === "assistant" && !!m.interrupted;
+    if (cut) el.appendChild(this._cutBar(idx === lastAi));
+    el.classList.toggle("cut", cut);
     chat.appendChild(el);
     return body;
+  },
+
+  // Пометка у оборванного ответа. canContinue — только у последнего ответа:
+  // сервер дописывает лишь его (в режиме «вы ведёте» продолжать нельзя вовсе).
+  _cutBar(canContinue) {
+    const humanMaster = this.game?.master_mode === "human";
+    const bar = document.createElement("div");
+    bar.className = "cutbar";
+    bar.innerHTML = `${ic("alert", 13)}<span>${humanMaster ? "реплика оборвана — герой не договорил" : "ответ оборван — мастер не договорил"}</span>`;
+    if (canContinue && !humanMaster) {
+      bar.innerHTML += `<button type="button" data-onclick="continueTurn" title="Дописать ответ с места обрыва">${ic("play", 12)}Продолжить</button>`;
+    }
+    return bar;
   },
 
   // Отрисовать текст мастера с базовой разметкой: жирный, курсив, код, списки,
@@ -2325,6 +2342,10 @@ const ui = {
     const chat = $("#chat");
     //choices больше не актуальны
     $$(".choices", chat).forEach((c) => c.remove());
+    // что уже записано в партии до хода, и из какого поля отправлено действие:
+    // по этому судим, записал ли сбойный ход хоть что-нибудь (см. после стрима)
+    const nBefore = this.game?.messages?.length ?? 0;
+    const sentFrom = $("#vn-overlay").hidden ? $("#action") : $("#vn-action");
     if (userText !== undefined) {
       const el = document.createElement("div");
       el.className = "msg user";
@@ -2346,6 +2367,7 @@ const ui = {
     this.scrollChat("smooth");
 
     let narrative = "";
+    let failDetail = "";   // причина сбоя: событие error или потеря связи; уведомление — после сверки с сервером
     try {
       const resp = await fetch(url, {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -2406,19 +2428,29 @@ const ui = {
           this._achvQueue = this._achvQueue || [];
           this._achvQueue.push(p);
         } else if (event === "error") {
-          this.toast(p.detail, "err");
+          failDetail = p.detail;
         }
       });
       narrative = consumed || narrative;
     } catch (e) {
-      this.toast("Ошибка хода: " + e.message, "err");
+      failDetail = e.message;
       if (!narrative) {
         out.innerHTML = `<span class="muted">ответ не получен — попробуйте ещё раз</span>`;
       }
     }
     // синхронизация с сервером: индексы сообщений, свайпы, подсветка
-    try { this.game = await api.req("GET", `/api/games/${this.game.id}`); } catch (e) { /* оставим как есть */ }
-    this.rebuildChat();
+    let synced = false;
+    if (this.game) {
+      try { this.game = await api.req("GET", `/api/games/${this.game.id}`); synced = true; } catch (e) { /* сервер молчит */ }
+    }
+    if (synced) {
+      this.rebuildChat();
+      if (failDetail) this._afterFailedTurn(url, userText, nBefore, sentFrom, failDetail);
+    } else if (failDetail) {
+      // сервер не отвечает и неизвестно, записан ли ход: перерисовка стёрла бы
+      // написанное (действие и обрывок) — оставляем чат как есть
+      this.toast("Ошибка хода: " + failDetail + ". Сервер недоступен — написанное оставлено на экране; обновите страницу, когда он вернётся.", "err");
+    }
     // смерть/уровень/достижения показываем для любого завершённого ответа (в т.ч. свайпов)
     if (narrative) {
       if (this._death) {
@@ -2444,6 +2476,45 @@ const ui = {
     // фокус — в поле того слоя, который сейчас виден (обычный чат или новелла)
     (!$("#vn-overlay").hidden ? $("#vn-action") : $("#action")).focus({ preventScroll: true });
     if (narrative && this.autoImage) this.genImage("scene", null, true);
+  },
+
+  // Записал ли сервер что-то за время «Продолжить»: появилась новая реплика или
+  // прежняя стала длиннее (старый текст — её начало). Одной пометки «оборван» мало —
+  // она могла стоять и до; правка реплики в другой вкладке — не «сохранено».
+  _replyGrew(nBefore, lastText) {
+    const msgs = this.game?.messages || [];
+    const last = msgs.at(-1);
+    return !!last && (msgs.length > nBefore
+      || (last.content !== lastText && last.content.startsWith(lastText)));
+  },
+
+  // Сбойный ход сверен с сервером: уведомление говорит, что именно уцелело.
+  // Сервер — источник истины: обрывок лежит в сейве с пометкой, а ход без
+  // единого токена не записан вовсе — тогда действие возвращается в поле ввода.
+  _afterFailedTurn(url, userText, nBefore, sentFrom, detail) {
+    const msgs = this.game?.messages || [];
+    const grew = msgs.length > nBefore;            // ход что-то записал
+    const humanMaster = this.game?.master_mode === "human";
+    if (grew && msgs.at(-1)?.interrupted) {
+      // обрывок сохранён — rebuildChat уже показал пометку и «Продолжить»
+      const what = humanMaster
+        ? "Реплика героя оборвана, но сохранена — отредактируйте её или перегенерируйте"
+        : "Ответ оборван, но обрывок сохранён — нажмите «Продолжить» у него";
+      this.toast(`${what}. (${detail})`, "err");
+    } else if (!grew && userText !== undefined) {
+      // мастер не ответил вовсе: действия нет в истории — возвращаем в поле ввода.
+      // Текст, набранный за время хода, не затираем — своё ставим перед ним
+      sentFrom.value = sentFrom.value.trim() ? userText + "\n" + sentFrom.value : userText;
+      if (sentFrom.id === "action") fitAction(); else fitVnAction();
+      this.toast(`${humanMaster ? "Герой" : "Мастер"} не ответил — действие возвращено в поле ввода. (${detail})`, "err");
+    } else if (!grew && url.endsWith("/regenerate")) {
+      const again = msgs.at(-1)?.role === "user";   // перегенерировали неотвеченное действие
+      this.toast(again
+        ? `${humanMaster ? "Герой" : "Мастер"} не ответил — действие остаётся в истории, попробуйте ещё раз. (${detail})`
+        : `Другой вариант не получен — прежний ответ остался. (${detail})`, "err");
+    } else {
+      this.toast(detail, "err");
+    }
   },
 
   async consumeSSE(resp, onEvent) {
@@ -2499,12 +2570,16 @@ const ui = {
     if (this.busy) return;
     if (!this._canContinue()) { this.toast("Продолжать можно только ответ мастера", "info"); return; }
     this.setBusy(true);
-    const out = this.renderMsg({ role: "assistant", content: this.game.messages.at(-1).content }, -2);
+    // что записано до «Продолжить» — по этому судим, дописал ли сервер хоть что-нибудь
+    const nBefore = this.game.messages.length;
+    const lastBefore = this.game.messages.at(-1).content;
+    const out = this.renderMsg({ role: "assistant", content: lastBefore }, -2);
     out.classList.add("editing");
     this.scrollChat("smooth");
+    let failDetail = "";   // причина сбоя: уведомление — после сверки с сервером
     try {
       const resp = await fetch(`/api/games/${this.game.id}/continue`, { method: "POST" });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(readableError(resp.status, (await resp.json().catch(() => ({}))).detail));
       const base = out.textContent;
       await this.consumeSSE(resp, (event, p) => {
         if (event === "token") {
@@ -2518,14 +2593,23 @@ const ui = {
           this._leveled = p.level;
         } else if (event === "death") {
           this._death = p.name;
-        } else if (event === "error") this.toast(p.detail, "err");
+        } else if (event === "error") failDetail = p.detail;
       });
-    } catch (e) { this.toast("Не удалось продолжить: " + e.message, "err"); }
+    } catch (e) { failDetail = e.message; }
     this._contBuf = "";
-    try { this.game = await api.req("GET", `/api/games/${this.game.id}`); } catch (e) { /* оставим как есть */ }
-    this.rebuildChat();
+    let synced = true;
+    try { this.game = await api.req("GET", `/api/games/${this.game.id}`); } catch (e) { synced = false; }
+    // сервер молчит: перерисовка устарыми данными стёрла бы дописанное — оставляем как есть
+    if (synced) this.rebuildChat();
+    if (failDetail) {
+      // сервер сохранил написанное с пометкой «оборван» — его можно продолжить снова
+      const kept = synced && this._replyGrew(nBefore, lastBefore);
+      this.toast(kept
+        ? `Продолжение оборвано, но написанное сохранено — продолжите ещё раз. (${failDetail})`
+        : `Не удалось продолжить: ${failDetail}`, "err");
+    }
     this.setBusy(false);
-    this.scrollChat("jump");
+    if (synced) this.scrollChat("jump");
     this.updateVN();
   },
 
@@ -2739,6 +2823,15 @@ const ui = {
     const lastAi = [...this.game.messages].reverse().find((m) => m.role === "assistant");
     // та же безопасная разметка, что в чате: курсив/списки вместо звёздочек
     this.renderRich($("#vn-text"), lastAi ? lastAi.content : "");
+    if (lastAi?.interrupted) {
+      // оборванный ответ и здесь с пометкой — «Продолжить» в новелле всегда под рукой
+      const mark = document.createElement("p");
+      mark.className = "vncut";
+      mark.textContent = this.game.master_mode === "human"
+        ? "реплика оборвана — отредактируйте или перегенерируйте её в чате"
+        : "ответ оборван — продолжите кнопкой внизу";
+      $("#vn-text").appendChild(mark);
+    }
     const img = this._lastSceneSrc();
     $("#vn-bg").style.backgroundImage = img ? `url(${img})` : "linear-gradient(160deg,#151a26,#05060a)";
     const box = $("#vn-choices");

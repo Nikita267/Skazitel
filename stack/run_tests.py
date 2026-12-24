@@ -29,6 +29,8 @@ COMMANDS = [
     ("снаряжение", [sys.executable, "stack/test_equipment.py"]),
     ("находки с подтверждением", [sys.executable, "stack/test_loot_pending.py"]),
     ("человек-мастер", [sys.executable, "stack/test_master_mode.py"]),
+    ("сбой хода ничего не теряет", [sys.executable, "stack/test_interrupted.py"]),
+    ("сбойный ход на клиенте", ["node", "stack/test_interrupted.js"]),
     ("снимок маршрутов (рефакторинг main.py)", [sys.executable, "stack/test_routes.py"]),
     ("самопроверка тестов (портит и чинит статику)", ["node", "stack/test_static_selfcheck.js"]),
 ]
