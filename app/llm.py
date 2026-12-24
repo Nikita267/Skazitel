@@ -85,17 +85,22 @@ def _next_reasoning_param(current: dict[str, Any]) -> dict[str, Any] | None:
     return _REASONING_OFF[0]
 
 
-def _rejects_stream_options(resp: httpx.Response) -> bool:
-    """Ошибка 400/422 называет именно stream_options — этого поля сервер не знает
+def _rejects_field(resp: httpx.Response, field: str) -> bool:
+    """Ошибка 400/422 называет именно field — этого поля сервер не знает
     («Unrecognized request argument: stream_options»). Любой другой 400 — не повод
-    убирать usage: отвергнутым может оказаться параметр рассуждений, а его лечит
-    своя лестница (лишний повтор без stream_options сбивал её счётчик попыток)."""
+    убирать поле: отвергнутым может оказаться другой параметр, и его лечит своя
+    лестница (лишний повтор сбивал её счётчик попыток)."""
     if resp.status_code not in (400, 422):
         return False
     try:
-        return "stream_options" in resp.text.lower()
+        return field in resp.text.lower()
     except Exception:
         return False   # тело ошибки не прочитано — считаем, что поле не названо
+
+
+def _rejects_stream_options(resp: httpx.Response) -> bool:
+    """Сервер не знает stream_options (не все шлюзы его понимают)."""
+    return _rejects_field(resp, "stream_options")
 
 
 # Внешняя модель может ответить «не могу помочь» с кодом 200 — для игры это обычный
@@ -239,6 +244,9 @@ class LLMClient:
         # Сервер внешней ветки отверг stream_options (не все шлюзы его знают) —
         # пока адрес не сменится, usage в стриме не запрашиваем, расход считаем оценкой.
         self._usage_opt_off: bool = False
+        # Локальный движок не знает поля reasoning_effort (старый KoboldCpp ответил 400,
+        # назвав его) — до перезапуска короткие ответы уходят без него, как раньше
+        self._effort_off: bool = False
         self.last_provider: str | None = None  # кто ответил последним (для диагностики)
 
     # --- сессии ---
@@ -323,9 +331,17 @@ class LLMClient:
         top_p: float | None = None,
         report: dict[str, Any] | None = None,
         role: str = "",
+        reasoning: bool = True,
     ) -> AsyncIterator[str]:
         """Стриминг текста по цепочке провайдеров.
 
+        reasoning=False — короткому вызову (якорь внешности, переводчик промпта) рассуждения
+        не нужны: локальной ноге уходит reasoning_effort="none", и KoboldCpp сам обрывает
+        <think> на стороне движка. Живой замер 24.12.2026: думающая модель на карточке НПС
+        то отвечала за 45 с, то сжигала весь запас в 400 токенов на рассуждения; с полем —
+        15 с и всегда в пределах лимита (chat_template_kwargs и /no_think не помогли).
+        Внешней ноге поле не шлём: допустимые значения у API разные. Старый движок без
+        поля (400 назвал его) получает тот же запрос без него и больше его не видит.
         Фолбэк срабатывает, если ветка упала ДО первого токена (нет связи,
         таймаут, ошибка HTTP, битый адрес), прислала ошибку внутри SSE-потока
         или ответила без текста: пусто либо все токены ушли в рассуждения.
@@ -359,7 +375,7 @@ class LLMClient:
         parts: list[str] = []   # ответ целиком — копим, только когда ведётся журнал запросов
         try:
             async for text in self._chat_stream(messages, temperature=temperature, max_tokens=max_tokens,
-                                                top_p=top_p, report=marks):
+                                                top_p=top_p, report=marks, reasoning=reasoning):
                 if config.llm_log:
                     parts.append(text)
                 yield text
@@ -381,6 +397,7 @@ class LLMClient:
         max_tokens: int,
         top_p: float | None,
         report: dict[str, Any],
+        reasoning: bool = True,
     ) -> AsyncIterator[str]:
         """Тело chat_stream: цепочка веток с повторами и подбором параметров
         (условия фолбэка — в докстринге chat_stream)."""
@@ -409,6 +426,7 @@ class LLMClient:
                 got_reasoning = False
                 produced = reasoned = 0        # сколько текста и рассуждений выдала эта попытка
                 billed = False                 # сервер принял запрос: промпт уже оплачен
+                sent_effort = False            # в этой попытке локальной ноге ушло reasoning_effort
                 got: tuple[int, int] | None = None   # usage из финального чанка
                 want_usage = prov == "external" and not self._usage_opt_off
                 # начало ответа внешней ноги задержим, чтобы узнать отказ; за последней
@@ -428,6 +446,9 @@ class LLMClient:
                     if top_p is not None:
                         payload["top_p"] = top_p
                     payload.update(extra)
+                    if not reasoning and prov == "local" and not self._effort_off:
+                        payload["reasoning_effort"] = "none"   # движок обрывает рассуждения — см. chat_stream
+                        sent_effort = True
                     if want_usage:
                         payload["stream_options"] = {"include_usage": True}   # usage придёт финальным чанком
                     async with session.stream("POST", "/chat/completions", json=payload) as resp:
@@ -536,6 +557,11 @@ class LLMClient:
                     # повторяем без него и больше не шлём до смены адреса
                     if want_usage and _rejects_stream_options(exc.response):
                         self._usage_opt_off = True
+                        continue
+                    # локальный движок не знает reasoning_effort (старый KoboldCpp):
+                    # тот же запрос без поля, и больше его не шлём
+                    if sent_effort and _rejects_field(exc.response, "reasoning_effort"):
+                        self._effort_off = True
                         continue
                     # 4xx при отправленном параметре — сервер мог его отвергнуть:
                     # пробуем следующий; оба отвергнуты — забываем и начнём с чистого.

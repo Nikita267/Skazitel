@@ -607,9 +607,13 @@ async def translate_scene(scene: str) -> str:
         return ""
     try:
         messages = translate_prompt_messages(scene)
-        # маленький не-JSON вызов — переиспользуем chat_json не будем; сделаем прямой стрим-сбор
+        # маленький не-JSON вызов — переиспользуем chat_json не будем; сделаем прямой стрим-сбор.
+        # Без рассуждений (reasoning=False): KoboldCpp обрывает <think> на своей стороне, и
+        # перевод приходит за ~15 с, а не за 45–100 с думающей модели — это главная часть
+        # ожидания картинки сцены (живой замер 24.12.2026)
         chunks = []
-        async for chunk in llm.chat_stream(messages, temperature=0.3, max_tokens=TRANSLATE_TOKENS, role="translator"):
+        async for chunk in llm.chat_stream(messages, temperature=0.3, max_tokens=TRANSLATE_TOKENS,
+                                           role="translator", reasoning=False):
             chunks.append(chunk)
         return "".join(chunks).strip().strip('"')
     except Exception:

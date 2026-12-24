@@ -84,12 +84,13 @@ async def generate_anchor(who: dict[str, str]) -> str:
     """Попросить мастера описание-якорь; "" — не ответил или ответил пустым.
 
     Как и другие обёртки gm.py, глотает сбои модели: якорь — украшение картинки,
-    а не условие хода.
+    а не условие хода. Рассуждения не просим (reasoning=False): живой замер 24.12.2026 —
+    думающий мастер на карточке НПС израсходовал весь запас на <think>, якоря не было.
     """
     try:
         chunks: list[str] = []
         async for chunk in llm.chat_stream(anchor_messages(who), temperature=0.3,
-                                           max_tokens=ANCHOR_TOKENS, role="anchor"):
+                                           max_tokens=ANCHOR_TOKENS, role="anchor", reasoning=False):
             chunks.append(chunk)
         return clean_anchor("".join(chunks))
     except Exception:
@@ -147,9 +148,15 @@ async def scene_anchors(game: dict[str, Any], scene: str) -> list[str]:
     return list(dict.fromkeys(a for a in made if a))
 
 
+def sentence(anchor: str) -> str:
+    """Якорь без концевых знаков: мастер часто ставит точку, а промпт продолжает якорь
+    дальше — выходило «gloves.. человек» и «coat.; следующий якорь» (живой замер 24.12.2026)."""
+    return str(anchor or "").rstrip(" .,;:!?")
+
+
 def cast_note(cast: list[str], scene: str) -> str:
     """Текст для переводчика сцены: персонажи с их внешностью, затем сама сцена."""
-    return f"{CAST_NOTE}{'; '.join(cast)}\n\nСцена: {scene}"
+    return f"{CAST_NOTE}{'; '.join(sentence(a) for a in cast)}\n\nСцена: {scene}"
 
 
 def with_cast(prompt_en: str, cast: list[str]) -> str:
@@ -157,4 +164,4 @@ def with_cast(prompt_en: str, cast: list[str]) -> str:
     if not cast:
         return prompt_en
     head = prompt_en.rstrip(" .,;:")
-    return (head + " " if head else "") + CAST_HEAD + "; ".join(cast) + "."
+    return (head + " " if head else "") + CAST_HEAD + "; ".join(sentence(a) for a in cast) + "."

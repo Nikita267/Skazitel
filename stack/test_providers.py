@@ -554,6 +554,73 @@ async def main():
         check("chat_json: бюджет ветки — 3 запроса", calls["external"], 3)
         llm._reasoning_off = None
 
+        # ---------- 3b. короткий ответ без рассуждений (reasoning_effort локальной ноге) ----------
+        # Живой замер 24.12.2026 (KoboldCpp 1.125.1, думающая модель): на карточке НПС тот же
+        # запрос то отвечал за 45 с, то сжигал все 400 токенов на <think> и не выдавал ни слова.
+        # reasoning_effort=none обрывает рассуждения на стороне движка: ответ за 15 с и всегда
+        # в пределах лимита. Ни chat_template_kwargs, ни /no_think у этой модели не работают.
+        effort_bodies: list[dict] = []
+
+        def local_effort(request):
+            calls["local"] += 1
+            effort_bodies.append(json.loads(request.content))
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_tokens("якорь"))
+
+        def local_effort_blind(request):
+            """Старый движок: поля reasoning_effort не знает — 400 называет его."""
+            calls["local"] += 1
+            effort_bodies.append(json.loads(request.content))
+            if "reasoning_effort" in effort_bodies[-1]:
+                return httpx.Response(400, json={"error": {"message": "Unrecognized request argument: reasoning_effort"}})
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_tokens("якорь"))
+
+        def local_bad_request(request):
+            calls["local"] += 1
+            return httpx.Response(400, text="context length exceeded")
+
+        llm._effort_off = False
+        set_chain("local")
+        llm._local_session = lambda: fake_client(local_effort)
+        effort_bodies.clear()
+        out = "".join([t async for t in llm.chat_stream([{"role": "user", "content": "х"}], reasoning=False)])
+        check("без рассуждений: локальной ноге уходит reasoning_effort=none",
+              (out, effort_bodies[-1].get("reasoning_effort")), ("якорь", "none"))
+        "".join([t async for t in llm.chat_stream([{"role": "user", "content": "х"}])])
+        check("обычный вызов: поля нет — рассуждения мастера не трогаем", "reasoning_effort" in effort_bodies[-1], False)
+
+        # внешней ноге поле не шлём: у разных API свои допустимые значения, «none» там может быть ошибкой
+        set_chain("external")
+        llm._external_session = lambda: fake_client(ext_ok)
+        bodies.clear()
+        "".join([t async for t in llm.chat_stream([{"role": "user", "content": "х"}], reasoning=False)])
+        check("без рассуждений: внешней ноге поле не уходит", "reasoning_effort" in bodies[-1], False)
+
+        # старый движок без поля: 400 называет поле -> тот же запрос без него, дальше поле не шлём
+        set_chain("local")
+        llm._effort_off = False
+        llm._local_session = lambda: fake_client(local_effort_blind)
+        calls.update(local=0)
+        effort_bodies.clear()
+        out = "".join([t async for t in llm.chat_stream([{"role": "user", "content": "х"}], reasoning=False)])
+        check("старый движок не знает поля: повтор без него, ответ получен",
+              (out, calls["local"], ["reasoning_effort" in b for b in effort_bodies]), ("якорь", 2, [True, False]))
+        calls.update(local=0)
+        effort_bodies.clear()
+        out = "".join([t async for t in llm.chat_stream([{"role": "user", "content": "х"}], reasoning=False)])
+        check("…и до перезапуска поле больше не шлём",
+              (out, calls["local"], ["reasoning_effort" in b for b in effort_bodies]), ("якорь", 1, [False]))
+
+        # 400 по другой причине — не повод считать поле виноватым: одна попытка, ошибка как раньше
+        llm._effort_off = False
+        llm._local_session = lambda: fake_client(local_bad_request)
+        calls.update(local=0)
+        try:
+            "".join([t async for t in llm.chat_stream([{"role": "user", "content": "х"}], reasoning=False)])
+            check("400 по другой причине: одна попытка и ошибка, поле не виновато", "не было ошибки", "LLMError")
+        except LLMError:
+            check("400 по другой причине: одна попытка и ошибка, поле не виновато", (calls["local"], llm._effort_off), (1, False))
+        llm._effort_off = False
+
         # ---------- 4. сеттеры режимов ----------
         from app.llm import set_text_provider
         config.api_key_env = "SKAZITEL_TEST_LLM_KEY"
@@ -584,6 +651,7 @@ async def main():
         llm._local_session, llm._external_session = saved_local, saved_ext
         llm.last_provider = saved_last
         llm._reasoning_off = saved_reasoning
+        llm._effort_off = False
 
 
 asyncio.run(main())
