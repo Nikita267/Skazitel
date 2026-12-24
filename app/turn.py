@@ -24,7 +24,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from . import images, storage
+from . import anchors, images, storage
 from .achievements import evaluate as evaluate_achievements
 from .config import config
 from .gm import (STAT_RU, WordIndex, build_system_prompt, chapter_title as gm_chapter_title,
@@ -888,10 +888,17 @@ async def _npc_portrait(game_id: str, npc_name: str) -> None:
         entry = next((e for e in game.get("lore", []) if e["title"] == npc_name), None)
         if not entry or entry.get("portrait"):
             return
-        prompt = await translate_scene(
-            f"character portrait, {npc_name}: {entry.get('content', '')}")
-        meta = await images.generate(game_id, f"fantasy portrait of a character, {prompt}",
-                                     mode="npc", kind="npc", label=f"портрет НПС: {npc_name}")
+        # описание-якорь НПС сочиняется один раз и хранится в записи; нет его (мастер не
+        # смог) — как раньше, переводчик описывает запись целиком
+        anchor = await anchors.ensure_anchor(game, "npc", npc_name)
+        setting = game["setting"].get("name", "")
+        if anchor:
+            prompt = f"fantasy portrait of a recurring character: {anchor}" + (f". {setting}" if setting else "")
+        else:
+            prompt = "fantasy portrait of a character, " + await translate_scene(
+                f"character portrait, {npc_name}: {entry.get('content', '')}")
+        meta = await images.generate(game_id, prompt, mode="npc", kind="npc",
+                                     label=f"портрет НПС: {npc_name}")
         # генерация шла долго: сейв мог измениться параллельным ходом —
         # перечитываем и вписываем ТОЛЬКО портрет, не затирая чужие изменения
         fresh = storage.load(game_id)

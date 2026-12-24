@@ -358,6 +358,7 @@ async def generate_character(answers: str, setting: dict[str, str]) -> dict[str,
         "race": str(char.get("race") or "")[:40],
         "class": str(char.get("class") or "")[:40],
         "appearance": str(char.get("appearance") or "")[:400],
+        "anchor": clean_anchor(char.get("anchor")),   # внешность для художника; свой промпт может не дать
         "personality": str(char.get("personality") or "")[:400],
         "stats": stats,
         "hp": max_hp, "max_hp": max_hp,
@@ -583,6 +584,22 @@ async def extract_state(narrative: str) -> dict[str, Any]:
 TRANSLATE_TOKENS = 400   # запас переводчику картинки: сам промпт — 30–50 токенов, но модель
                          # с рассуждениями (<think>) сперва думает, и на лимите 80 падала
                          # в 7 случаях из 8 (живой замер 24.12.2026); на 400 отвечала всегда
+
+
+ANCHOR_MAX = 240   # знаков: описание-якорь внешности должно оставаться коротким (см. app/anchors.py)
+
+
+def clean_anchor(text: Any) -> str:
+    """Привести текст к описанию-якорю: без рассуждений модели, кавычек и переносов,
+    не длиннее ANCHOR_MAX (обрезание — по границе слова)."""
+    s = str(text or "")
+    if "</think>" in s:                      # модель с рассуждениями: мысли — до закрывающего тега
+        s = s.split("</think>", 1)[1]
+    s = s.replace("<think>", " ").replace("</think>", " ")
+    s = " ".join(s.split()).strip().strip("\"'`«»").strip()
+    if len(s) > ANCHOR_MAX:
+        s = s[:ANCHOR_MAX].rsplit(" ", 1)[0].rstrip(" ,;.")
+    return s
 
 
 async def translate_scene(scene: str) -> str:

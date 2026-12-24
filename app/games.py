@@ -18,7 +18,7 @@ from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
-from . import images, storage
+from . import anchors, images, storage
 from .achievements import ACHIEVEMENTS
 from .config import config, save_config
 from .gm import (MODES, generate_character, generate_choices, generate_loot,
@@ -50,6 +50,7 @@ class SheetPatchReq(BaseModel):
     gold_delta: int = 0
     inventory_add: list[str] = []
     inventory_remove: list[str] = []
+    anchor: str | None = None   # внешность для художника; None — не трогать
 
 
 class CharacterReq(BaseModel):
@@ -338,21 +339,8 @@ async def image(game_id: str, req: ImageReq) -> dict[str, Any]:
         raise HTTPException(404, "партия не найдена")
     if req.job_id and not re.fullmatch(r"[A-Za-z0-9_-]{6,64}", req.job_id):
         raise HTTPException(400, "некорректный id задания")
-    if req.mode == "custom":
-        prompt_en = await translate_scene(req.prompt)
-    else:
-        # берём последнюю сцену от экстрактора или просим перевести последний абзац мастера
-        last_scene = ""
-        if req.mode == "portrait" and game.get("character"):
-            ch = game["character"]
-            last_scene = (f"{ch.get('appearance', '')}, {ch.get('race')}, {ch.get('class')}, "
-                          f"fantasy character portrait, {game['setting'].get('name', '')}")
-        else:
-            for m in reversed(game["messages"]):
-                if m["role"] == "assistant":
-                    last_scene = m["content"][-700:]
-                    break
-        prompt_en = await translate_scene(last_scene)
+    prompt_en = (await translate_scene(req.prompt)) if req.mode == "custom" \
+        else await _image_prompt(game, req.mode)
     try:
         meta = await images.generate(
             game_id, prompt_en, req.mode, kind="auto" if req.auto else "manual",
@@ -377,6 +365,57 @@ async def image(game_id: str, req: ImageReq) -> dict[str, Any]:
         if notice:
             out["notice"] = notice
     return out
+
+
+async def _image_prompt(game: dict[str, Any], mode: str) -> str:
+    """Промпт картинки с описаниями-якорями персонажей.
+
+    Сцена: переводчик получает последнюю реплику мастера и список персонажей с их
+    внешностью, а готовый промпт заканчивается якорями дословно. Портрет героя
+    собирается из якоря прямо, без переводчика (якорь уже на английском). Нет якоря
+    (мастер не смог) — как раньше: последняя реплика либо описание героя через
+    переводчика.
+    """
+    setting = game["setting"].get("name", "")
+    hero = game.get("character")
+    if mode == "portrait" and hero:
+        anchor = await anchors.ensure_anchor(game, "hero")
+        if anchor:
+            tail = ", ".join(x for x in (hero.get("race"), hero.get("class"), setting) if x)
+            return f"character portrait of the recurring hero: {anchor}" + (f". {tail}" if tail else "")
+    last_scene = ""
+    if mode == "portrait" and hero:
+        last_scene = (f"{hero.get('appearance', '')}, {hero.get('race')}, {hero.get('class')}, "
+                      f"fantasy character portrait, {setting}")
+    else:
+        for m in reversed(game["messages"]):
+            if m["role"] == "assistant":
+                last_scene = m["content"][-700:]
+                break
+    cast = [] if mode == "portrait" else await anchors.scene_anchors(game, last_scene)
+    text = anchors.cast_note(cast, last_scene) if cast else last_scene
+    return anchors.with_cast(await translate_scene(text), cast)
+
+
+class AnchorReq(BaseModel):
+    who: str = "hero"    # hero | companion | npc
+    name: str = ""       # для npc — заголовок записи знаний мира
+
+
+@router.post("/api/games/{game_id}/anchor")
+async def make_anchor(game_id: str, req: AnchorReq) -> dict[str, Any]:
+    """Сочинить описание-якорь внешности заново (кнопка у поля): герой, спутник или НПС по имени."""
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    if req.who not in ("hero", "companion", "npc"):
+        raise HTTPException(400, "who: hero | companion | npc")
+    if anchors.holder(game, req.who, req.name) is None:
+        raise HTTPException(404, "персонаж не найден")
+    anchor = await anchors.ensure_anchor(game, req.who, req.name, force=True)
+    if not anchor:
+        raise HTTPException(502, "мастер не смог описать внешность — попробуйте ещё раз или впишите описание руками")
+    return {"anchor": anchor}
 
 
 @router.get("/api/games/{game_id}/images")
@@ -418,6 +457,8 @@ async def patch_character(game_id: str, req: SheetPatchReq) -> dict[str, Any]:
     for item in [str(i).strip()[:60] for i in req.inventory_add if str(i).strip()][:30]:
         if item not in char.get("inventory", []):
             char["inventory"].append(item)
+    if req.anchor is not None:
+        char["anchor"] = anchors.clean_anchor(req.anchor)
     storage.save(game)
     return char
 
@@ -794,8 +835,10 @@ async def put_lore(game_id: str, req: LoreReq) -> list[dict[str, Any]]:
             "content": str(e.get("content", "")).strip()[:1200],
             "enabled": bool(e.get("enabled", True)),
             "pinned": bool(e.get("pinned", False)),
-            # портрет авто-НПС переживает правку лорбука (иначе картинки осиротеют)
+            # портрет авто-НПС переживает правку лорбука (иначе картинки осиротеют);
+            # описание-якорь внешности — тоже (клиент присылает весь список как есть)
             "portrait": portrait,
+            "anchor": anchors.clean_anchor(e.get("anchor", "")),
         })
     game["lore"] = [e for e in clean if e["title"] and e["content"]]
     storage.save(game)
@@ -1127,6 +1170,9 @@ async def put_companion(game_id: str, req: CompanionReq) -> dict[str, Any]:
             "name": name,
             "appearance": str(req.companion.get("appearance", "")).strip()[:400],
             "personality": str(req.companion.get("personality", "")).strip()[:400],
+            # якоря в форме нет — прежний остаётся (внешность для художника сочиняется один раз)
+            "anchor": (anchors.clean_anchor(req.companion["anchor"]) if "anchor" in req.companion
+                       else str((game.get("companion") or {}).get("anchor") or "")),
         }
     storage.save(game)
     return {"companion": game.get("companion")}

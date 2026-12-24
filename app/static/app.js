@@ -2021,6 +2021,7 @@ const ui = {
           : `<span class="cast-face empty">${ic("user", 22)}</span>`}
         <span class="cast-name">${this.esc(e.title)}</span>
       </div>`).join("");
+    const anchorRow = this._anchorRow(c, isGuest);
     $("#charpanel").innerHTML = `
       <div class="portrait ${portrait ? "" : "empty"}" role="button" tabindex="0" title="${portrait ? "Показать портрет" : "Создать портрет героя"}" data-onclick="genImage" data-arg="portrait">
         ${portrait ? `<img src="/images/${this.game.id}/${portrait.file}" alt="Портрет героя">`
@@ -2028,6 +2029,7 @@ const ui = {
       </div>
       <div class="name">${this.esc(c.name)}</div>
       <div class="sub">${this.esc(c.race)}${c.race && c.class ? " · " : ""}${this.esc(c.class)}${novel ? "" : ` <span class="lvl" title="Уровень героя">${ic("crown", 11)} ур. ${lvl}</span>`}</div>
+      ${anchorRow}
       ${this.game.companion
         ? `<div class="compcard" title="Спутник рядом с героем — мастер отыгрывает его сам">
             <span class="cc-icn">${ic("userPlus", 18)}</span>
@@ -2290,11 +2292,69 @@ const ui = {
     if (e) await this.dialog({ title: e.title, text: e.content, ok: "Понятно" });
   },
 
+  // ---------- описание-якорь: как персонажа видит художник ----------
+  _anchorHelp() {
+    return "Короткое описание на английском через запятую — художник подставляет его в каждую картинку с этим персонажем, чтобы тот был узнаваем. Очистите поле — и мастер составит описание сам.";
+  },
+
+  _anchorRow(c, isGuest) {
+    // строка в листе героя: готовое описание либо подсказка, что оно составится само
+    const text = c.anchor ? this.esc(c.anchor)
+      : `<span class="muted">${isGuest ? "не задана" : "составится при первой картинке с героем"}</span>`;
+    return `<div class="anchor-row" title="${this.esc(this._anchorHelp())}">
+        <span class="anchor-label">${ic("palette", 12)}Внешность для художника</span>
+        <span class="anchor-text">${text}</span>
+        ${isGuest ? "" : `<button type="button" class="qbtn" title="Изменить" aria-label="Изменить внешность для художника" data-onclick="editAnchor">${ic("pencil", 12)}</button>`}
+      </div>`;
+  },
+
+  async _anchorPut(who, name, text) {
+    // сохранить описание; null — сбой (уже показан уведомлением), лист не трогаем.
+    // С текстом герой правится листом, НПС — записью знаний; пустое поле — мастер сочиняет сам
+    const gid = this.game.id;
+    const value = (text || "").trim();
+    try {
+      if (who === "hero" && value) {
+        const ch = await api.req("PATCH", `/api/games/${gid}/character`, { anchor: value });
+        return ch.anchor || "";
+      }
+      if (who === "npc" && value) {
+        this.game.lore = await api.req("PUT", `/api/games/${gid}/lore`,
+          { lore: (this.game.lore || []).map((x) => (x.title === name ? { ...x, anchor: value } : x)) });
+        return value;
+      }
+      const r = await api.req("POST", `/api/games/${gid}/anchor`, { who, name });
+      return r.anchor || "";
+    } catch (e) { this.toast(e.message, "err"); return null; }
+  },
+
+  async editAnchor() {
+    if (this._mpIsGuest() || !this.game?.character) return;
+    const c = this.game.character;
+    const text = await this.dialog({ title: "Внешность для художника", text: this._anchorHelp(), ok: "Сохранить",
+      input: { value: c.anchor || "", placeholder: "Напр. young woman, long auburn braids, green eyes, worn leather coat" } });
+    if (text === null) return;
+    const anchor = await this._anchorPut("hero", "", text);
+    if (anchor !== null) { this.game.character.anchor = anchor; this.renderSheet(); }
+  },
+
+  async editLoreAnchor(i) {
+    i = +i;  // data-arg приходит строкой из делегирования
+    const e = (this.game.lore || [])[i];
+    if (!e) return;
+    const text = await this.dialog({ title: "Внешность для художника", text: `${e.title}. ${this._anchorHelp()}`, ok: "Сохранить",
+      input: { value: e.anchor || "", placeholder: "На английском через запятую: кто это и во что одет" } });
+    if (text === null) return;
+    const anchor = await this._anchorPut("npc", e.title, text);
+    if (anchor !== null) { this.game.lore[i].anchor = anchor; this.renderLore(); }
+  },
+
   // ---------- спутник героя (нейро-игрок: мастер отыгрывает сам) ----------
   editComp() {
     const c = this.game?.companion;
     $("#comp-name").value = c?.name || "";
     $("#comp-appearance").value = c?.appearance || "";
+    $("#comp-anchor").value = c?.anchor || "";
     $("#comp-personality").value = c?.personality || "";
     $("#comp-modal").hidden = false;
     nextFrame(() => $("#comp-name").focus());
@@ -2308,6 +2368,10 @@ const ui = {
       appearance: $("#comp-appearance").value.trim(),
       personality: $("#comp-personality").value.trim(),
     };
+    // описание для художника: пустое поле не затирает прежнее (сервер оставит старое),
+    // а если его ещё не было — составится при первой картинке
+    const anchor = $("#comp-anchor").value.trim();
+    if (anchor) companion.anchor = anchor;
     if (companion.name.length < 2) { this.toast("У спутника должно быть имя", "err"); $("#comp-name").focus(); return; }
     try {
       const r = await api.req("PUT", `/api/games/${this.game.id}/companion`, { companion });
@@ -2699,11 +2763,13 @@ const ui = {
           ${e.pinned ? `<span class="pinmark" title="Всегда в контексте">${ic("pin", 11)}</span>` : ""}
           <button type="button" title="${e.pinned ? "Убрать из постоянного контекста" : "Держать всегда в контексте"}" aria-label="${e.pinned ? "Открепить запись" : "Прикрепить запись к контексту"}" data-onclick="pinLore" data-arg="${i}">${ic("pin", 14)}</button>
           <button type="button" title="Изменить описание" aria-label="Изменить описание записи" data-onclick="editLore" data-arg="${i}">${ic("pencil", 14)}</button>
+          <button type="button" title="Внешность для художника" aria-label="Внешность для художника" data-onclick="editLoreAnchor" data-arg="${i}">${ic("palette", 14)}</button>
           <button type="button" title="${e.enabled ? "Выключить" : "Включить"}" aria-label="${e.enabled ? "Выключить запись" : "Включить запись"}" data-onclick="toggleLore" data-arg="${i}">${ic(e.enabled ? "eye" : "eyeOff", 14)}</button>
           <button type="button" class="danger" title="Удалить" aria-label="Удалить запись" data-onclick="delLore" data-arg="${i}">${ic("trash", 14)}</button>
         </div>
         ${(e.keywords || []).length ? `<div class="kw">${this.esc(e.keywords.join(", "))}</div>` : ""}
         <div class="lc">${this.esc(e.content)}</div>
+        ${e.anchor ? `<div class="la" title="Внешность для художника — подставляется в картинки с этим персонажем">${this.esc(e.anchor)}</div>` : ""}
         ${e.portrait ? `<img class="npcface" src="/images/${this.game.id}/${this.esc(e.portrait)}" alt="${this.esc(e.title)}" loading="lazy">` : ""}`;
       $(".npcface", el)?.addEventListener("click", (ev) => { ev.stopPropagation(); this.openLightbox(ev.target.src); });
       box.appendChild(el);

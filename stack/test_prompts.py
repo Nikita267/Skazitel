@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 import app.config as cfg  # noqa: E402
 import app.main as main_mod  # noqa: E402
-from app import gm, prompts  # noqa: E402
+from app import anchors as anchors_mod, gm, prompts  # noqa: E402
 
 client = TestClient(main_mod.app)
 
@@ -69,6 +69,10 @@ try:
                                      "прыгнуть через пропасть") == GOLD["judge"])
     check("state посимвольно", gm.state_extraction_messages("Мастер описал сцену.") == GOLD["state"])
     check("translator посимвольно", gm.translate_prompt_messages("лес ночью") == GOLD["translator"])
+    check("anchor посимвольно",
+          anchors_mod.anchor_messages({"kind": "hero", "name": "Ария", "race": "эльф", "class": "следопыт",
+                                        "appearance": "высокая", "personality": "осторожная",
+                                        "setting": "Тёмное фэнтези"}) == GOLD["anchor"])
     check("chronicle посимвольно",
           gm.chronicle_messages("старая хроника", "новые события") == GOLD["chronicle"])
     check("choices посимвольно",
