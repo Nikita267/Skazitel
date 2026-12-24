@@ -24,3 +24,7 @@ CLAUDE.md
 # рантайм-артефакты запуска движка
 stack/kobold_launch.log
 stack/models_pick.json
+
+# e2e в браузере: зависимости Playwright и снимки неудач (в CI ставятся на лету)
+stack/e2e/node_modules/
+stack/e2e/artifacts/
