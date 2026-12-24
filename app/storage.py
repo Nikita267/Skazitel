@@ -1,11 +1,14 @@
-"""Сейвы: одна партия — один JSON в saves/."""
+"""Сейвы: одна партия — один JSON в saves/. Схема сейва с версией: старые партии
+доводятся до текущей схемы при чтении — в одном месте, а не setdefault по коду."""
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
 import shutil
 import uuid
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -14,6 +17,101 @@ from .config import config
 
 BACKUP_KEEP = 10  # сколько прошлых версий партии держим в saves/<id>/backups/
 _BACKUP_NAME_RE = re.compile(r"save_\d{8}_\d{6}_[0-9a-f]{4}\.json")
+
+
+# ---------- версия схемы сейва ----------
+# Схема 0 — сейвы без поля schema_version: всё, что записано до сцены 4. Поля появлялись
+# по мере развития, и каждый узел кода дописывал недостающие себе сам. Схема 1 — состав
+# обязательных полей зафиксирован (_defaults), остальное читается с запасным значением.
+# Новое поле партии: должно быть всегда — добавить в _defaults() и в новый шаг _to_vN
+# (подняв SCHEMA_VERSION); отсутствие означает значение по умолчанию — читать с .get(…).
+# Схема описывает только партию: у героя, мультиплеера и сообщений «нет поля» значит «по умолчанию».
+SCHEMA_VERSION = 1
+
+
+def _defaults() -> dict[str, Any]:
+    """Поля, которые есть у каждой партии текущей схемы, со значениями по умолчанию.
+
+    Единственный источник для new_game и миграций. Полей партии может не быть
+    (отсутствие = значение по умолчанию): mp (одиночная партия), companion, sampler,
+    ref_portrait, chronicle, authors_note.
+    """
+    return {
+        "character": None,
+        "messages": [],          # {role: user|assistant|companion|system_roll, content, ts, roll?}
+        "lore": [],              # [{title, keywords, content, enabled}] — знания мира
+        "quests": [],            # [{title, status, note}]
+        "xp": 0,
+        "images": [],            # {file, prompt, mode, ts}
+        "favorite": False,       # избранное в списке партий
+        "status": "active",      # active | finished
+        "master_mode": "ai",     # кто ведёт: ai | human (тогда ИИ отыгрывает героя)
+        # Волна 1: главы, тома памяти, кодекс, стоп-темы
+        "chapters": [],        # [{id, title, start, ts}] — start = индекс сообщения
+        "chapter_size": 8,     # ходов мастера на главу
+        "memory_prompt": "",   # что обязательно сохранить при сжатии летописи
+        "volumes": [],         # [{id, ts, turns: [from, to], prompt}] — история томов
+        "codex": [],           # [{id, kind: location|item|npc, title, text, first_chapter}]
+        "taboos": [],          # [{id, title, items: [строки]}] — стоп-темы сюжета
+    }
+
+
+def _backfill_lore_keywords(game: dict[str, Any]) -> None:
+    """Дополнить ключи записей знаний, созданных до появления разбора по словам.
+
+    Было: «Лариса, старшая инженер» -> ключ ["лариса, старшая инженер"] (в тексте не найдётся).
+    Стало: ["лариса", "инженер", ...]. Портреты и прочие поля не трогаются.
+    """
+    from .turn import _lore_keywords  # на месте: turn сам импортирует storage
+
+    for e in game["lore"]:
+        if not isinstance(e, dict) or not isinstance(e.get("title"), str):
+            continue
+        old = e.get("keywords")
+        merged = list(old) if isinstance(old, list) else []
+        # добавляем только новые ключи, существующие не теряем
+        for k in _lore_keywords(e["title"], [x for x in merged if isinstance(x, str)]):
+            if k not in merged:
+                merged.append(k)
+        if merged != old:
+            e["keywords"] = merged[:14]
+
+
+def _to_v1(game: dict[str, Any]) -> None:
+    """Схема 0 -> 1: партия, записанная до появления версии схемы.
+
+    Дописывает то, что до этого каждый узел кода ставил себе сам через setdefault
+    по месту: обязательные поля и ключи записей знаний.
+    """
+    for key, default in _defaults().items():
+        # список, который не список (null, испорченное значение), заменяем пустым:
+        # терять в нём нечего, а чтение партии он ронял бы
+        broken = isinstance(default, list) and not isinstance(game.get(key), list)
+        if broken or key not in game:
+            game[key] = copy.deepcopy(default)
+    _backfill_lore_keywords(game)
+
+
+MIGRATIONS: list[Callable[[dict[str, Any]], None]] = [_to_v1]   # MIGRATIONS[k] ведёт схему k -> k+1
+
+
+def migrate(game: Any) -> Any:
+    """Довести партию до текущей схемы — на месте; каждое чтение сейва идёт через сюда.
+
+    Нет поля schema_version — схема 0. Партию из более новой программы не трогаем:
+    её поля этому коду неизвестны. Партия текущей схемы не меняется.
+    """
+    if not isinstance(game, dict):
+        return game
+    version = game.get("schema_version")
+    if not isinstance(version, int) or isinstance(version, bool) or version < 0:
+        version = 0
+    if version >= SCHEMA_VERSION:
+        return game
+    for step in MIGRATIONS[version:]:
+        step(game)
+    game["schema_version"] = SCHEMA_VERSION
+    return game
 
 
 def _path(game_id: str) -> Path:
@@ -27,25 +125,13 @@ def new_game(title: str, setting_key: str, custom_desc: str = "", mode: str = "c
     if custom_desc:
         setting = {"name": setting["name"], "description": custom_desc}
     return {
+        "schema_version": SCHEMA_VERSION,
         "id": uuid.uuid4().hex[:12],
         "title": title or "Без названия",
         "setting": setting,
         "mode": mode if mode in ("classic", "novel", "hardcore") else "classic",
         "length": length if length in ("short", "normal", "long") else "normal",
-        "character": None,
-        "messages": [],          # {role: user|assistant|companion|system_roll, content, ts, roll?}
-        "quests": [],
-        "xp": 0,
-        "images": [],            # {file, prompt, mode, ts}
-        "favorite": False,       # избранное в списке партий
-        "status": "active",      # active | finished
-        # Волна 1: главы, тома памяти, кодекс, стоп-темы
-        "chapters": [],        # [{id, title, start, ts}] — start = индекс сообщения
-        "chapter_size": 8,     # ходов мастера на главу
-        "memory_prompt": "",   # что обязательно сохранить при сжатии летописи
-        "volumes": [],         # [{id, ts, turns: [from, to], prompt}] — история томов
-        "codex": [],           # [{id, kind: location|item|npc, title, text, first_chapter}]
-        "taboos": [],          # [{id, title, items: [строки]}] — стоп-темы сюжета
+        **_defaults(),
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "updated_at": datetime.now().isoformat(timespec="seconds"),
     }
@@ -92,9 +178,12 @@ def load(game_id: str) -> dict[str, Any] | None:
     if not p.exists():
         return None
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(p.read_text(encoding="utf-8"))
     except Exception:
         return None   # битый сейв: эндпоинты ответят 404, путь восстановления через бэкапы жив
+    if not isinstance(data, dict):
+        return None   # JSON есть, но это не партия — тот же путь, что у битого
+    return migrate(data)
 
 
 def list_backups(game_id: str) -> list[dict[str, Any]]:
@@ -142,7 +231,7 @@ def load_by_invite(token: str) -> dict[str, Any] | None:
             continue
         mp = g.get("mp")
         if isinstance(mp, dict) and mp.get("invite_token") == token:
-            return g
+            return migrate(g)
     return None
 
 
@@ -171,7 +260,7 @@ def list_games() -> list[dict[str, Any]]:
     games = []
     for p in sorted(config.saves_dir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
         try:
-            g = json.loads(p.read_text(encoding="utf-8"))
+            g = migrate(json.loads(p.read_text(encoding="utf-8")))
             games.append({
                 "id": g["id"], "title": g["title"],
                 "setting": g.get("setting", {}).get("name", ""),
@@ -265,6 +354,7 @@ def gather_stats() -> dict[str, int]:
             # служебные файлы (achievements.json) и структурно битые сейвы пропускаем
             if not isinstance(g, dict) or not isinstance(g.get("id"), str):
                 continue
+            g = migrate(g)
             stats["games"] += 1
             if g.get("status") == "finished":
                 stats["finished"] += 1
