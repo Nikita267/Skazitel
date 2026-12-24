@@ -136,7 +136,7 @@ const campaignScreen = {
   _campChronicle(rows) {
     if (!rows.length) return '<div class="camp-empty">Итогов пока нет — запись появляется, когда партия завершается.</div>';
     return rows.slice().reverse().map((e) => `<div class="camp-row">
-      <div class="camp-main"><b>${this.esc(e.title)}${e.source === "fallback" ? '<span class="badge">записан кратко — поправьте</span>' : ""}</b>
+      <div class="camp-main"><b>${this.esc(e.title)}${e.source === "fallback" ? '<span class="badge">записан кратко — поправьте</span>' : e.source === "cut" ? '<span class="badge">не договорён — поправьте</span>' : ""}</b>
         <div class="camp-text">${this.esc(e.text)}</div>
         <span class="camp-sub">${this.esc(fmt.date(e.ts))}</span></div>
       <div class="camp-btns"><button type="button" class="mini" data-onclick="editCampChronicle" data-arg="${this.esc(e.game_id)}">Править</button>

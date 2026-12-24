@@ -50,8 +50,11 @@ CAMPAIGN_LORE = 200    # предел канона знаний: мир знае
 CAMPAIGN_CODEX = 240   # предел канона кодекса
 WORLD_CHRONICLE_CHARS = 2400   # бюджет летописи мира в промпте: свежие итоги важнее старых
 LEGACY_ROWS = 12               # сколько героев наследия мастер видит в промпте — последние
-LEGACY_TIMEOUT = 45.0  # сколько ждать итога партии от мастера; дольше — записываем краткий итог сами
+LEGACY_TIMEOUT = 90.0  # сколько ждать итога партии от мастера; дольше — сохраняем написанное целыми предложениями
+# живой замер 25.12.2026 (KoboldCpp 1.125.1, Qwen3.8-27B с рассуждениями, ~3,4 ток/с): итог без рассуждений
+# пишется 43–57 с — прежние 45 с срезали бы два итога из трёх; 90 с — полуторакратный запас к худшему замеру
 LEGACY_MAX = 900       # итог партии в летописи мира — не длиннее (знаков)
+LEGACY_CUT_MIN = 60    # сколько знаков целых предложений должно набраться в недописанном итоге, чтобы его оставить
 LEGACY_TAIL = 12       # сколько последних сообщений партии читает летописец мира
 
 
@@ -367,9 +370,25 @@ def _short_summary(game: dict[str, Any], hero: dict[str, Any]) -> str:
     return text
 
 
+def _cut_summary(text: str) -> str:
+    """Недописанный итог мастера: целые предложения, если их набралось достаточно.
+
+    Живой замер 25.12.2026: на медленной думающей модели итог пишется дольше лимита, и
+    обрыв приходится на готовый на две трети текст — жалко выбрасывать. Последнее
+    предложение без точки отбрасывается; обрывок короче LEGACY_CUT_MIN — тоже: три слова
+    летописца хуже честного запасного итога.
+    """
+    text = text.strip()
+    last = max(text.rfind(ch) for ch in ".!?…")
+    while last + 1 < len(text) and text[last + 1] in '»")':   # закрывающая кавычка — часть предложения
+        last += 1
+    return text[:last + 1] if last + 1 >= LEGACY_CUT_MIN else ""
+
+
 async def _legacy_and_summary(game: dict[str, Any]) -> dict[str, Any]:
-    """Наследие героя и итог партии. Мастер подводит итог один раз; сбой, пустой ответ
-    или таймаут — краткий итог, помеченный запасным (на экране кампании его поправят)."""
+    """Наследие героя и итог партии. Мастер подводит итог один раз; пустой ответ —
+    краткий итог, помеченный запасным (на экране кампании его поправят). Таймаут или
+    обрыв связи посреди ответа — написанное остаётся целыми предложениями (источник cut)."""
     char = game.get("character") if isinstance(game.get("character"), dict) else {}
     name = str(char.get("name") or "").strip()[:60]
     if not name or not game.get("messages"):
@@ -383,14 +402,21 @@ async def _legacy_and_summary(game: dict[str, Any]) -> dict[str, Any]:
     folk = ", ".join(x for x in (hero["race"], hero["class"]) if x)
     line = f"{name}{', ' + folk if folk else ''}, {hero['level']} уровень. Партия окончена: герой {hero['fate']}."
     text, source = "", "fallback"
+    parts: list[str] = []   # написанное копится здесь — его видно и после отмены по таймауту
+
+    async def write() -> None:
+        async for tok in gm.party_summary(line, str(game.get("chronicle") or "").strip()[-2000:], _tail(game)):
+            parts.append(tok)
+
     try:
-        text = (await asyncio.wait_for(
-            gm.party_summary(line, str(game.get("chronicle") or "").strip()[-2000:], _tail(game)),
-            timeout=LEGACY_TIMEOUT)).strip()
+        await asyncio.wait_for(write(), timeout=LEGACY_TIMEOUT)
+        text = "".join(parts).strip()
         if text:
             source = "model"
     except Exception:   # LLMError, обрыв связи, таймаут — мир не остаётся без итога
-        text = ""
+        text = _cut_summary("".join(parts))
+        if text:
+            source = "cut"
     if not text:
         text = _short_summary(game, hero)
     return {"legacy": hero, "source": source,

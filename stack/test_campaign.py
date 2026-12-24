@@ -730,6 +730,9 @@ def t9_contribute(tc: TestClient) -> None:
     check("завершение: итог подводит один вызов мастера с ролью «итог партии» и запасом токенов",
           len(ASKS) == 1 and ASKS[0][1].get("role") == "legacy" and ASKS[0][1].get("max_tokens", 0) >= 350,
           str([(k.get("role"), k.get("max_tokens")) for _, k in ASKS]))
+    check("завершение: летописец мира пишет итог без рассуждений (reasoning=False) — думающая модель "
+          "не сжигает запас и время на размышления, как якорь и переводчик",
+          bool(ASKS) and ASKS[0][1].get("reasoning") is False, str(ASKS[0][1]) if ASKS else "вызовов не было")
     if ASKS:
         user = ASKS[0][0][1]["content"]
         check("завершение: летописцу мира даны герой с судьбой, прежняя хроника и последние события",
@@ -826,6 +829,44 @@ def t9_contribute(tc: TestClient) -> None:
         camp.LEGACY_TIMEOUT = keep
     check("таймаут модели: мастер думает дольше лимита — краткий итог, партия завершена",
           r5.status_code == 200 and r5.json()["campaign"]["summary_source"] == "fallback", r5.text[:200])
+    check("лимит ожидания итога — с запасом к живому замеру (итог без рассуждений пишется 43–57 с на Qwen3.8-27B)",
+          camp.LEGACY_TIMEOUT >= 60, f"LEGACY_TIMEOUT={camp.LEGACY_TIMEOUT}")
+
+    def stalling(part: str):
+        """Мастер начал писать и умолк: слова приходят, потом тишина до самого лимита."""
+        async def gen(history, **kw):
+            for word in part.split(" "):
+                yield word + " "
+            await asyncio.sleep(1.0)
+        return gen
+
+    # живой замер 25.12.2026: на думающей модели итог пишется дольше лимита — написанное
+    # до обрыва не выбрасывается, если в нём есть целые предложения
+    head = "Вея, капитан полуэльф, зажгла маяк Рифа и отремонтировала насосы."
+    for part, want, src in ((head + " Ключ так и не найден.", head + " Ключ так и не найден.", "cut"),
+                            (head + " Ключ лежал под лестни", head, "cut"),
+                            (head.replace(".", "…") + " Ключ лежал под лестни", head.replace(".", "…"), "cut"),
+                            ("«" + head + "» Ключ лежал под лестни", "«" + head + "»", "cut"),
+                            ("Маяк горит. Дальше мастер умолк на с", "", "fallback"),
+                            ("Вея зажгла маяк и вернулась в гавань. Ключ лежал под лестни", "", "fallback"),   # 37 знаков — ниже порога
+                            ("Вея пришла в гавань и осмотрелась, но", "", "fallback")):
+        late = _story_party(f"Обрыв итога: {part[:12]}")
+        _world_for(late)
+        camp.LEGACY_TIMEOUT = 0.05
+        try:
+            with model(stalling(part)):
+                r7 = _finish(tc, late)
+        finally:
+            camp.LEGACY_TIMEOUT = keep
+        got = (r7.json().get("campaign") or {}) if r7.status_code == 200 else {}
+        book = storage.load_campaign(storage.load(late["id"])["campaign_id"])
+        same = bool(book["chronicle"]) and book["chronicle"][0]["source"] == got.get("summary_source") \
+            and book["chronicle"][0]["text"] == got.get("summary")
+        check(f"таймаут, мастер не договорил («{part[-14:]}»): "
+              + ("написанное сохранено целыми предложениями с источником cut" if src == "cut" else "целых предложений нет — запасной итог"),
+              r7.status_code == 200 and got.get("summary_source") == src
+              and (got.get("summary") == want if src == "cut" else "Вея" in got.get("summary", "") and "Ходов: 2" in got.get("summary", ""))
+              and same, f"{got.get('summary_source')} | {str(got.get('summary'))[:200]} | {book['chronicle']}")
 
     async def blank(history, **kw):
         yield "   "

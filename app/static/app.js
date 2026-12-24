@@ -378,7 +378,7 @@ const ui = {
     const g = this.game;
     const ok = await this.dialog({
       title: "Завершить партию?", ok: "Завершить",
-      text: "Мир запомнит партию: знания и кодекс пополнят канон, а в летописи мира останутся итог и наследие героя. Мастер подводит итог — это может занять до минуты.",
+      text: "Мир запомнит партию: знания и кодекс пополнят канон, а в летописи мира останутся итог и наследие героя. Мастер подводит итог — это может занять до полутора минут.",
       check: { label: "Сохранить героя в библиотеку", value: !!g.character },
     });
     if (!ok) return;
@@ -406,7 +406,9 @@ const ui = {
         this._achvToasts(h.achievements || []);
       } catch (e) { this.toast(`Герой не сохранился в библиотеку: ${e.message}`, "err"); }
     }
-    this.toast(this._campaignFinishText(r.campaign), r.campaign?.summary_source === "fallback" ? "info" : "ok");
+    // спокойное уведомление — когда итог писали не до конца или не мастер; без героя (none) — как обычно
+    const src = r.campaign?.summary_source;
+    this.toast(this._campaignFinishText(r.campaign), src === "fallback" || src === "cut" ? "info" : "ok");
   },
 
   _campaignFinishText(c) {
@@ -421,6 +423,8 @@ const ui = {
                            : "Партия завершена. Нового для мира в ней не было.";
     if (c.summary_source === "fallback") {
       text += " Итог записан кратко — мастер не ответил; поправьте его на экране кампании.";
+    } else if (c.summary_source === "cut") {
+      text += " Мастер не успел дописать итог — сохранено написанное; проверьте его на экране кампании.";
     }
     return text;
   },
