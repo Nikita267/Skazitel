@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<link rel="stylesheet" href="/style.css?v=64">
+<link rel="stylesheet" href="/style.css?v=65">
 </head>
 <body>
 
@@ -233,7 +233,10 @@
           <button data-onclick="roll" data-arg="1d8">d8</button>
           <button data-onclick="roll" data-arg="1d6">d6</button>
           <button data-onclick="roll" data-arg="2d6+3">2d6+3</button>
+          <button data-onclick="rollAdv">d20 с преимуществом</button>
+          <button data-onclick="rollDis">d20 с помехой</button>
         </div>
+        <label class="checkline"><input type="checkbox" id="dice-crit" data-onchange="toggleDiceCrit">Критические броски: натуральная 20 — успех, 1 — провал</label>
         <div class="dicelog" id="dicelog"></div>
       </section>
 
@@ -697,7 +700,7 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="/icons.js?v=64"></script>
-<script src="/app.js?v=64"></script>
+<script src="/icons.js?v=65"></script>
+<script src="/app.js?v=65"></script>
 </body>
 </html>

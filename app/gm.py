@@ -390,6 +390,9 @@ async def generate_choices(narrative: str, mode: str = "classic", setting: str =
         return []
 
 
+DICE_MODES = ("advantage", "disadvantage")   # два кубика: берём старший / младший
+
+
 async def decide_check(history: list[dict[str, str]], action: str) -> dict[str, Any]:
     try:
         res = await llm.chat_json(check_decision_messages(history, action), max_tokens=150, role="judge")
@@ -398,8 +401,10 @@ async def decide_check(history: list[dict[str, str]], action: str) -> dict[str, 
         stat = res.get("stat", "dex")
         if stat not in STAT_KEYS:
             stat = "dex"
+        mode = res.get("mode")
         return {"needs_check": True, "stat": stat, "dc": min(25, max(5, int(res.get("dc", 12)))),
-                "reason": str(res.get("reason", ""))[:200]}
+                "reason": str(res.get("reason", ""))[:200],
+                "mode": mode if mode in DICE_MODES else ""}   # обстоятельства помогают или мешают
     except Exception:
         return {"needs_check": False}  # при сбое — просто повествуем
 
