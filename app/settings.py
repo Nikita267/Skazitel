@@ -50,6 +50,7 @@ async def get_settings() -> dict[str, Any]:
             "external_price_out": config.external_price_out,
             "image_ext_price": config.image_ext_price,
             "external_daily_limit": config.external_daily_limit,
+            "external_refusal_fallback": config.external_refusal_fallback,
             "usage": usage.snapshot(),
             # художник (картинки)
             "image_provider": config.image_provider, "image_chain": provider_chain("image"),
@@ -82,14 +83,22 @@ async def put_settings(req: SettingsReq) -> dict[str, str]:
 
 class AppFlagReq(BaseModel):
     auto_npc_portraits: bool | None = None
+    external_refusal_fallback: bool | None = None   # отказ внешней модели — запасной ветке
 
 
 @router.put("/api/settings/flags")
 async def put_flags(req: AppFlagReq) -> dict[str, Any]:
+    changed = False
     if req.auto_npc_portraits is not None:
         config.auto_npc_portraits = req.auto_npc_portraits
+        changed = True
+    if req.external_refusal_fallback is not None:
+        config.external_refusal_fallback = req.external_refusal_fallback
+        changed = True
+    if changed:   # пустой запрос ничего не меняет — конфиг не переписываем
         save_config(config)
-    return {"auto_npc_portraits": config.auto_npc_portraits}
+    return {"auto_npc_portraits": config.auto_npc_portraits,
+            "external_refusal_fallback": config.external_refusal_fallback}
 
 
 @router.get("/api/status")

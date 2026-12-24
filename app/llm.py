@@ -97,6 +97,47 @@ def _rejects_stream_options(resp: httpx.Response) -> bool:
         return False   # тело ошибки не прочитано — считаем, что поле не названо
 
 
+# Внешняя модель может ответить «не могу помочь» с кодом 200 — для игры это обычный
+# текст, и он уходил игроку как рассказ. Начало ответа внешней ноги задерживается
+# до _REFUSAL_LOOKAHEAD знаков: узнаётся как отказ — не показывается, запрос уходит
+# запасной ветке. Эвристика по первым словам (англ. и рус.), не гарантия. Работает
+# только при галочке config.external_refusal_fallback и только когда есть запасная.
+_REFUSAL_LOOKAHEAD = 160
+
+_HELP_EN = r"(?:help|assist|comply|fulfil+|continue|provide|create|write|generate|support|engage|participate|offer|do)"
+_REFUSAL_EN = re.compile(
+    r"\A(?:(?:i'?m sorry|i am sorry|sorry|i apologi[sz]e|unfortunately)[,!\s]*(?:but\b[,!\s]*)?)?"
+    rf"(?:i (?:can'?t|cannot|can not|won'?t|will not)\s+{_HELP_EN}\b"
+    rf"|i(?: am|'m) (?:unable|not able)\s+to\s+{_HELP_EN}\b"
+    r"|i (?:must|have to) (?:decline|refuse)\b"
+    r"|i (?:do not|don'?t) (?:feel comfortable|think i (?:can|should)|think it'?s appropriate)\b"
+    r"|(?:this|that) (?:request|content|story|scene) (?:violates|goes against|breaches|is against|is not in line with)\b)"
+)
+_REFUSAL_AS_AI = re.compile(r"\A.{0,40}?\bas an ai\b.{0,160}?\b(?:can'?t|cannot|can not|won'?t|will not|unable)\b", re.S)
+_SORRY_RU = r"(?:извините|простите|прости|прошу прощения|приношу (?:свои )?извинения|к сожалению|боюсь|жаль)"
+_CANT_RU = r"(?:не могу я|не могу|не в состоянии|не получится|не смогу|не стану|не буду|не имею возможности|не имею права|невозможно)"
+_HELP_RU = r"(?:помочь|помогать|выполнить|исполнить|продолжить|продолжать|написать|создать|создавать|сгенерировать|содействовать|участвовать|отвечать)"
+# с извинением в начале достаточно «не могу» + глагол помощи
+_REFUSAL_RU = re.compile(
+    rf"\A{_SORRY_RU}[,!:\s]*(?:но\s+|однако\s+)?(?:я\s+|нам\s+)?{_CANT_RU}[^,.!?]{{0,30}}\b{_HELP_RU}\b")
+# без извинения — только с обезличенным объектом: «я не могу помочь тебе, путник» может
+# быть первой репликой НПС в ответе мастера, а «помочь с этим запросом» — отказ
+_REFUSAL_RU_BARE = re.compile(
+    rf"\A(?:я\s+|нам\s+)?{_CANT_RU}[^,.!?]{{0,30}}\b{_HELP_RU}\b[^,.!?]{{0,12}}"
+    r"\b(?:с этим|с этой|с таким|с такой|с вашим|с вашей|с данным|этим запросом|этой просьбой)\b")
+
+
+def refusal_opener(text: str) -> bool:
+    """Начало ответа похоже на отказ модели («не могу помочь»). Эвристика по первым
+    словам, не гарантия: формула должна стоять в начале ответа."""
+    s = (text or "").lower().replace("’", "'").replace("‘", "'")
+    s = s.replace("«", "").replace("»", "").replace('"', "")
+    s = re.sub(r"^[\W_]+", "", s)   # кавычки, звёздочки разметки, тире реплики
+    s = re.sub(r"\s+", " ", s)[:400]
+    return bool(_REFUSAL_EN.search(s) or _REFUSAL_RU.search(s) or _REFUSAL_RU_BARE.search(s)
+                or _REFUSAL_AS_AI.search(s))
+
+
 class _InStreamError(Exception):
     """Сервер вернул 200, но внутри SSE-потока прислал объект error."""
 
@@ -288,7 +329,10 @@ class LLMClient:
         отвечать, уже с первым токеном; fallback — ответила не первая ветка
         цепочки; errors — сбои веток до первого токена; error — чем закончился
         вызов, если ничем; capped — внешнюю ногу вырезал дневной лимит расхода;
-        seconds — длительность. last_provider для пометки в сейве не годится:
+        refused — ветка, которая отказалась отвечать («не могу помочь» с кодом 200;
+        узнаётся по первым словам ответа и только при галочке
+        external_refusal_fallback — см. refusal_opener); seconds — длительность.
+        last_provider для пометки в сейве не годится:
         его сбрасывает любой параллельный вызов.
         """
         marks = report if report is not None else {}
@@ -315,6 +359,7 @@ class LLMClient:
         (условия фолбэка — в докстринге chat_stream)."""
         chain = provider_chain("text")
         last_error: Exception | None = None
+        refusal_note = ""
         self.last_provider = None
         if cap_cut("text"):
             report["capped"] = True   # внешнюю ногу вырезал дневной лимит расхода, а не настройки
@@ -330,6 +375,11 @@ class LLMClient:
                 billed = False                 # сервер принял запрос: промпт уже оплачен
                 got: tuple[int, int] | None = None   # usage из финального чанка
                 want_usage = prov == "external" and not self._usage_opt_off
+                # начало ответа внешней ноги задержим, чтобы узнать отказ; за последней
+                # веткой запасной нет — перехватывать нечего, и задерживать незачем
+                head: list[str] = []
+                hold = prov == "external" and config.external_refusal_fallback and prov != chain[-1]
+                refused = False
                 try:
                     session, model = self._session_for(prov)
                     payload: dict[str, Any] = {
@@ -378,13 +428,39 @@ class LLMClient:
                             produced += len(text)
                             if not text and reasoning_text:
                                 got_reasoning = True  # модель рассуждает — текста ещё нет
-                            if text:
-                                got_token = True
-                                self.last_provider = prov
-                                if report["provider"] is None:
-                                    # кто начал отвечать, известно с первого токена
-                                    report.update(provider=prov, model=model, fallback=prov != chain[0])
-                                yield text
+                            if not text:
+                                continue
+                            if hold:
+                                head.append(text)
+                                start = "".join(head)
+                                if refusal_opener(start):
+                                    refused = True
+                                    break   # отказ: игрок не увидит ни слова, идёт запасная ветка
+                                if len(start) < _REFUSAL_LOOKAHEAD:
+                                    continue   # начало ответа ещё не видно целиком
+                                hold = False
+                                text = start  # начало как начало: выдаём и дальше не задерживаем
+                                head.clear()
+                            got_token = True
+                            self.last_provider = prov
+                            if report["provider"] is None:
+                                # кто начал отвечать, известно с первого токена
+                                report.update(provider=prov, model=model, fallback=prov != chain[0])
+                            yield text
+                        if head and not refused:
+                            # ответ короче порога: начало видно целиком, отказом не оказалось
+                            got_token = True
+                            self.last_provider = prov
+                            if report["provider"] is None:
+                                report.update(provider=prov, model=model, fallback=prov != chain[0])
+                            yield "".join(head)
+                    if refused:
+                        # переспрашивать ту же ветку бессмысленно — отказ повторится
+                        last_error = RuntimeError(f"{prov}: модель отказалась отвечать")
+                        refusal_note = f"{prov}: отказ — {_short_error(''.join(head))}"
+                        report["errors"].append(refusal_note)
+                        report["refused"] = prov
+                        break
                     if got_token:
                         if extra and prov == "external" and not got_reasoning:
                             self._reasoning_off = extra  # параметр сработал — запомнить
@@ -444,8 +520,10 @@ class LLMClient:
                 finally:
                     # каждая принятая попытка внешней ветки оплачена — считаем её
                     self._charge(prov, billed, prompt_est, produced + reasoned, got)
-        report["error"] = (f"ни один провайдер не ответил ({', '.join(chain)}): "
-                           f"{_short_error(str(last_error)) if last_error else 'нет веток'}")
+        reason = _short_error(str(last_error)) if last_error else "нет веток"
+        if refusal_note:
+            reason = f"{refusal_note}; {reason}"   # иначе игрок видит только сбой запасной — а почему молчала внешняя?
+        report["error"] = (f"ни один провайдер не ответил ({', '.join(chain)}): {reason}")
         if report.get("capped"):
             # без пояснения игрок видел бы «локальная не отвечает» и не понял бы, почему внешняя молчит
             report["error"] = ("дневной лимит внешнего API исчерпан — до завтра отвечает локальная модель, "
