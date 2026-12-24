@@ -115,6 +115,7 @@ COMMANDS = [
     ("ИИ-игроки", [sys.executable, "stack/test_ai_players.py"]),
     ("наблюдатели и «ваш ход»", [sys.executable, "stack/test_mp_watch.py"]),
     ("наблюдатели и «ваш ход» на клиенте", ["node", "stack/test_mp_watch.js"]),
+    ("кампания", [sys.executable, "stack/test_campaign.py"]),
     ("снаряжение", [sys.executable, "stack/test_equipment.py"]),
     ("находки с подтверждением", [sys.executable, "stack/test_loot_pending.py"]),
     ("человек-мастер", [sys.executable, "stack/test_master_mode.py"]),

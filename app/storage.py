@@ -23,10 +23,11 @@ _BACKUP_NAME_RE = re.compile(r"save_\d{8}_\d{6}_[0-9a-f]{4}\.json")
 # Схема 0 — сейвы без поля schema_version: всё, что записано до сцены 4. Поля появлялись
 # по мере развития, и каждый узел кода дописывал недостающие себе сам. Схема 1 — состав
 # обязательных полей зафиксирован (_defaults), остальное читается с запасным значением.
+# Схема 2 — у партии есть кампания (сцена 5): поле campaign_id, пустое у самостоятельной.
 # Новое поле партии: должно быть всегда — добавить в _defaults() и в новый шаг _to_vN
 # (подняв SCHEMA_VERSION); отсутствие означает значение по умолчанию — читать с .get(…).
 # Схема описывает только партию: у героя, мультиплеера и сообщений «нет поля» значит «по умолчанию».
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def _defaults() -> dict[str, Any]:
@@ -53,6 +54,7 @@ def _defaults() -> dict[str, Any]:
         "volumes": [],         # [{id, ts, turns: [from, to], prompt}] — история томов
         "codex": [],           # [{id, kind: location|item|npc, title, text, first_chapter}]
         "taboos": [],          # [{id, title, items: [строки]}] — стоп-темы сюжета
+        "campaign_id": "",     # кампания, к которой принадлежит партия (сцена 5); пусто — самостоятельная
     }
 
 
@@ -92,7 +94,18 @@ def _to_v1(game: dict[str, Any]) -> None:
     _backfill_lore_keywords(game)
 
 
-MIGRATIONS: list[Callable[[dict[str, Any]], None]] = [_to_v1]   # MIGRATIONS[k] ведёт схему k -> k+1
+def _to_v2(game: dict[str, Any]) -> None:
+    """Схема 1 -> 2: у партии появилась кампания (сцена 5).
+
+    Самостоятельная партия — пустая строка. Испорченное значение (не строка, не id
+    кампании) считаем отсутствующим: ссылка вне saves/campaigns/ смысла не имеет.
+    """
+    cid = game.get("campaign_id")
+    if not isinstance(cid, str) or (cid and not _safe_id(cid)):
+        game["campaign_id"] = ""
+
+
+MIGRATIONS: list[Callable[[dict[str, Any]], None]] = [_to_v1, _to_v2]   # MIGRATIONS[k] ведёт схему k -> k+1
 
 
 def migrate(game: Any) -> Any:
@@ -257,10 +270,12 @@ def delete(game_id: str) -> bool:
 
 def list_games() -> list[dict[str, Any]]:
     import json
+    worlds = {c["id"]: c["title"] for c in list_campaigns()}   # кампанию партия называет по миру
     games = []
     for p in sorted(config.saves_dir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
         try:
             g = migrate(json.loads(p.read_text(encoding="utf-8")))
+            cid = g.get("campaign_id") or ""
             games.append({
                 "id": g["id"], "title": g["title"],
                 "setting": g.get("setting", {}).get("name", ""),
@@ -270,6 +285,8 @@ def list_games() -> list[dict[str, Any]]:
                 "messages": len(g.get("messages", [])),
                 "favorite": bool(g.get("favorite")),
                 "status": g.get("status", "active"),
+                "campaign_id": cid,
+                "campaign": worlds.get(cid, ""),   # пусто у самостоятельной и у партии с пропавшей кампанией
             })
         except Exception:
             continue
@@ -310,6 +327,130 @@ def delete_hero(hero_id: str) -> bool:
         return False
     p = _heroes_dir() / f"{hero_id}.json"
     if not p.exists():
+        return False
+    p.unlink()
+    return True
+
+
+# ---------- кампания (сцена 5): книга мира — то, что партии оставляют миру ----------
+# Файл saves/campaigns/<id>.json — не партия: в списках партий и сводках не участвует.
+# Его схема мягкая: отсутствующее или испорченное поле читается по умолчанию, а поля
+# более новой программы переживают чтение (запись идёт тем же словарём, что и чтение).
+
+CAMPAIGN_FORMAT = "skazitel-campaign"
+CAMPAIGN_FORMAT_VERSION = 1
+
+
+def _campaigns_dir() -> Path:
+    return config.saves_dir / "campaigns"
+
+
+def _campaign_defaults() -> dict[str, Any]:
+    """Обязательные поля файла кампании — как _defaults() у партии."""
+    return {
+        "format": CAMPAIGN_FORMAT,
+        "format_version": CAMPAIGN_FORMAT_VERSION,
+        "title": "",
+        "setting": {"name": "", "description": ""},
+        "mode": "classic",
+        "lore": [],        # канон: знания мира — записи той же формы, что у партии
+        "codex": [],       # канон: места и вещи мира
+        "chronicle": [],   # летопись мира: [{game_id, title, ts, text}] — итоги завершённых партий
+        "legacy": [],      # наследие: [{game_id, name, race, class, level, fate, companions, ts}]
+        "games": [],       # члены кампании: [{id, title, added_at}] — живые сведения о партии читаются из неё самой
+        "created_at": "",
+        "updated_at": "",
+    }
+
+
+def new_campaign(title: str, setting: dict[str, Any] | None, mode: str = "classic") -> dict[str, Any]:
+    """Новая кампания — книга мира. На диск не пишет (как new_game)."""
+    setting = setting if isinstance(setting, dict) else {}
+    now = datetime.now().isoformat(timespec="seconds")
+    name = str(setting.get("name") or "").strip()[:60]
+    return {
+        "id": uuid.uuid4().hex[:12],
+        **_campaign_defaults(),
+        "title": (str(title or "").strip() or name or "Без названия")[:60],
+        "setting": {"name": name, "description": str(setting.get("description") or "").strip()[:2000]},
+        "mode": mode if mode in ("classic", "novel", "hardcore") else "classic",
+        "created_at": now,
+        "updated_at": now,
+    }
+
+
+def _norm_campaign(data: Any, campaign_id: str) -> dict[str, Any] | None:
+    """Прочитанный файл — к обязательным полям; не словарь — битый файл (None)."""
+    if not isinstance(data, dict):
+        return None
+    out = dict(data)
+    for key, default in _campaign_defaults().items():
+        # список, который не список, заменяем пустым: терять в нём нечего
+        broken = isinstance(default, list) and not isinstance(out.get(key), list)
+        if broken or key not in out:
+            out[key] = copy.deepcopy(default)
+    setting = out["setting"] if isinstance(out["setting"], dict) else {}
+    out["id"] = campaign_id   # имя файла — истина: файл могли переименовать
+    out["title"] = out["title"].strip()[:60] if isinstance(out["title"], str) else ""
+    out["setting"] = {"name": str(setting.get("name") or "").strip()[:60],
+                      "description": str(setting.get("description") or "").strip()[:2000]}
+    if out["mode"] not in ("classic", "novel", "hardcore"):
+        out["mode"] = "classic"
+    return out
+
+
+def save_campaign(campaign: dict[str, Any]) -> None:
+    """Атомарно записать кампанию — как партию: id проверен, updated_at обновлён."""
+    cid = str(campaign.get("id") or "")
+    if not _safe_id(cid):
+        raise ValueError("некорректный id кампании — запись вне saves/campaigns/ запрещена")
+    campaign["updated_at"] = datetime.now().isoformat(timespec="seconds")
+    _campaigns_dir().mkdir(parents=True, exist_ok=True)
+    p = _campaigns_dir() / f"{cid}.json"
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(campaign, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def load_campaign(campaign_id: str) -> dict[str, Any] | None:
+    """Кампания по id. Нет файла, обход пути, битый файл — None: партии живут и без мира."""
+    if not _safe_id(campaign_id):
+        return None
+    p = _campaigns_dir() / f"{campaign_id}.json"
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return _norm_campaign(data, campaign_id)
+
+
+def list_campaigns() -> list[dict[str, Any]]:
+    """Сводки кампаний, свежие сверху — карточки в лобби и названия миров для списка партий."""
+    rows: list[dict[str, Any]] = []
+    for p in sorted(_campaigns_dir().glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+        c = load_campaign(p.stem)
+        if not c:
+            continue
+        legacy = [h for h in c["legacy"] if isinstance(h, dict)]
+        rows.append({
+            "id": c["id"], "title": c["title"], "setting": c["setting"]["name"], "mode": c["mode"],
+            "games": len(c["games"]),      # число партий — по списке членов, без чтения самих партий
+            "lore": len(c["lore"]),
+            "chronicle": len(c["chronicle"]),
+            "heroes": [str(h["name"]) for h in legacy if h.get("name")],
+            "updated_at": c.get("updated_at", ""),
+        })
+    return rows
+
+
+def delete_campaign(campaign_id: str) -> bool:
+    """Удалить файл кампании. Партии кампании отвязывает домен (app/campaign.py)."""
+    if not _safe_id(campaign_id):
+        return False
+    p = _campaigns_dir() / f"{campaign_id}.json"
+    if not p.is_file():
         return False
     p.unlink()
     return True
