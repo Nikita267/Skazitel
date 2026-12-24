@@ -359,10 +359,14 @@ const ui = {
   async toggleFinish() {
     const g = this.game;
     if (!g) return;
+    // в мультиплеере завершение — действие ведущего (оно подводит итог и вписывает партию в мир):
+    // сервер проверяет его секрет, гость получает отказ
+    if (g.mp && this._mpIsGuest()) { this.toast("Завершить партию может только ведущий", "info"); return; }
+    const creds = g.mp && this.mp ? { secret: this.mp.secret } : {};
     const finished = (g.status || "active") === "finished";
     if (!finished && g.campaign_id) return this._finishInCampaign();   // мир запоминает партию — мастер подводит итог
     try {
-      const r = await api.req("PUT", `/api/games/${g.id}/finish`, { finished: !finished });
+      const r = await api.req("PUT", `/api/games/${g.id}/finish`, { finished: !finished, ...creds });
       g.status = r.status;
       this._syncFinishBtn();
       this._achvToasts(r.achievements || []);
@@ -383,7 +387,9 @@ const ui = {
     this.setBusy(true);
     let r;
     try {
-      r = await api.req("PUT", `/api/games/${g.id}/finish`, { finished: true });
+      // в мультиплеере партию завершает ведущий — с его секретом, как в toggleFinish
+      const creds = g.mp && this.mp ? { secret: this.mp.secret } : {};
+      r = await api.req("PUT", `/api/games/${g.id}/finish`, { finished: true, ...creds });
     } catch (e) {
       this.setBusy(false);
       this._syncFinishBtn();

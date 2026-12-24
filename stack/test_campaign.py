@@ -81,15 +81,18 @@ def patched():
         raise LLMError("настоящий вызов модели в тесте")
 
     saved = (m.llm.chat_stream, m.llm.chat_json, t.decide_check, t.extract_state,
-             t.companion_action, t.generate_choices, mp_mod.decide_check, mp_mod.extract_state)
+             t.companion_action, t.generate_choices, mp_mod.decide_check, mp_mod.extract_state,
+             mp_mod.companion_action, mp_mod.ai_player_action)
     m.llm.chat_stream, m.llm.chat_json, t.decide_check, t.extract_state = stream, leak, no_check, extract
     t.companion_action, t.generate_choices = companion, choices
     mp_mod.decide_check, mp_mod.extract_state = no_check, extract
+    mp_mod.companion_action, mp_mod.ai_player_action = companion, choices   # раунд мультиплеера держит свои ссылки
     try:
         yield
     finally:
         (m.llm.chat_stream, m.llm.chat_json, t.decide_check, t.extract_state,
-         t.companion_action, t.generate_choices, mp_mod.decide_check, mp_mod.extract_state) = saved
+         t.companion_action, t.generate_choices, mp_mod.decide_check, mp_mod.extract_state,
+         mp_mod.companion_action, mp_mod.ai_player_action) = saved
 
 CID = "abcdef012345"
 OLD = {  # партия, записанная до кампании: без campaign_id
@@ -695,7 +698,12 @@ def _world_for(g: dict, lore: list | None = None, codex: list | None = None) -> 
 
 
 def _finish(tc: TestClient, g: dict, finished: bool = True):
-    return tc.put(f"/api/games/{g['id']}/finish", json={"finished": finished})
+    """Завершить партию, как это делает клиент: в мультиплеере — с секретом ведущего."""
+    cur = storage.load(g["id"]) or {}
+    body: dict = {"finished": finished}
+    if cur.get("mp"):
+        body["secret"] = next((p.get("secret") for p in cur["mp"].get("players", []) if p.get("is_host")), "")
+    return tc.put(f"/api/games/{g['id']}/finish", json=body)
 
 
 def t9_contribute(tc: TestClient) -> None:
@@ -1249,6 +1257,90 @@ def t13_heir(tc: TestClient) -> None:
     check("«Наследник»: настоящая модель не звана ни разу", LEAK["n"] == 0, str(LEAK))
 
 
+# ---------- пункт 9: мультиплеер в кампании ----------
+HOST = "host-secret"
+
+
+def _mp_party(cid: str = "", title: str = "Ночь у маяка") -> dict:
+    """Партия мультиплеера: ведущий с героем Вед, гость Лена, ИИ-игрок Яса и спутник Берта."""
+    g = _story_party(title, hero="Вед")
+    if cid:
+        g = _join_world(g, storage.load_campaign(cid))
+    else:
+        _world_for(g)
+    g = storage.load(g["id"])
+    g["companion"] = {"name": "Берта", "appearance": "старая лучница", "personality": "ворчливая"}
+    g["mp"] = {"invite_token": "abcdef012345", "round": 0, "pending": [],
+               "players": [{"player_id": "host01", "name": "Вед", "is_host": True, "secret": HOST},
+                           {"player_id": "guest1", "name": "Лена", "is_host": False, "secret": "guest-secret",
+                            "hero": _hero("Лена")},
+                           {"player_id": "ai0001", "name": "Робот", "is_host": False, "ai": True, "hero": _hero("Яса-ИИ")}]}
+    storage.save(g)
+    return g
+
+
+def t14_mp(tc: TestClient) -> None:
+    from app import campaign as camp
+    _clean()
+    past = _story_party("Прошлый рассказ", hero="Вея")
+    cid = _world_for(past)["id"]
+    c = storage.load_campaign(cid)
+    c["chronicle"] = [_entry(past["id"], "Маяк погас в ту ночь.")]
+    c["legacy"] = [_legacy(past["id"], "Вея")]
+    storage.save_campaign(c)
+    g = _mp_party(cid)
+
+    # блок мира в раундах — общий _history
+    def round_of(pid: str, action: str) -> dict:
+        cur = storage.load(g["id"])
+        cur["mp"]["pending"] = [{"player_id": pid, "action": action, "ts": len(cur["messages"])}]
+        storage.save(cur)
+        SEEN.clear()
+        return asyncio.run(mp_mod._mp_resolve_round(g["id"]))
+
+    res = round_of("host01", "иду к маяку")
+    check("раунд мультиплеера в кампании решён — без настоящей модели", res.get("ok") is True and LEAK["n"] == 0, str(res)[:200])
+    check("блок мира доходит до мастера в раунде мультиплеера — общий _history",
+          len(SEEN) == 1 and "Маяк погас в ту ночь." in SEEN[0] and "Вея" in SEEN[0] and "НАСЛЕДИЕ ПРОШЛЫХ ГЕРОЕВ" in SEEN[0], str(SEEN)[:200])
+    c = storage.load_campaign(cid)
+    c["chronicle"][0]["text"] = "Маяк зажгли вновь."
+    storage.save_campaign(c)
+    res = round_of("guest1", "ищу лодку")
+    check("летопись мира читается с диска на каждом раунде: правка между раундами — уже в следующем промпте",
+          res.get("ok") is True and len(SEEN) == 1 and "Маяк зажгли вновь." in SEEN[0] and "Маяк погас в ту ночь." not in SEEN[0], str(SEEN)[:200])
+
+    # завершение — действием ведущего
+    fin = f"/api/games/{g['id']}/finish"
+    codes = [tc.put(fin, json=body).status_code for body in
+             ({"finished": True}, {"finished": True, "secret": "guest-secret"}, {"finished": True, "secret": "чужой-секрет"})]
+    check("завершение партии мультиплеера — только ведущий: без секрета, с секретом гостя и с чужим — 403, партия в игре",
+          codes == [403, 403, 403] and storage.load(g["id"])["status"] == "active", str(codes))
+
+    async def summary(history, **kw):
+        yield "Вед и его спутники покинули гавань."
+
+    ASKS.clear()
+    with model(summary):
+        r = tc.put(fin, json={"finished": True, "secret": HOST})
+    body = r.json()
+    book = storage.load_campaign(cid)
+    hero = next((h for h in book["legacy"] if h["game_id"] == g["id"]), {})
+    check("ведущий завершает: партия завершена, мастер подвёл итог партии, мир получил вклад",
+          r.status_code == 200 and body.get("status") == "finished" and len(ASKS) == 1
+          and body.get("campaign", {}).get("summary") == "Вед и его спутники покинули гавань.", f"{r.status_code} {len(ASKS)} {str(body)[:200]}")
+    check("наследие — герой ведущего, а спутники в нём — спутник партии и герои гостей (человек и ИИ)",
+          (hero.get("name"), hero.get("companions")) == ("Вед", ["Берта", "Лена", "Яса-ИИ"])
+          and "Вед и его спутники покинули гавань." in (hero and str([e["text"] for e in book["chronicle"] if e["game_id"] == g["id"]])), str(hero)[:200])
+    other = tc.post(f"/api/campaigns/{cid}/games", json={}).json()
+    system = _system(storage.load(other["id"]))
+    check("следующий герой мира видит наследие партии мультиплеера — герой ведущего со спутниками-героями гостей",
+          "- Вед (эльф, лучник, 3 ур.) — завершил путь · спутники: Берта, Лена, Яса-ИИ" in system, system[-400:])
+    check("вернуть в игру тоже может только ведущий: гость — 403, ведущий — партия снова в игре",
+          tc.put(fin, json={"finished": False, "secret": "guest-secret"}).status_code == 403
+          and tc.put(fin, json={"finished": False, "secret": HOST}).json().get("status") == "active", "")
+    check("мультиплеер: настоящая модель не звана ни разу", LEAK["n"] == 0, str(LEAK))
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1270,6 +1362,7 @@ def main() -> int:
             t11_card(tc)
             t12_bounds(tc)
             t13_heir(tc)
+            t14_mp(tc)
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
     print(f"\nКампания: {PASS} ok, {FAIL} FAIL")
