@@ -543,6 +543,25 @@ try:
     check("уровень 5 на 1000", _level_for_xp(1000), 5)
     r = client.post(f"/api/games/{cid}/character", json={"character": hero_sheet})
     check("герой создан в партии", r.status_code == 200 and r.json().get("name"), "Лэн")
+    # мастер придумывал героя минутами, партию за это время удалили — не воскрешаем
+    # (24.12.2026 живой smoke нашёл в сейвах партию-призрак с готовым героем после удаления)
+    import app.games as games14
+    g14 = storage.new_game("Призрак", "dark_fantasy", "", "classic", "normal")
+    storage.save(g14)                      # new_game только собирает партию — на диск её кладёт save
+    gid14 = g14["id"]
+    real_gen14 = games14.generate_character
+
+    async def slow_gen14(answers, setting):
+        storage.delete(gid14)              # пользователь удалил партию, пока модель думала
+        return dict(hero_sheet)
+
+    games14.generate_character = slow_gen14
+    try:
+        r = client.post(f"/api/games/{gid14}/character", json={"answers": "бывалый моряк"})
+    finally:
+        games14.generate_character = real_gen14
+    check("партию удалили, пока мастер придумывал героя: 404 и без воскрешения",
+          (r.status_code, storage.load(gid14)) == (404, None), f"{r.status_code} {str(storage.load(gid14))[:160]}")
     g = storage.load(cid)
     g["character"]["stat_points"] = 2
     storage.save(g)
