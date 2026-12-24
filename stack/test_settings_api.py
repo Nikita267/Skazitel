@@ -2347,6 +2347,17 @@ try:
     _tw = _all_wf.get("tests.yml", "")
     check("workflow: тесты на каждый пуш в main и каждый pull request",
           "branches: [main]" in _tw and "pull_request:" in _tw and "run_tests.py" in _tw, "")
+    # CI на Node 24 (24.12.2026): действия на Node 20 GitHub исполняет на 24 принудительно
+    # и предупреждает на каждом прогоне — годятся только мажоры с исполнением на Node 24;
+    # новое действие сюда придётся вписать осознанно, узнав его среду исполнения
+    _node24_min = {"actions/checkout": 5, "actions/setup-node": 5, "actions/setup-python": 6,
+                   "actions/upload-artifact": 6, "softprops/action-gh-release": 3}
+    _uses = [(m.group(1), int(m.group(2))) for t in _all_wf.values()
+             for m in re.finditer(r"uses:\s*([\w.-]+/[\w.-]+)@v(\d+)\b", t)]
+    _node = re.findall(r'node-version:\s*"?(.+?)"?\s*$', "\n".join(_all_wf.values()), re.M)
+    check("workflow: все действия — мажоры на Node 24, шаги — на Node 24",
+          bool(_uses) and all(a in _node24_min and v >= _node24_min[a] for a, v in _uses)
+          and bool(_node) and set(_node) == {"24"}, f"{_uses} node-version={_node}")
 
     print(f"\nИтог: ok={passed} FAIL={failed}")
 finally:
