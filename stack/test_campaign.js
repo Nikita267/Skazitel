@@ -8,7 +8,7 @@ const path = require("path");
 const vm = require("vm");
 
 const root = path.join(__dirname, "..");
-const V = 74;   // текущий кэш-бастер статики (index.html)
+const V = 75;   // текущий кэш-бастер статики (index.html)
 const src = fs.readFileSync(path.join(root, "app", "static", "app.js"), "utf8");
 const campSrc = fs.readFileSync(path.join(root, "app", "static", "campaign.js"), "utf8");
 const html = fs.readFileSync(path.join(root, "app", "static", "index.html"), "utf8");
@@ -119,7 +119,7 @@ const CONTRIBUTION = { id: "c1", title: "Тихая гавань", lore_added: 1
     html.indexOf('id="master-pick"') < html.indexOf('id="campaign-on"') && /<h3 class="section-title">Кампания<\/h3>/.test(html), null);
   check("в меню партии, в группе «Мир», есть кнопка «Начать кампанию»",
     /<button id="btn-campaign" data-onclick="campaignStart"><span data-ic="book"><\/span>Начать кампанию<\/button>/.test(html), null);
-  check("кэш-бастер статики поднят во всех четырёх местах", !/\?v=(69|70|71|72|73)\b/.test(html) && (html.match(new RegExp(`\\?v=${V}\\b`, "g")) || []).length === 4, null);
+  check("кэш-бастер статики поднят во всех четырёх местах", !/\?v=(69|7[0-4])\b/.test(html) && (html.match(new RegExp(`\\?v=${V}\\b`, "g")) || []).length === 4, null);
 
   // ---------- мастер: флажок уходит в запрос ----------
   reset();
@@ -737,6 +737,32 @@ const CONTRIBUTION = { id: "c1", title: "Тихая гавань", lore_added: 1
   await ui.toggleFinish();
   check("вторая завершённая партия мира: «Наследник» приходит тем же путём, что и остальные вехи, — уведомление в очереди",
     achv.length === 2 && achv[0].length === 2 && achv[0][1]?.id === "heir" && achv[0][1]?.title === "Наследник", achv);
+
+  // ---------- пункт 9: мультиплеер в кампании ----------
+  const hostParty = () => ({ ...solo({ campaign_id: "c1" }), mp: { round: 0, players: [{ player_id: "p1", name: "Вед", is_host: true }] } });
+  reset(); ui.game = hostParty(); ui.mp = { player_id: "p1", secret: "host-secret" };
+  answer = (method, url, body) => ({ status: "finished", achievements: [], campaign: CONTRIBUTION });
+  await ui.toggleFinish();
+  check("мультиплеер, ведущий: завершение партии кампании уходит с его секретом",
+    calls[0][1] === "/api/games/game11111111/finish" && calls[0][2].finished === true
+    && calls[0][2].secret === "host-secret" && ui.game.status === "finished", calls);
+  reset(); ui.game = { ...hostParty(), status: "finished" }; ui.mp = { player_id: "p1", secret: "host-secret" };
+  answer = () => ({ status: "active", achievements: [] });
+  await ui.toggleFinish();
+  check("мультиплеер, ведущий: возврат в игру — тоже с секретом", calls.length === 1 && calls[0][2].finished === false && calls[0][2].secret === "host-secret", calls);
+  reset(); ui.game = hostParty(); ui.mp = { player_id: "p2", secret: "guest-secret" };
+  ui.game.mp.players.push({ player_id: "p2", name: "Лена", is_host: false });
+  await ui.toggleFinish();
+  check("мультиплеер, гость: завершить партию не может — объяснение, без запроса и диалога",
+    calls.length === 0 && dialogShown === null && toasts.length === 1 && /только ведущий/.test(toasts[0][0]) && toasts[0][1] === "info", [calls, toasts]);
+  reset(); ui.game = { ...solo({ campaign_id: "c1" }), status: "finished", mp: { round: 0, players: [{ player_id: "p2", name: "Лена", is_host: false }] } };
+  ui.mp = { player_id: "p2", secret: "guest-secret" };
+  await ui.toggleFinish();
+  check("мультиплеер, гость: и вернуть партию в игру не может", calls.length === 0 && /только ведущий/.test(toasts[0][0]), [calls, toasts]);
+  reset(); ui.game = solo({ campaign_id: "c1" });
+  answer = (method, url, body) => ({ status: "finished", achievements: [], campaign: CONTRIBUTION });
+  await ui.toggleFinish();
+  check("одиночная партия: секрет не шлётся — тело запроса как прежде", calls[0][1] === "/api/games/game11111111/finish" && calls[0][2].finished === true && !("secret" in calls[0][2]), calls);
 
   await tick();
 

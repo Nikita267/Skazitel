@@ -102,6 +102,7 @@ class FavoriteReq(BaseModel):
 
 class FinishReq(BaseModel):
     finished: bool = False
+    secret: str = ""              # в мультиплеере — секрет ведущего: завершить партию может только он
 
 
 class LootReq(BaseModel):
@@ -1180,11 +1181,17 @@ async def put_finish(game_id: str, req: FinishReq) -> dict[str, Any]:
     """Пометить партию завершённой (или вернуть в игру) — как в StoryForge.
 
     Партия кампании при завершении оставляет миру вклад — знания, кодекс, итог и
-    наследие героя (app/campaign.py); ответ называет его размер.
+    наследие героя (app/campaign.py); ответ называет его размер. В мультиплеере
+    завершение — действие ведущего: оно подводит итог и вписывает партию в мир.
     """
     game = storage.load(game_id)
     if not game:
         raise HTTPException(404, "партия не найдена")
+    if isinstance(game.get("mp"), dict):
+        from .mp import _mp_player
+        host = _mp_player(game["mp"], req.secret)
+        if not host or not host.get("is_host"):
+            raise HTTPException(403, "завершить партию может только ведущий")
     game["status"] = "finished" if req.finished else "active"
     storage.save(game)
     fresh = await _check_achievements() if req.finished else []
