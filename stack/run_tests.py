@@ -93,6 +93,8 @@ COMMANDS = [
     ("журнал запросов", [sys.executable, "stack/test_llm_log.py"]),
     ("цепочка художника", [sys.executable, "stack/test_images_chain.py"]),
     ("очередь картинок", [sys.executable, "stack/test_image_queue.py"]),
+    ("описание-якорь внешности", [sys.executable, "stack/test_image_anchor.py"]),
+    ("описание-якорь на клиенте", ["node", "stack/test_image_anchor.js"]),
     ("эндпоинты настроек", [sys.executable, "stack/test_settings_api.py"]),
     ("возможности движка на клиенте", ["node", "stack/test_engine_caps.js"]),
     ("редактор промптов", [sys.executable, "stack/test_prompts.py"]),

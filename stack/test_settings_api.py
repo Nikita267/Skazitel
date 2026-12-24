@@ -161,7 +161,7 @@ import app.turn as turn_mod   # noqa: E402 — патчи конвейера х�
 import app.settings as settings_mod   # noqa: E402 — патч сохранения конфига
 import app.mp as mp_mod   # noqa: E402 — раунды решаются здесь
 import app.storage as storage  # noqa: E402
-from app import images  # noqa: E402
+from app import anchors as anchors_mod, images  # noqa: E402
 from app.llm import llm, provider_chain  # noqa: E402
 
 # config.json на диске не трогаем: пишем во временную папку
@@ -507,21 +507,23 @@ try:
         gP["lore"] = [{"title": "Фугаку", "keywords": ["фугаку"], "content": "существо", "enabled": True}]
         storage.save(gP)
 
-        async def slow_translate(text):
+        async def slow_anchor(who):
+            # портрет НПС начинается с описания-якоря (мастер сочиняет его дольше всех):
+            # параллельный ход случается, пока мастер думает
             fresh = storage.load(gid)
-            mutate_during_gen(fresh)      # параллельный ход пока портрет рисуется
+            mutate_during_gen(fresh)
             storage.save(fresh)
             return "en"
 
         async def fake_gen(g, p, mode="scene", **queue_kw):   # kind/label — очередь портрета НПС
             return {"file": "npc_000000_x.png", "prompt": p, "mode": mode, "origin": "local", "ts": ""}
 
-        saved_tr, saved_gen = turn_mod.translate_scene, images.generate
-        turn_mod.translate_scene, images.generate = slow_translate, fake_gen
+        saved_anchor, saved_gen = anchors_mod.generate_anchor, images.generate
+        anchors_mod.generate_anchor, images.generate = slow_anchor, fake_gen
         try:
             _aio.run(turn_mod._npc_portrait(gid, "Фугаку"))
         finally:
-            turn_mod.translate_scene, images.generate = saved_tr, saved_gen
+            anchors_mod.generate_anchor, images.generate = saved_anchor, saved_gen
         after = storage.load(gid) or {}
         return expect(after)
 
