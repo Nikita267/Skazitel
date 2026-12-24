@@ -154,6 +154,55 @@ def t_import(tc: TestClient, data: bytes) -> None:
           r2.status_code == 200 and r2.json()["id"] not in (new["id"], src["id"]) and len(storage.list_games()) == 4)
 
 
+PORTRAITS = ("card_abcdef12.png", "card_00000001.png", "npc_00000002.png")   # НПС из карточки, спутник, портрет НПС
+
+
+def t_portraits(tc: TestClient) -> None:
+    """Портреты живут не в галерее, а в записях знаний и у спутника (карточки SillyTavern,
+    фоновые портреты НПС): архив обязан уносить их вместе с партией."""
+    lore = [{"title": "Лариса", "content": "Травница", "keywords": ["лариса"], "enabled": True, "portrait": PORTRAITS[0]},
+            {"title": "Бор", "content": "Кузнец", "keywords": ["бор"], "enabled": True, "portrait": PORTRAITS[2]},
+            {"title": "Призрак", "content": "Файл пропал с диска", "keywords": ["призрак"], "enabled": True,
+             "portrait": "card_deadbeef.png"}]
+    g = _game(lore=lore, companion={"name": "Бор", "appearance": "кузнец", "personality": "молчалив", "anchor": "",
+                                   "portrait": PORTRAITS[1]})
+    d = TMP / g["id"] / "images"
+    for f in PORTRAITS:
+        (d / f).write_bytes(PNG + f.encode())
+    r = _export(tc, g["id"])
+    z = zipfile.ZipFile(io.BytesIO(r.content))
+    names = set(z.namelist())
+    check("экспорт: портреты записей знаний и спутника (в том числе из карточек) уходят в архив",
+          {f"images/{f}" for f in PORTRAITS} <= names and all(z.read(f"images/{f}") == PNG + f.encode() for f in PORTRAITS),
+          str(sorted(names)))
+    man = json.loads(z.read("manifest.json"))
+    check("экспорт: манифест считает 5 картинок и одну пропавшую (запись со сгинувшим портретом)",
+          (man["images"], man["missing"]) == (5, 1), str(man))
+    data = r.content
+    r = _import(tc, data)
+    new = r.json() if r.status_code == 200 else {}
+    loaded = storage.load(new["id"]) if new else None
+    check("импорт: портреты на месте — файлы на диске, ссылки в записях и у спутника целы",
+          loaded is not None and new["imported"] == {"images": 5, "missing": 1}
+          and all((TMP / new["id"] / "images" / f).read_bytes() == PNG + f.encode() for f in PORTRAITS)
+          and [e.get("portrait") for e in loaded["lore"]] == [PORTRAITS[0], PORTRAITS[2], None]
+          and loaded["companion"]["portrait"] == PORTRAITS[1],
+          str([e.get("portrait") for e in (loaded or {}).get("lore", [])]) + f" | {new.get('imported')}")
+    # архив без портретов (собран вручную или программой, которая их не знала): битых ссылок не оставляем
+    raw = json.loads(zipfile.ZipFile(io.BytesIO(data)).read("game.json"))
+    files = {f"images/{f}": PNG + f.encode() for f in FILES}
+    r = _import(tc, _zip(files, game=raw, manifest=_manifest()))
+    new = r.json() if r.status_code == 200 else {}
+    loaded = storage.load(new["id"]) if new else {}
+    check("импорт архива без портретов: ссылки снимаются, пропажи названы",
+          bool(loaded) and all(not e.get("portrait") for e in loaded["lore"]) and not loaded["companion"].get("portrait")
+          and new["imported"] == {"images": 2, "missing": 4}, str(new.get("imported")))   # три записи знаний и спутник
+    # честные имена: чужое имя портрета в записи не читает файл с диска
+    bad = _game(lore=[{"title": "X", "content": "", "keywords": [], "enabled": True, "portrait": "../../config.json"}])
+    check("запись знаний с нечестным именем портрета не тянет файл с диска",
+          archive._image_files(bad) == list(FILES), str(archive._image_files(bad)))
+
+
 def t_import_edges(tc: TestClient) -> None:
     g = _game()
     clean = lambda d: {k: v for k, v in d.items() if k not in ("id", "updated_at")}
@@ -251,6 +300,7 @@ def main() -> int:
     try:
         data = t_export(tc)
         t_import(tc, data)
+        t_portraits(tc)
         t_import_edges(tc)
         t_import_rejects(tc)
     finally:
