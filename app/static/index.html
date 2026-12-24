@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<link rel="stylesheet" href="/style.css?v=67">
+<link rel="stylesheet" href="/style.css?v=68">
 </head>
 <body>
 
@@ -51,8 +51,9 @@
       <input id="join-name" maxlength="30" placeholder="Имя, под которым вас узнают игроки"></label>
     <div class="btn-row">
       <button id="btn-join" class="primary" data-onclick="doJoin"><span data-ic="userPlus"></span>Занять место</button>
+      <button id="btn-watch" data-onclick="doJoin" data-arg="watch"><span data-ic="eye"></span>Войти наблюдателем</button>
     </div>
-    <div class="notehint">дальше — создание героя, как у ведущего; ходите раундами вместе</div>
+    <div class="notehint">дальше — создание героя, как у ведущего; ходите раундами вместе · наблюдатель читает рассказ без героя и без действий</div>
   </div>
 </section>
 
@@ -212,6 +213,7 @@
           <button id="btn-mp-invite" class="mini" data-onclick="showInviteLink"><span data-ic="link"></span>Ссылка-приглашение</button>
           <button id="btn-mp-ai" class="mini" data-onclick="addAiPlayer"><span data-ic="userPlus"></span>ИИ-сопартиец</button>
           <button id="btn-mp-start" data-onclick="mpStart"><span data-ic="play"></span>Начать раунд</button>
+          <button id="btn-mp-notify" class="mini" data-onclick="mpNotifyAsk"><span data-ic="bell"></span>Уведомлять о моём ходе</button>
           <button id="btn-mp-leave" data-onclick="mpLeave"><span data-ic="back"></span>Покинуть партию</button>
         </div>
       </section>
@@ -709,7 +711,7 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="/icons.js?v=67"></script>
-<script src="/app.js?v=67"></script>
+<script src="/icons.js?v=68"></script>
+<script src="/app.js?v=68"></script>
 </body>
 </html>

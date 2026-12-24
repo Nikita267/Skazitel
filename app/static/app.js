@@ -133,7 +133,7 @@ const ui = {
   _imgqTimer: null,
   _imgqGen: 0,
   pendingGameId: null,
-  mp: null,              // мои креды в мультиплеере {player_id, secret, name}
+  mp: null,              // мои креды в мультиплеере {player_id, secret, name, spectator?}
   pendingMp: null,       // {game_id, secret} — гость создаёт героя
   _joinToken: "",
   _joinInfo: null,
@@ -144,6 +144,10 @@ const ui = {
   _mpText: "",
   _mpRoster: null,
   _mpNarrating: false,
+  _mpLive: false,        // мастер ведёт раунд: с первой фазы до развязки — ходов не ждём
+  _mpTurnOn: false,      // сейчас наш ход (раунд разомкнут, действие ещё не подано)
+  _mpBaseTitle: "",      // заголовок вкладки без пометки «ваш ход»
+  _mpPinged: "",         // «id партии:раунд», в котором уведомление о ходе уже приходило
   autoImage: LS.get("sf_autoimg", "0") === "1",
   tts: LS.get("sf_tts", "0") === "1",
   autoScroll: LS.get("sf_autoscroll", "1") !== "0",
@@ -386,28 +390,41 @@ const ui = {
       box.innerHTML = "";
       $("#join-sub").textContent = "Приглашение недействительно или устарело.";
       $("#btn-join").disabled = true;
+      $("#btn-watch").disabled = true;
       return;
     }
-    $("#join-sub").textContent = "Вас позвали в партию — займите место и создайте героя";
-    const meta = MODE_META[this._joinInfo.mode] || MODE_META.classic;
-    box.innerHTML = `<div class="jt">${this.esc(this._joinInfo.title)}</div>
-      <div class="jm">${ic(meta.icon, 14)} ${this.esc(this._joinInfo.setting)} <span class="badge">${meta.name}</span></div>
-      <div class="jm">${ic("users", 14)} игроков: ${this._joinInfo.players} из ${this._joinInfo.max_players}</div>`;
-    $("#btn-join").disabled = false;
+    const info = this._joinInfo;
+    const full = info.players >= info.max_players;
+    $("#join-sub").textContent = full
+      ? "Игровых мест не осталось — можно войти наблюдателем и читать рассказ"
+      : "Вас позвали в партию — займите место и создайте героя";
+    const meta = MODE_META[info.mode] || MODE_META.classic;
+    box.innerHTML = `<div class="jt">${this.esc(info.title)}</div>
+      <div class="jm">${ic(meta.icon, 14)} ${this.esc(info.setting)} <span class="badge">${meta.name}</span></div>
+      <div class="jm">${ic("users", 14)} игроков: ${info.players} из ${info.max_players}</div>
+      ${info.spectators ? `<div class="jm">${ic("eye", 14)} наблюдателей: ${info.spectators}</div>` : ""}`;
+    $("#btn-join").disabled = full;
+    $("#btn-watch").disabled = false;
   },
 
-  async doJoin() {
+  async doJoin(watch) {
     if (!this._joinToken || !this._joinInfo || this.busy) return;
     this.setBusy(true);
     try {
       const r = await api.req("POST", `/api/mp/join/${this._joinToken}`,
-        { name: $("#join-name").value.trim() });
+        { name: $("#join-name").value.trim(), spectator: !!watch });
       LS.set(`sf_mp_${r.game_id}`, JSON.stringify(r.player));
       this.mp = r.player;
-      this.pendingMp = { game_id: r.game_id, secret: r.player.secret };
-      const game = await api.req("GET", `/api/games/${r.game_id}`);
       LS.set("sf_last_game", r.game_id);
-      this.openCharScreen(game, true);
+      if (watch) {
+        // наблюдатель входит без героя — сразу в партию
+        this.pendingMp = null;
+        await this.openGame(r.game_id);
+      } else {
+        this.pendingMp = { game_id: r.game_id, secret: r.player.secret };
+        const game = await api.req("GET", `/api/games/${r.game_id}`);
+        this.openCharScreen(game, true);
+      }
     } catch (e) { this.toast(e.message, "err"); }
     this.setBusy(false);
   },
@@ -428,7 +445,7 @@ const ui = {
   },
 
   _showInvite(urls) {
-    const text = `Отправьте друзьям ссылку:\n\n${urls[0]}\n\nЕсли друг за этим же компьютером:\n\n${urls[1]}\n\nДруг открывает ссылку в браузере, занимает место и создаёт героя. Ходите раундами: каждый пишет действие, мастер рассказывает одну сцену на всех. Чтобы друзья из сети видели сервер, запустите его через start_game_lan.bat.`;
+    const text = `Отправьте друзьям ссылку:\n\n${urls[0]}\n\nЕсли друг за этим же компьютером:\n\n${urls[1]}\n\nДруг открывает ссылку в браузере, занимает место и создаёт героя — или входит наблюдателем, чтобы просто читать рассказ. Ходите раундами: каждый пишет действие, мастер рассказывает одну сцену на всех. Чтобы друзья из сети видели сервер, запустите его через start_game_lan.bat.`;
     this.dialog({ title: "Приглашение в партию", text, ok: "Понятно" });
   },
 
@@ -473,6 +490,7 @@ const ui = {
       sec.hidden = true;
       $("#btn-invite").hidden = false;
       $("#mp-wait").hidden = true;
+      $("#action").disabled = false;
       $("#btn-finish").hidden = false;
       $("#btn-regen").hidden = false;
       $("#btn-cont").hidden = false;
@@ -483,10 +501,17 @@ const ui = {
     $("#btn-invite").hidden = true;
     sec.hidden = false;
     const isHost = this._mpSelf()?.is_host || !this.mp;
+    const watching = !!this.mp?.spectator;
     $("#btn-mp-start").hidden = !isHost;
     $("#btn-mp-leave").hidden = isHost;
     $("#btn-mp-invite").hidden = !isHost;
     $("#btn-mp-ai").hidden = !isHost;
+    // сигнал «ваш ход» — только тем, кто ходит
+    $("#btn-mp-notify").hidden = !this.mp || watching;
+    this._mpNotifyLabel();
+    // наблюдатель не ходит: поле ввода закрыто
+    $("#action").disabled = watching;
+    if (watching) $("#action").placeholder = "Вы наблюдаете — действия пишут игроки";
     $("#btn-finish").hidden = !isHost;
     $("#btn-regen").hidden = true;
     $("#btn-cont").hidden = true;
@@ -501,7 +526,7 @@ const ui = {
     const mp = this.game.mp || {};
     const pendingIds = new Set((mp.pending || []).map((a) => a.player_id));
     return (mp.players || []).map((p) => ({
-      player_id: p.player_id, name: p.name || "", is_host: !!p.is_host, ai: !!p.ai,
+      player_id: p.player_id, name: p.name || "", is_host: !!p.is_host, ai: !!p.ai, spectator: !!p.spectator,
       hero: (p.hero || (p.is_host ? this.game.character : null) || {}).name || "",
       ready: pendingIds.has(p.player_id), connected: null,
     }));
@@ -520,11 +545,13 @@ const ui = {
       row.className = "mprow";
       if (p.player_id === meId) row.classList.add("me");
       if (p.connected !== null) row.classList.toggle("on", !!p.connected);
+      const tag = p.spectator ? ` <span class="ai-badge watch">${ic("eye", 10)} наблюдатель</span>`
+        : p.ai ? ` <span class="ai-badge">${ic("gear", 10)} ИИ</span>` : "";
       row.innerHTML = `<span class="mpdot"></span>
-        <span class="mpmain"><b>${this.esc(p.name)}${p.is_host ? ` ${ic("crown", 11)}` : ""}${p.ai ? ` <span class="ai-badge">${ic("gear", 10)} ИИ</span>` : ""}</b>
-          <span class="mpsub">${p.hero ? this.esc(p.hero) : "герой не создан"}</span></span>
+        <span class="mpmain"><b>${this.esc(p.name)}${p.is_host ? ` ${ic("crown", 11)}` : ""}${tag}</b>
+          <span class="mpsub">${p.spectator ? "смотрит рассказ" : p.hero ? this.esc(p.hero) : "герой не создан"}</span></span>
         ${p.ai && iAmHost ? `<button type="button" class="qbtn" title="Убрать ИИ-игрока" aria-label="Убрать ИИ-игрока" data-onclick="removeAiPlayer" data-arg="${p.player_id}">${ic("trash", 12)}</button>` : ""}
-        <span class="mpready">${p.ready ? ic("check", 13) : ic("clock", 13)}</span>`;
+        <span class="mpready">${p.spectator ? "" : p.ready ? ic("check", 13) : ic("clock", 13)}</span>`;
       box.appendChild(row);
     }
     const r = (this.game.mp.round) || 0;
@@ -541,14 +568,80 @@ const ui = {
       return;
     }
     const roster = this._mpRoster || this._rosterFromGame();
-    const waiting = roster.filter((p) => p.hero && !p.ready && !p.ai).map((p) => p.name);
-    const iAmReady = roster.find((p) => p.player_id === this.mp.player_id)?.ready;
+    const mine = roster.find((p) => p.player_id === this.mp.player_id);
+    const waiting = roster.filter((p) => p.hero && !p.ready && !p.ai && !p.spectator && p.player_id !== this.mp.player_id)
+      .map((p) => p.name);
     let text;
-    if (this._mpNarrating) text = "мастер рассказывает сцену…";
-    else if (iAmReady) text = waiting.length ? `вы готовы — ждём: ${waiting.join(", ")}` : "раунд готов, рассказ вот-вот начнётся";
-    else text = waiting.length ? `ещё готовятся: ${waiting.join(", ")}` : "напишите ваше действие на этот раунд";
+    if (this._mpLive) text = this._mpNarrating ? "мастер рассказывает сцену…" : "мастер ведёт раунд…";
+    else if (this.mp.spectator) text = waiting.length ? `вы наблюдатель — ещё готовятся: ${waiting.join(", ")}` : "вы наблюдатель — игроки пишут действия";
+    else if (mine && mine.ready) text = waiting.length ? `вы готовы — ждём: ${waiting.join(", ")}` : "раунд готов, рассказ вот-вот начнётся";
+    else text = waiting.length ? `ваш ход — ещё готовятся: ${waiting.join(", ")}` : "ваш ход: напишите ваше действие на этот раунд";
     el.textContent = text;
+    el.classList.toggle("turn", this._mpMyTurn());
     el.hidden = false;
+    this._mpSyncTurn();
+  },
+
+  _mpMyTurn() {
+    // наш ход: раунд разомкнут, у нас есть герой и действие на этот раунд ещё не подано
+    if (!this.game?.mp || !this.mp?.player_id || this.mp.spectator || this._mpLive) return false;
+    const me = (this._mpRoster || this._rosterFromGame()).find((p) => p.player_id === this.mp.player_id);
+    return !!(me && me.hero && !me.ready);
+  },
+
+  _mpSyncTurn() {
+    // «наш ход» сведён сюда, в одно место; пометка в заголовке и уведомление — только пока
+    // вкладка в фоне (кто на неё смотрит, видит строку состояния)
+    const on = this._mpMyTurn();
+    this._mpTurnOn = on;
+    this._mpTitle();
+    if (on && document.hidden) this._mpTurnPing();
+  },
+
+  _mpTitle() {
+    if (!this._mpBaseTitle) this._mpBaseTitle = document.title;
+    document.title = this._mpTurnOn && document.hidden ? `(!) Ваш ход — ${this._mpBaseTitle}` : this._mpBaseTitle;
+  },
+
+  _mpTurnPing() {
+    // одно уведомление на раунд; без разрешения браузера остаётся заголовок вкладки
+    const key = `${this.game.id}:${this.game.mp.round || 0}`;
+    if (this._mpPinged === key) return;
+    this._mpPinged = key;
+    try {
+      if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+        new Notification("Ваш ход", { body: `«${this.game.title}»: партия ждёт вашего действия`, tag: `sf-mp-${this.game.id}` });
+      }
+    } catch (e) { /* уведомление не получилось — заголовок вкладки всё равно подскажет */ }
+  },
+
+  mpVisibility() {
+    // ушли со вкладки или вернулись: пометка «ваш ход» и уведомление — только тем, кто не смотрит на вкладку
+    this._mpSyncTurn();
+  },
+
+  async mpNotifyAsk() {
+    if (typeof Notification === "undefined") {
+      this.toast("Этот браузер не показывает уведомления — о ходе предупредит заголовок вкладки", "info");
+      return;
+    }
+    let perm = Notification.permission;
+    if (perm === "default") perm = await Notification.requestPermission();
+    this._mpNotifyLabel();
+    this.toast(perm === "granted"
+      ? "Уведомим, когда придёт ваш ход, а вкладка в фоне"
+      : "Уведомления запрещены — включите их в настройках сайта; заголовок вкладки всё равно подскажет «(!) Ваш ход»",
+      perm === "granted" ? "ok" : "info");
+  },
+
+  _mpNotifyLabel() {
+    const perm = typeof Notification === "undefined" ? "none" : Notification.permission;
+    const label = perm === "granted" ? "Уведомления включены" : perm === "denied" ? "Уведомления запрещены" : "Уведомлять о моём ходе";
+    const btn = $("#btn-mp-notify");
+    btn.innerHTML = `${ic(perm === "granted" ? "check" : "bell")} ${label}`;
+    btn.title = perm === "denied"
+      ? "Браузер запретил уведомления для этого сайта — включите их в его настройках"
+      : "Когда придёт ваш ход, а вкладка в фоне, придёт уведомление системы";
   },
 
   async _mpConnect() {
@@ -605,17 +698,28 @@ const ui = {
     this._mpBody = null;
     this._mpText = "";
     this._mpNarrating = false;
+    this._mpLive = false;
+    this._mpTurnOn = false;
+    this._mpTitle();
   },
 
   _mpEvent(event, p) {
     const chat = $("#chat");
     if (event === "hello" || event === "roster") {
+      if (event === "hello") {
+        // рассказ могли проспать (обрыв связи): по серверу он уже закончен — догоняем партию
+        const missed = (this._mpLive || this._mpNarrating) && !p.narrating;
+        this._mpLive = this._mpNarrating = !!p.narrating;
+        if (missed) { this._mpLive = this._mpNarrating = false; this._mpFinish(); }
+      }
       if (p.roster) { this._mpRoster = p.roster; this._mpRenderRoster(); }
       if (p.round !== undefined && p.round) $("#mp-round").textContent = `· раунд ${p.round}`;
       this._mpWait();
     } else if (event === "phase") {
       const opts = PHASE_FLAVOR[p.phase] || [];
       const line = opts.length ? opts[Math.floor(Math.random() * opts.length)] : "мастер ведёт рассказ";
+      // раунд решается с первой фазы (память, судья, ИИ, рассказ): ходов не ждём
+      this._mpLive = true;
       if (p.phase === "narrate") {
         this._mpNarrating = true;
       }
@@ -671,12 +775,14 @@ const ui = {
       this._achvQueue.push(p);
     } else if (event === "done") {
       this._mpNarrating = false;
+      this._mpLive = false;
       this._mpFinish();
     } else if (event === "error") {
       this.toast(p.detail, "err");
       // рассказ сорвался: уводим «мастер рассказывает…», возвращаем ввод
       if (this._mpBody) this._mpBody.innerHTML = `<span class="muted">ответ не получен — попробуйте ещё раз</span>`;
       this._mpNarrating = false;
+      this._mpLive = false;
       this._mpBody = null;
       this._mpText = "";
       this._mpWait();
@@ -713,7 +819,7 @@ const ui = {
   },
 
   async mpSubmitAction(text) {
-    if (!this.mp || this.busy) return;
+    if (!this.mp || this.mp.spectator || this.busy) return;
     const box = $("#action");
     const action = (text !== undefined ? text : box.value).trim();
     if (!action) { box.focus(); return; }
@@ -763,7 +869,8 @@ const ui = {
   async mpLeave() {
     if (!this.mp || !this.game) return;
     const ok = await this.dialog({ title: "Покинуть партию?", ok: "Покинуть", danger: true,
-      text: "Ваш герой и сид исчезнут из состава; история партии останется." });
+      text: this.mp.spectator ? "Вы выйдете из зрительного зала; история партии останется."
+        : "Ваш герой и сид исчезнут из состава; история партии останется." });
     if (!ok) return;
     try { await api.req("POST", `/api/games/${this.game.id}/mp/leave`, { secret: this.mp.secret }); }
     catch (e) { /* уже нет нас там */ }
@@ -1607,10 +1714,10 @@ const ui = {
       this.openCharScreen(game);
       return;
     }
-    // гость без героя возвращается к его созданию (например, после F5)
+    // гость без героя возвращается к его созданию (например, после F5); наблюдатель входит без героя
     if (game.mp && this.mp) {
       const self = (game.mp.players || []).find((p) => p.player_id === this.mp.player_id);
-      if (self && !self.is_host && !self.hero) {
+      if (self && !self.is_host && !self.hero && !self.spectator) {
         this.pendingMp = { game_id: id, secret: this.mp.secret };
         this.openCharScreen(game, true);
         return;
@@ -2521,6 +2628,7 @@ const ui = {
   // ================= ход =================
   async sendAction(text) {
     if (this.busy) return;
+    if (this.mp?.spectator) { this.toast("Наблюдатели не ходят — только смотрят рассказ", "info"); return; }
     const box = $("#action");
     const action = (text !== undefined ? text : box.value).trim();
     if (!action) { box.focus(); return; }
@@ -4596,6 +4704,9 @@ noteBox.addEventListener("keydown", (e) => {
   if (e.key === "Escape") { e.preventDefault(); commitNote(); $("#note-edit").hidden = true; $("#action").focus(); }
 });
 noteBox.addEventListener("blur", () => { if (ui.game && noteBox.value.trim() !== (ui.game.authors_note || "").trim()) commitNote(); });
+
+// пометка «ваш ход» в мультиплеере живёт, пока вкладка в фоне: ушёл — поставить и предупредить, вернулся — снять
+document.addEventListener("visibilitychange", () => ui.mpVisibility());
 
 // показать/скрыть API-ключ
 $("#btn-key-eye").addEventListener("click", () => {

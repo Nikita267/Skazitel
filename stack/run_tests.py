@@ -113,6 +113,8 @@ COMMANDS = [
     ("кодекс мира", [sys.executable, "stack/test_codex.py"]),
     ("стоп-темы", [sys.executable, "stack/test_taboos.py"]),
     ("ИИ-игроки", [sys.executable, "stack/test_ai_players.py"]),
+    ("наблюдатели и «ваш ход»", [sys.executable, "stack/test_mp_watch.py"]),
+    ("наблюдатели и «ваш ход» на клиенте", ["node", "stack/test_mp_watch.js"]),
     ("снаряжение", [sys.executable, "stack/test_equipment.py"]),
     ("находки с подтверждением", [sys.executable, "stack/test_loot_pending.py"]),
     ("человек-мастер", [sys.executable, "stack/test_master_mode.py"]),

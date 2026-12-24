@@ -38,6 +38,7 @@ router = APIRouter()
 # приглашения; играть имеет смысл только в доверенной сети или личном туннеле.
 
 MP_MAX_PLAYERS = 5          # ведущий + 4 гостя
+MP_MAX_SPECTATORS = 10      # наблюдатели без героя: мест у стола не занимают, только смотрят
 _MP_SUBS: dict[str, dict] = {}    # game_id -> {asyncio.Queue: player_id} (SSE-подписки)
 _MP_LOCKS: dict[str, asyncio.Lock] = {}
 _MP_RUNNING: set[str] = set()     # game_id, на которых прямо сейчас идёт рассказ
@@ -56,15 +57,20 @@ def _mp_player(mp: dict[str, Any], secret: str) -> dict[str, Any] | None:
     return next((p for p in mp.get("players", []) if p.get("secret") == secret), None)
 
 
+def _mp_seated(mp: dict[str, Any]) -> int:
+    """Занявшие игровое место: игроки и ИИ, без наблюдателей."""
+    return sum(1 for p in mp.get("players", []) if not p.get("spectator"))
+
+
 def _mp_active_players(game: dict[str, Any]) -> list[dict[str, Any]]:
     """Участники-люди, чьи действия ждём в раунде: все, у кого есть герой.
 
     ИИ-игроки (ai: true) не ждутся — их действия мастер-цикл генерирует сам
-    в момент решения раунда.
+    в момент решения раунда. Наблюдатели (spectator) не ходят вовсе.
     """
     out = []
     for p in (game.get("mp") or {}).get("players", []):
-        if p.get("ai"):
+        if p.get("ai") or p.get("spectator"):
             continue
         if p.get("is_host"):
             if game.get("character"):
@@ -96,6 +102,7 @@ def _mp_roster_public(game: dict[str, Any]) -> list[dict[str, Any]]:
             "name": p.get("name", ""),
             "is_host": bool(p.get("is_host")),
             "ai": bool(p.get("ai")),
+            "spectator": bool(p.get("spectator")),
             "hero": hero.get("name", ""),
             # ИИ готов всегда: его действие мастер-цикл генерит сам при решении раунда
             "ready": bool(p.get("ai")) or p["player_id"] in pending_ids,
@@ -104,9 +111,16 @@ def _mp_roster_public(game: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
-def _mp_creds(player: dict[str, Any]) -> dict[str, str]:
+def _mp_hello(game: dict[str, Any]) -> dict[str, Any]:
+    """Первое событие потока: по нему клиент понимает, ждать ли нашего хода."""
+    return {"round": (game.get("mp") or {}).get("round", 0), "roster": _mp_roster_public(game),
+            "narrating": game.get("id", "") in _MP_RUNNING}
+
+
+def _mp_creds(player: dict[str, Any]) -> dict[str, Any]:
     """Выдача новичку: личный секрет показывается один раз, хранится у клиента."""
-    return {"player_id": player["player_id"], "secret": player["secret"], "name": player.get("name", "")}
+    return {"player_id": player["player_id"], "secret": player["secret"], "name": player.get("name", ""),
+            "spectator": bool(player.get("spectator"))}
 
 
 def _lan_ip() -> str:
@@ -129,6 +143,7 @@ def _mp_invite_urls(token: str) -> list[str]:
 
 class MpJoinReq(BaseModel):
     name: str = ""
+    spectator: bool = False   # войти наблюдателем: без героя и без действий, только смотреть
 
 
 class MpActionReq(BaseModel):
@@ -174,25 +189,37 @@ async def mp_join_info(invite_token: str) -> dict[str, Any]:
     if not game:
         raise HTTPException(404, "приглашение недействительно")
     mp = game["mp"]
+    seated = _mp_seated(mp)
     return {"game_id": game["id"], "title": game["title"],
             "setting": game["setting"].get("name", ""), "mode": game.get("mode", "classic"),
-            "players": len(mp.get("players", [])), "max_players": MP_MAX_PLAYERS}
+            "players": seated, "max_players": MP_MAX_PLAYERS,
+            "spectators": len(mp.get("players", [])) - seated}
 
 
 @router.post("/api/mp/join/{invite_token}")
 async def mp_join(invite_token: str, req: MpJoinReq) -> dict[str, Any]:
-    """Занять место в партии по приглашению. Возвращает личные креды."""
+    """Занять место в партии по приглашению (или войти наблюдателем). Возвращает личные креды."""
     game = await asyncio.to_thread(storage.load_by_invite, invite_token)
     if not game:
         raise HTTPException(404, "приглашение недействительно")
     if game["id"] in _MP_RUNNING:
         raise HTTPException(409, "раунд рассказывается — войдите через несколько секунд")
     mp = game["mp"]
-    if len(mp.get("players", [])) >= MP_MAX_PLAYERS:
-        raise HTTPException(409, "в партии нет свободных мест")
-    name = req.name.strip()[:30] or f"Игрок {len(mp['players']) + 1}"
+    watching = req.spectator
+    seated, total = _mp_seated(mp), len(mp.get("players", []))
+    if watching:
+        if total - seated >= MP_MAX_SPECTATORS:
+            raise HTTPException(409, "в партии нет свободных мест")
+        default = f"Наблюдатель {total - seated + 1}"
+    else:
+        if seated >= MP_MAX_PLAYERS:
+            raise HTTPException(409, "в партии нет свободных мест")
+        default = f"Игрок {seated + 1}"
+    name = req.name.strip()[:30] or default
     player = {"player_id": uuid.uuid4().hex[:8], "secret": uuid.uuid4().hex[:16],
               "name": name, "is_host": False, "hero": None, "joined_at": _now()}
+    if watching:
+        player["spectator"] = True
     mp["players"].append(player)
     storage.save(game)
     _mp_publish(game["id"], "roster", {"roster": _mp_roster_public(game)})
@@ -213,6 +240,8 @@ async def mp_character(game_id: str, req: MpCharacterReq) -> dict[str, Any]:
     player = _mp_player(mp, req.secret)
     if not player:
         raise HTTPException(403, "нет такого участника — проверьте приглашение")
+    if player.get("spectator"):
+        raise HTTPException(400, "наблюдатель играет без героя — чтобы ходить, войдите по приглашению ещё раз игроком")
     if req.character:
         try:
             char = _norm_hero_sheet(req.character)
@@ -267,6 +296,8 @@ async def mp_action(game_id: str, req: MpActionReq) -> dict[str, Any]:
     action = req.action.strip()
     if not action:
         raise HTTPException(400, "пустое действие")
+    if player.get("spectator"):
+        raise HTTPException(400, "наблюдатели не ходят — только смотрят рассказ")
     if not player.get("hero") and not player.get("is_host"):
         raise HTTPException(400, "сначала создайте героя")
     mp["pending"] = [a for a in mp.get("pending", []) if a["player_id"] != player["player_id"]]
@@ -341,7 +372,7 @@ async def mp_add_ai(game_id: str, req: MpAiReq) -> dict[str, Any]:
         raise HTTPException(403, "добавлять ИИ-игроков может только ведущий")
     if game_id in _MP_RUNNING:
         raise HTTPException(409, "мастер рассказывает — дождитесь конца сцены")
-    if len(mp.get("players", [])) >= MP_MAX_PLAYERS:
+    if _mp_seated(mp) >= MP_MAX_PLAYERS:
         raise HTTPException(409, "в партии нет свободных мест")
     try:
         hero = await generate_character(req.hint.strip()[:500], game["setting"])
@@ -350,7 +381,7 @@ async def mp_add_ai(game_id: str, req: MpAiReq) -> dict[str, Any]:
     # генерация шла долго: перечитываем сейв и добавляем игрока в свежий состав
     fresh = storage.load(game_id) or game
     mp = fresh.get("mp") or mp
-    if len(mp.get("players", [])) >= MP_MAX_PLAYERS:
+    if _mp_seated(mp) >= MP_MAX_PLAYERS:
         raise HTTPException(409, "в партии нет свободных мест")
     ai = {"player_id": uuid.uuid4().hex[:8], "secret": "",
           "name": hero.get("name", "ИИ-игрок"), "is_host": False, "ai": True,
@@ -411,8 +442,7 @@ async def mp_events(game_id: str, request: Request, secret: str = "") -> Streami
     async def stream() -> AsyncIterator[str]:
         try:
             cur = storage.load(game_id)
-            yield _sse("hello", {"round": (cur.get("mp") or {}).get("round", 0),
-                                 "roster": _mp_roster_public(cur or game)})
+            yield _sse("hello", _mp_hello(cur or game))
             while True:
                 try:
                     event, data = await asyncio.wait_for(q.get(), timeout=15.0)
