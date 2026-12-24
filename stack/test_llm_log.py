@@ -281,13 +281,27 @@ def t_roles_of_gm():
         asyncio.run(gm.generate_loot("dark_fantasy", "сундук"))
         asyncio.run(gm.chapter_title("Ты входишь в таверну."))
         asyncio.run(gm._russify(["iron sword", "leather cap"]))
-    with legs(stream_handler("текст")):
+    tokens = []
+
+    def capturing_stream(*parts):
+        async def handler(request):
+            if "a lantern" in request.content.decode("utf-8"):   # вызов переводчика картинки
+                tokens.append(json.loads(request.content).get("max_tokens"))
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  content=_sse(*[_chunk(p) for p in parts], "[DONE]"))
+        return handler
+
+    with legs(capturing_stream("текст")):
         asyncio.run(gm.summarize_chunk("", "долгий кусок истории", ""))
         asyncio.run(gm.translate_scene("a lantern on the table"))
     got = set(roles())
     want = {"judge", "state", "choices", "companion", "loot", "chapter_title", "russify", "chronicle", "translator"}
     check("роли gm.py: судья, состояние, выборы, спутник, находки, глава, русификация, летопись, переводчик — каждая на своём месте",
           got == want, f"нет {sorted(want - got)}, лишние {sorted(got - want)}")
+    # запас переводчику картинки: модель с рассуждениями (<think>) на 80 токенах падала
+    # в 7 случаях из 8 (живой замер 24.12.2026), на 400 — отвечала всегда
+    check("переводчик картинки: запас токенов не меньше 400 — иначе думающая модель тратит его на рассуждения",
+          tokens == [getattr(gm, "TRANSLATE_TOKENS", None)] and getattr(gm, "TRANSLATE_TOKENS", 0) >= 400, str(tokens))
     titles = {e["role"]: e["title"] for e in llm_log.entries()}
     check("подписи ролей — из каталога промптов; у служебных свои",
           bool(titles["judge"]) and titles["russify"] == "Русификация названий"
