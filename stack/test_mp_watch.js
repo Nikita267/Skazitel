@@ -69,7 +69,7 @@ Object.defineProperty(FakeNotification, "permission", { get: () => perm });
 
 const sandbox = {
   $, api, document, LS: { set: (k, v) => ls.push([k, v]) }, nextFrame: (fn) => fn(), clearTimeout: () => {},
-  ic: (name) => `<i data-ic="${name}"></i>`, MODE_META: { classic: { icon: "swords", name: "Классика" } },
+  $$: () => [], fitAction: () => {}, ic: (name) => `<i data-ic="${name}"></i>`, MODE_META: { classic: { icon: "swords", name: "Классика" } },
   PHASE_FLAVOR: { memory: ["листает летопись…"] }, location: { href: "" },
   __toast: (text, kind) => toasts.push([text, kind]), Notification: FakeNotification,
 };
@@ -78,8 +78,10 @@ sandbox.window = sandbox;
 const methods = ["  async showJoin(token) {", "  async doJoin(watch) {", "  async openGame(id) {", "  _rosterFromGame() {",
   "  _mpRenderRoster() {", "  _mpWait() {", "  _mpMyTurn() {", "  _mpSyncTurn() {", "  _mpTitle() {", "  _mpTurnPing() {",
   "  _mpEvent(event, p) {", "  _mpStop() {", "  async _mpFinish() {", "  _mpSetup() {", "  async sendAction(text) {",
-  "  async mpSubmitAction(text) {", "  async mpLeave() {", "  async mpNotifyAsk() {", "  _mpNotifyLabel() {", "  mpVisibility() {"];
+  "  async mpSubmitAction(text) {", "  async mpLeave() {", "  async mpNotifyAsk() {", "  _mpNotifyLabel() {", "  mpVisibility() {", "  setBusy(on) {"];
 const ui = vm.runInContext("({" + methods.map(cut).join(",\n") + ",\n  toast(text, kind) { __toast(text, kind); }})", vm.createContext(sandbox));
+const realSetBusy = ui.setBusy;      // поток и развязка зовут заглушку; кнопки «Отправить» проверяем на настоящей
+ui._canContinue = () => false;
 ui.show = () => {};
 ui.esc = (s) => String(s);
 ui._mpCredsFor = () => null;
@@ -345,21 +347,55 @@ const myTurn = (me, patch = {}, live = false) => {
   ui._mpSetup();
   check("наблюдателю: поле ввода закрыто и объяснено, уведомления скрыты, покинуть партию можно",
     $("#action").disabled === true && /наблюда/.test($("#action").placeholder) && $("#btn-mp-notify").hidden === true &&
-    $("#btn-mp-leave").hidden === false && $("#btn-mp-start").hidden === true && $("#btn-menu").hidden === true,
-    [$("#action").disabled, $("#action").placeholder, $("#btn-mp-notify").hidden]);
+    $("#btn-mp-leave").hidden === false && $("#btn-mp-start").hidden === true && $("#btn-menu").hidden === true &&
+    $("#btn-mic").hidden === true, [$("#action").disabled, $("#action").placeholder, $("#btn-mp-notify").hidden]);
+  realSetBusy.call(ui, false);
+  check("наблюдателю «Отправить» закрыта даже после снятия занятости", $("#btn-send").disabled === true);
+  realSetBusy.call(ui, true);
+  realSetBusy.call(ui, false);
+  check("…и остаётся закрытой", $("#btn-send").disabled === true);
   reset();
   ui.game = game();
   $("#action").placeholder = "Что делает ваш герой?";
   ui.mp = { player_id: "p2", secret: "s2" };
   ui._mpSetup();
   check("игроку: поле ввода открыто с прежней подсказкой, уведомления доступны",
-    $("#action").disabled === false && $("#action").placeholder === "Что делает ваш герой?" && $("#btn-mp-notify").hidden === false,
-    [$("#action").disabled, $("#action").placeholder]);
+    $("#action").disabled === false && $("#action").placeholder === "Что делает ваш герой?" && $("#btn-mp-notify").hidden === false &&
+    $("#btn-mic").hidden === false, [$("#action").disabled, $("#action").placeholder]);
+  realSetBusy.call(ui, false);
+  check("игроку «Отправить» открыта, когда он свободен", $("#btn-send").disabled === false);
+  realSetBusy.call(ui, true);
+  check("…и закрыта, пока он занят", $("#btn-send").disabled === true);
   reset();
   ui.game = { id: "solo", character: { name: "Арина" } };
   $("#action").disabled = true;
   ui._mpSetup();
-  check("одиночная партия: поле ввода открыто, панель игроков скрыта", $("#action").disabled === false && $("#mp-sec").hidden === true);
+  $("#btn-mic").hidden = true;
+  ui._mpSetup();
+  check("одиночная партия: поле ввода открыто, микрофон возвращён, панель игроков скрыта",
+    $("#action").disabled === false && $("#btn-mic").hidden === false && $("#mp-sec").hidden === true);
+
+  // ---------- подали действие: «ваш ход» ушёл и не возвращается по устаревшей партии ----------
+  reset();
+  ui.game = game(); ui.mp = { player_id: "p2", secret: "s2" }; ui._mpRoster = null;
+  ui._mpWait();
+  check("до действия: ход наш", ui._mpTurnOn === true && /ваш ход/.test($("#mp-wait").textContent), $("#mp-wait").textContent);
+  answer = () => ({ ok: true });
+  await ui.mpSubmitAction("иду к реке");
+  check("действие подано: ход больше не наш, строка состояния — «вы готовы — ждём»",
+    ui._mpTurnOn === false && /вы готовы — ждём: Вед/.test($("#mp-wait").textContent) &&
+    $("#mp-wait").classList.contains("turn") === false && calls.length === 1, [ui._mpTurnOn, $("#mp-wait").textContent]);
+  ui._mpRoster = null;
+  ui._mpWait();
+  check("…и остаётся не нашим после перерисовки по локальной партии", ui._mpTurnOn === false && /вы готовы/.test($("#mp-wait").textContent),
+    $("#mp-wait").textContent);
+  reset();
+  ui.game = game(); ui.mp = { player_id: "p2", secret: "s2" };
+  ui._mpRoster = ROSTER.map((p) => ({ ...p, ready: p.player_id === "p1" }));   // поток знает: ведущий уже готов
+  answer = () => ({ ok: true });
+  await ui.mpSubmitAction("иду к реке");
+  check("готовность соседей из потока не теряется: оба готовы — рассказ вот-вот начнётся",
+    /раунд готов/.test($("#mp-wait").textContent) && (ui._mpRoster || []).filter((p) => p.ready).length === 2, $("#mp-wait").textContent);
 
   // ---------- наблюдатель не ходит ----------
   reset();

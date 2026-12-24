@@ -491,6 +491,7 @@ const ui = {
       $("#btn-invite").hidden = false;
       $("#mp-wait").hidden = true;
       $("#action").disabled = false;
+      $("#btn-mic").hidden = false;
       $("#btn-finish").hidden = false;
       $("#btn-regen").hidden = false;
       $("#btn-cont").hidden = false;
@@ -509,8 +510,9 @@ const ui = {
     // сигнал «ваш ход» — только тем, кто ходит
     $("#btn-mp-notify").hidden = !this.mp || watching;
     this._mpNotifyLabel();
-    // наблюдатель не ходит: поле ввода закрыто
+    // наблюдатель не ходит: поле ввода закрыто, микрофон спрятан («Отправить» закрывает setBusy)
     $("#action").disabled = watching;
+    $("#btn-mic").hidden = watching;
     if (watching) $("#action").placeholder = "Вы наблюдаете — действия пишут игроки";
     $("#btn-finish").hidden = !isHost;
     $("#btn-regen").hidden = true;
@@ -841,6 +843,14 @@ const ui = {
       if (r.resolved) await this._mpFinish();
       else {
         this.setBusy(false);
+        // локальная партия отстаёт от потока: кто готов, знает состав потока. Сливаем оба
+        // источника и добавляем своё действие — иначе перерисовка по устаревшей партии снова
+        // покажет «ваш ход» тому, кто уже походил (найдено на живой приёмке 24.12.2026)
+        const pending = [...(this.game.mp.pending || [])];
+        for (const pid of [...(this._mpRoster || []).filter((p) => p.ready).map((p) => p.player_id), this.mp.player_id]) {
+          if (!pending.some((a) => a.player_id === pid)) pending.push({ player_id: pid, action: "", ts: "" });
+        }
+        this.game.mp.pending = pending;
         this._mpRoster = null;
         this._mpRenderRoster();
         this._mpWait();
@@ -1784,7 +1794,7 @@ const ui = {
 
   setBusy(on) {
     this.busy = on;
-    $("#btn-send").disabled = on;
+    $("#btn-send").disabled = on || !!this.mp?.spectator;   // наблюдателю отправлять нечего
     $("#btn-regen").disabled = on;
     $("#btn-cont").disabled = on || !this._canContinue();
     $("#vn-cont").disabled = on || !this._canContinue();
