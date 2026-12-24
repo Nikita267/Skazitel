@@ -47,7 +47,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.endswith("/api/extra/version"):
             # как KoboldCpp 1.125.1: возможности движка — версия, художник, админ-API (0|1|2), голос
             caps = {"result": "KoboldCpp", "version": ENG.get("version", "1.125.1"), "llm": True,
-                    "txt2img": True, "vision": False,
+                    "txt2img": bool(ENG.get("txt2img", True)), "vision": False,
                     "tts": bool(ENG.get("tts")), "transcribe": bool(ENG.get("stt"))}
             if ENG.get("admin_key", True):   # поле admin появилось не сразу: старые движки его не отдают
                 caps["admin"] = 1 if ENG["admin"] else 0
@@ -1507,6 +1507,22 @@ try:
             check("возможности: img2img есть, но движок старше проверенной версии — мягкая подсказка обновить",
                   st.get("img2img") is True and "koboldcpp.exe" in (st.get("hint") or "")
                   and "1.100.2" in st["hint"], str(st))
+            # художник не загружен (запуск без sd, выгрузка, сбой загрузки): движок тут ни при чём —
+            # найдено на живой приёмке 24.12.2026: подсказка советовала обновить koboldcpp.exe
+            ENG.update(version="1.125.1", txt2img=False)
+            st = client.get("/api/engine/models/status").json()
+            check("возможности: художник не загружен — сказано об этом, без совета обновлять koboldcpp.exe",
+                  st.get("img2img") is False and st.get("txt2img") is False and st.get("artist_local") is True
+                  and "художник движка не загружен" in (st.get("hint") or "") and "koboldcpp.exe" not in st["hint"], str(st))
+            check("возможности: художник на внешнем API — локального не ждём, подсказки нет",
+                  _eng_mod.engine_hint({"up": True, "admin": True, "version": "1.125.1", "img2img": False,
+                                        "txt2img": False, "artist_local": False}, True) == "")
+            ENG.update(version="1.60.0", txt2img=False)
+            st = client.get("/api/engine/models/status").json()
+            check("возможности: старый движок без художника — совет обновить по возрасту версии, не по img2img",
+                  st.get("img2img") is False and "не умеет img2img" not in (st.get("hint") or "")
+                  and "старше проверенной версии" in st["hint"], str(st))
+            ENG.update(version="1.125.1", txt2img=True)
             ENG["version"] = "test"     # незнакомая строка версии: не выдумываем ни возможностей, ни подсказок
             st = client.get("/api/engine/models/status").json()
             check("возможности: незнакомая версия — img2img неизвестен (null), подсказки нет",

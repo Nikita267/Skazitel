@@ -137,8 +137,13 @@ def engine_hint(status: dict[str, Any], supports_admin: bool) -> str:
             "(лаунчер сам передаёт --admin)" if supports_admin else
             "в вашем koboldcpp.exe нет админ-API — модели не сменить на лету: обновите stack/koboldcpp.exe")
     if status.get("img2img") is False:
-        notes.append(f"движок не умеет img2img (нужен KoboldCpp {'.'.join(map(str, IMG2IMG_SINCE))} или новее): "
-                     "рисунок по опорной картинке не выйдет — обновите stack/koboldcpp.exe")
+        if status.get("txt2img"):
+            notes.append(f"движок не умеет img2img (нужен KoboldCpp {'.'.join(map(str, IMG2IMG_SINCE))} или новее): "
+                         "рисунок по опорной картинке не выйдет — обновите stack/koboldcpp.exe")
+        elif status.get("artist_local", True):
+            # художник не загружен (запуск без sd, выгрузка, сбой загрузки) — к версии движка
+            # отношения не имеет; художник на внешнем API (artist_local=False) — не отсутствие
+            notes.append("художник движка не загружен — локальных картинок и рисунка по опорной картинке не будет")
     ver = parse_version(status.get("version"))
     if ver and ver < ENGINE_TESTED:
         notes.append(f"KoboldCpp {status['version']} старше проверенной версии "
@@ -184,12 +189,16 @@ async def engine_models_status() -> dict[str, Any]:
     Там же — возможности движка для старта партии (сцена 3): version — как её
     называет движок, img2img — по версии (движок о нём не сообщает: None, если
     версию не разобрать), hint — что отсутствует и что делать; пусто, когда всё
-    на месте. Админ-API узнаём по полю admin из /api/extra/version: у KoboldCpp
-    1.125.1 list_options отвечает 200 и с выключенным админ-API, так что код
-    ответа там ни о чём не говорит (живой замер 24.12.2026).
+    на месте. txt2img — загружен ли художник, artist_local — нужен ли он локально
+    (есть ли локальная нога в цепочке художника): без художника img2img False,
+    но советовать обновление тут нечего. Админ-API узнаём по полю admin из
+    /api/extra/version: у KoboldCpp 1.125.1 list_options отвечает 200 и с
+    выключенным админ-API, так что код ответа там ни о чём не говорит
+    (живой замер 24.12.2026).
     """
     out: dict[str, Any] = {"up": False, "admin": False, "model": None, "tts": False, "stt": False,
-                           "version": None, "img2img": None, "vision": False, "hint": ""}
+                           "version": None, "img2img": None, "vision": False,
+                           "txt2img": False, "artist_local": "local" in provider_chain("image"), "hint": ""}
     async with httpx.AsyncClient(timeout=5.0) as c:
         try:
             r = await c.get(_engine_root() + "/api/extra/version")
@@ -206,6 +215,7 @@ async def engine_models_status() -> dict[str, Any]:
             out["tts"] = bool(v.get("tts"))
             out["stt"] = bool(v.get("transcribe"))
             out["vision"] = bool(v.get("vision"))
+            out["txt2img"] = bool(v.get("txt2img"))
             out["version"] = str(v.get("version") or "") or None
             ver = parse_version(out["version"])
             if ver is None:
