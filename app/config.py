@@ -49,6 +49,9 @@ class Config:
     external_price_in: float = 0.0           # входные токены мастера, за 1 млн
     external_price_out: float = 0.0          # выходные токены мастера, за 1 млн
     external_daily_limit: float = 0.0        # общий потолок на день (текст + картинки); 0 — лимита нет
+    # Внешняя модель ответила «не могу помочь» с кодом 200 — узнать отказ по первым
+    # словам (эвристика, app/llm.py: refusal_opener) и перепоручить запасной ветке
+    external_refusal_fallback: bool = False
 
     image_provider: str = "local"            # картинки («художник»)
     hybrid_image_primary: str = "external"   # кто первый в hybrid

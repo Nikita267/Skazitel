@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<link rel="stylesheet" href="/style.css?v=55">
+<link rel="stylesheet" href="/style.css?v=56">
 </head>
 <body>
 
@@ -418,7 +418,8 @@
           <option value="local">Локальная, внешняя — запас</option>
         </select>
       </label>
-      <div class="notehint">запасной включается, если приоритетный не ответил или ошибся</div>
+      <label class="checkline"><input type="checkbox" id="set-refusal">Отказ внешней модели — запасной ветке</label>
+      <div class="notehint">запасной включается, если приоритетный не ответил или ошибся. С галочкой — ещё когда внешняя модель отвечает «не могу помочь» вместо рассказа: начало ответа узнаётся по первым словам (эвристика, не гарантия), игрок его не видит</div>
     </div>
     <div class="btn-row">
       <button class="primary" data-onclick="applyProvider" data-arg="text"><span data-ic="refresh"></span>Применить и проверить</button>
@@ -665,7 +666,7 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="/icons.js?v=55"></script>
-<script src="/app.js?v=55"></script>
+<script src="/icons.js?v=56"></script>
+<script src="/app.js?v=56"></script>
 </body>
 </html>

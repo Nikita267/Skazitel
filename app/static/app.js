@@ -3695,6 +3695,7 @@ const ui = {
     $("#set-api-key").value = "";
     $("#set-api-key").type = "password";
     $("#set-text-primary").value = s.hybrid_text_primary || "external";
+    $("#set-refusal").checked = !!s.external_refusal_fallback;
     $("#prov-out").textContent = s.has_api_key ? "ключ уже задан в окружении сервера" : "";
     // расход внешней ветки: цены, дневной лимит и сколько уже потрачено
     $("#set-price-in").value = s.external_price_in || "";
@@ -3967,7 +3968,8 @@ const ui = {
         image_ext_price: this._num($("#set-img-price").value),
         external_daily_limit: this._num($("#set-daily-limit").value),
       });
-      await api.req("PUT", "/api/settings/flags", { auto_npc_portraits: $("#set-npc").checked });
+      await api.req("PUT", "/api/settings/flags", { auto_npc_portraits: $("#set-npc").checked,
+        external_refusal_fallback: $("#set-refusal").checked });
       this.autoScroll = $("#set-autoscroll").checked;
       LS.set("sf_autoscroll", this.autoScroll ? "1" : "0");
       this.toast(pending.length
