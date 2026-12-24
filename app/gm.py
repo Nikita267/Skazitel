@@ -580,6 +580,11 @@ async def extract_state(narrative: str) -> dict[str, Any]:
         return empty
 
 
+TRANSLATE_TOKENS = 400   # запас переводчику картинки: сам промпт — 30–50 токенов, но модель
+                         # с рассуждениями (<think>) сперва думает, и на лимите 80 падала
+                         # в 7 случаях из 8 (живой замер 24.12.2026); на 400 отвечала всегда
+
+
 async def translate_scene(scene: str) -> str:
     if not scene.strip():
         return ""
@@ -587,7 +592,7 @@ async def translate_scene(scene: str) -> str:
         messages = translate_prompt_messages(scene)
         # маленький не-JSON вызов — переиспользуем chat_json не будем; сделаем прямой стрим-сбор
         chunks = []
-        async for chunk in llm.chat_stream(messages, temperature=0.3, max_tokens=80, role="translator"):
+        async for chunk in llm.chat_stream(messages, temperature=0.3, max_tokens=TRANSLATE_TOKENS, role="translator"):
             chunks.append(chunk)
         return "".join(chunks).strip().strip('"')
     except Exception:
