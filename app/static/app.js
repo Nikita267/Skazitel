@@ -2356,6 +2356,18 @@ const ui = {
     await this.runTurn(`/api/games/${this.game.id}/turn`, { action }, action);
   },
 
+  // Сообщение сервера о ходе (событие notice: исчерпан дневной лимит внешнего API,
+  // до завтра отвечает локальная модель). Копится до синхронизации с сервером и
+  // показывается уведомлением — как итоги хода, чтобы не мигать посреди перерисовки.
+  _notice(p) {
+    this._turnNotices = (this._turnNotices || []).concat((p && p.text) || "");
+  },
+
+  _flushNotices() {
+    (this._turnNotices || []).forEach((text) => { if (text) this.toast(text, "info"); });
+    this._turnNotices = [];
+  },
+
   async runTurn(url, body, userText) {
     this.setBusy(true);
     speechSynthesis?.cancel?.();
@@ -2447,6 +2459,8 @@ const ui = {
         } else if (event === "achievement") {
           this._achvQueue = this._achvQueue || [];
           this._achvQueue.push(p);
+        } else if (event === "notice") {
+          this._notice(p);   // сообщение сервера о ходе: исчерпан дневной лимит внешнего API
         } else if (event === "error") {
           failDetail = p.detail;
         }
@@ -2484,6 +2498,7 @@ const ui = {
     }
     this._achvToasts(this._achvQueue || []);
     this._achvQueue = [];
+    this._flushNotices();
     if (narrative && (url.endsWith("/turn") || url.endsWith("/master-turn") || url.endsWith("/regenerate"))) {
       this.renderChoices(this._pendingChoices || []);
       this._pendingChoices = null;
@@ -2613,6 +2628,8 @@ const ui = {
           this._leveled = p.level;
         } else if (event === "death") {
           this._death = p.name;
+        } else if (event === "notice") {
+          this._notice(p);
         } else if (event === "error") failDetail = p.detail;
       });
     } catch (e) { failDetail = e.message; }
@@ -2628,6 +2645,7 @@ const ui = {
         ? `Продолжение оборвано, но написанное сохранено — продолжите ещё раз. (${failDetail})`
         : `Не удалось продолжить: ${failDetail}`, "err");
     }
+    this._flushNotices();
     this.setBusy(false);
     if (synced) this.scrollChat("jump");
     this.updateVN();
@@ -2968,7 +2986,9 @@ const ui = {
         { mode, prompt: promptText || "", auto: !manual, job_id: jobId });
       if (!this.game || this.game.id !== gid) return;   // за время рисунка ушли из партии
       this._achvToasts(meta.achievements);
-      delete meta.achievements;   // служебное поле не должно попадать в галерею
+      if (meta.notice) this.toast(meta.notice, "info");   // например: рисовала локальная ветка — исчерпан лимит
+      delete meta.achievements;   // служебные поля не должны попадать в галерею
+      delete meta.notice;
       this.game.images = [...(this.game.images || []), meta];
       this.renderGallery();
       if (mode === "portrait") this.renderSheet();
@@ -3676,6 +3696,11 @@ const ui = {
     $("#set-api-key").type = "password";
     $("#set-text-primary").value = s.hybrid_text_primary || "external";
     $("#prov-out").textContent = s.has_api_key ? "ключ уже задан в окружении сервера" : "";
+    // расход внешней ветки: цены, дневной лимит и сколько уже потрачено
+    $("#set-price-in").value = s.external_price_in || "";
+    $("#set-price-out").value = s.external_price_out || "";
+    $("#set-daily-limit").value = s.external_daily_limit || "";
+    this._renderUsage(s.usage);
     // художник (режим)
     const imgProv = ["local", "external", "hybrid"].includes(s.image_provider) ? s.image_provider : "local";
     this._setRadio("imgprov", imgProv);
@@ -3689,6 +3714,7 @@ const ui = {
     $("#set-img-key").type = "password";
     $("#set-img-primary").value = s.hybrid_image_primary || "external";
     $("#imgprov-out").textContent = s.has_image_key ? "ключ уже задан в окружении сервера" : "";
+    $("#set-img-price").value = s.image_ext_price || "";
     // художник (локальная модель)
     const styleSel = $("#set-image-style");
     styleSel.value = [...styleSel.options].some((o) => o.value === s.image_style) ? s.image_style : "zimage";
@@ -3850,8 +3876,10 @@ const ui = {
         text += `: сначала ${names[r.chain[0]] || r.chain[0]}, запас — ${names[r.chain[1]] || r.chain[1]}`;
       }
       if (r.engine) text += ` (${r.engine})`;
+      if (r.capped) text += " — дневной лимит внешнего API исчерпан, до завтра работает локальная";
       out.textContent = text;
       out.className = "diag-out ok";
+      this._renderUsage(s?.usage);
       getField("key").value = "";
     } else {
       out.textContent = "не переключено: " + (r.error || "нет ответа") + " — прежний режим сохранён";
@@ -3893,6 +3921,35 @@ const ui = {
     }
   },
 
+  // Расход внешней ветки за день — одной строкой в настройках. Цена показывается,
+  // только если задана хотя бы одна: без цен счёт идёт в токенах и картинках.
+  _renderUsage(u) {
+    const out = $("#usage-line");
+    if (!out) return;
+    if (!u || !u.text || !u.image) { out.textContent = ""; out.className = "diag-out"; return; }
+    const n = (x) => Number(x || 0).toLocaleString("ru-RU");
+    const money = (x) => {
+      const v = Number(x || 0);
+      return (v < 0.01 ? v.toFixed(6) : v.toFixed(4)).replace(/\.?0+$/, "").replace(".", ",");
+    };
+    const p = u.prices || {};
+    const priced = !!(p.in || p.out || p.image);
+    let text = `Сегодня через внешний API: ${n(u.text.in)} входных и ${n(u.text.out)} выходных токенов,`
+      + ` ${n(u.image.n)} ${fmt.plural(u.image.n, "картинка", "картинки", "картинок")}`;
+    if (priced) text += ` — около ${money(u.cost)}`;
+    if (u.limit > 0) text += ` из дневного лимита ${money(u.limit)}`;
+    if (u.capped) text += ". Лимит исчерпан: до завтра работает локальная модель";
+    out.textContent = text;
+    out.className = "diag-out" + (u.capped ? " err" : "");
+  },
+
+  // число из поля настроек: запятая считается десятичным разделителем, пустое и
+  // мусор — 0 (для цен и лимита 0 означает «не задано / без лимита»)
+  _num(value) {
+    const x = parseFloat(String(value ?? "").trim().replace(",", "."));
+    return Number.isFinite(x) && x >= 0 ? x : 0;
+  },
+
   async saveSettings() {
     const [w, h] = $("#set-image-size").value.split("x").map(Number);
     // выбор режима провайдера применяется отдельной кнопкой — предупредим, если его забудут
@@ -3905,6 +3962,10 @@ const ui = {
       await api.req("PUT", "/api/settings", {
         image_style: $("#set-image-style").value, image_width: w, image_height: h,
         llm_temperature: parseFloat($("#set-temp").value) || 0.85,
+        external_price_in: this._num($("#set-price-in").value),
+        external_price_out: this._num($("#set-price-out").value),
+        image_ext_price: this._num($("#set-img-price").value),
+        external_daily_limit: this._num($("#set-daily-limit").value),
       });
       await api.req("PUT", "/api/settings/flags", { auto_npc_portraits: $("#set-npc").checked });
       this.autoScroll = $("#set-autoscroll").checked;

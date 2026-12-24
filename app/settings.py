@@ -13,8 +13,9 @@ from pydantic import BaseModel
 from . import images
 from .config import APP_VERSION, config, save_config
 from .engine import _sync_engine_load
-from .llm import (LLMError, attribution_headers, llm, provider_chain,
+from .llm import (LLMError, attribution_headers, cap_cut, llm, provider_chain,
                   set_image_provider, set_text_provider)
+from .usage import usage
 router = APIRouter()
 
 
@@ -23,6 +24,11 @@ class SettingsReq(BaseModel):
     image_width: int | None = None
     image_height: int | None = None
     llm_temperature: float | None = None
+    # расход внешней ветки (app/usage.py): цены — в одной валюте, как у сервиса
+    external_price_in: float | None = None      # входные токены мастера, за 1 млн
+    external_price_out: float | None = None     # выходные токены мастера, за 1 млн
+    image_ext_price: float | None = None        # картинка внешнего художника, за штуку
+    external_daily_limit: float | None = None   # общий потолок на день; 0 — лимита нет
 
 
 # ---------- игры ----------
@@ -39,6 +45,12 @@ async def get_settings() -> dict[str, Any]:
             "external_model": config.external_model,
             "external_kind": config.external_kind,
             "has_api_key": bool(os.environ.get(config.api_key_env)),
+            # расход внешней ветки: цены, дневной лимит и сколько уже потрачено
+            "external_price_in": config.external_price_in,
+            "external_price_out": config.external_price_out,
+            "image_ext_price": config.image_ext_price,
+            "external_daily_limit": config.external_daily_limit,
+            "usage": usage.snapshot(),
             # художник (картинки)
             "image_provider": config.image_provider, "image_chain": provider_chain("image"),
             "hybrid_image_primary": config.hybrid_image_primary,
@@ -60,6 +72,10 @@ async def put_settings(req: SettingsReq) -> dict[str, str]:
         config.image_height = min(1536, max(512, req.image_height))
     if req.llm_temperature is not None:
         config.llm_temperature = min(1.5, max(0.1, req.llm_temperature))
+    for key in ("external_price_in", "external_price_out", "image_ext_price", "external_daily_limit"):
+        value = getattr(req, key)
+        if value is not None:
+            setattr(config, key, min(1_000_000.0, max(0.0, float(value))))
     save_config(config)
     return {"ok": "saved"}
 
@@ -206,6 +222,10 @@ async def _apply_provider(kind: str, provider: str, base_url: str, model: str,
                                     "фоновая сверка в течение пары минут")
         except Exception:
             pass  # управление моделями движка — лучшее усилие, режим это не ломает
+    if cap_cut(kind):
+        # режим применён, но внешняя ветка в цепочку не попала: без пояснения
+        # «смешанный» в ответе выглядел бы ошибкой — цепочка-то одна локальная
+        report["capped"] = True
     return report
 
 

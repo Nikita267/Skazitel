@@ -41,7 +41,7 @@ REAL_CONFIG = rt.CONFIG          # сторож в стенде смотрит �
 REAL_STATE = rt._config_state()  # каким настоящий config.json был до стенда (в CI его нет)
 REAL_COMMANDS = rt.COMMANDS
 # наборы, дотягивающиеся до эндпоинтов, которые пишут конфиг: изоляция проверяется по исходникам
-EXPOSED_SETS = ("test_settings_api.py",)
+EXPOSED_SETS = ("test_settings_api.py", "test_usage.py")
 CFG = TMP / "config.json"
 rt.CONFIG = CFG
 
@@ -124,6 +124,9 @@ def t_sources():
               re.search(r"import app\.settings\b|from app import .*\bsettings\b", tsrc) is not None
               and re.search(r"import app\.engine\b|from app import .*\bengine\b", tsrc) is not None
               and ".save_config = " in tsrc, name)
+    usage = (ROOT / "stack" / "test_usage.py").read_text(encoding="utf-8")
+    check("набор test_usage.py: CONFIG_PATH уведён во временный каталог — даже неперехваченная запись мимо",
+          "config.CONFIG_PATH = TMP" in usage, "")
 
 
 def main() -> int:

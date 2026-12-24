@@ -23,7 +23,7 @@ from .achievements import ACHIEVEMENTS
 from .config import config, save_config
 from .gm import (MODES, generate_character, generate_choices, generate_loot,
                  translate_scene)
-from .llm import llm
+from .llm import cap_cut, llm
 from .templates import TEMPLATES, template_by_id
 from .turn import (CHRONICLE_KEEP, _achv_public, _check_achievements, _ensure_chapters,
                      _ch_id, _ctx_usage, _equip_bonus, _equip_slots, _history,
@@ -31,6 +31,7 @@ from .turn import (CHRONICLE_KEEP, _achv_public, _check_achievements, _ensure_ch
                      _norm_hero_sheet, _now, _now_ts, _public_state, _rollback_state,
                      _roll_d20, _set_interrupted, _state_snapshot, _split_npc_title,
                      maybe_summarize, summarize_chunk)
+from .usage import usage
 router = APIRouter()
 
 
@@ -363,7 +364,13 @@ async def image(game_id: str, req: ImageReq) -> dict[str, Any]:
         return {**meta, "deleted": True}
     fresh.setdefault("images", []).append(meta)
     storage.save(fresh)
-    return {**meta, "achievements": _achv_public(await _check_achievements())}
+    out = {**meta, "achievements": _achv_public(await _check_achievements())}
+    if meta.get("origin") == "local" and cap_cut("image"):
+        # рисовало локальная ветка, потому что исчерпан дневной лимит — скажем (один раз за день)
+        notice = usage.cap_notice()
+        if notice:
+            out["notice"] = notice
+    return out
 
 
 @router.get("/api/games/{game_id}/images")

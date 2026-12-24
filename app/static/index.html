@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<link rel="stylesheet" href="/style.css?v=54">
+<link rel="stylesheet" href="/style.css?v=55">
 </head>
 <body>
 
@@ -399,6 +399,17 @@
       <datalist id="dl-text-models"></datalist>
       <label class="keyrow"><input id="set-api-key" type="password" placeholder="API-ключ"><button class="icon-btn" id="btn-key-eye" title="Показать ключ" tabindex="-1"><span data-ic="eye"></span></button></label>
       <div class="notehint">ключ хранится только в памяти сервера и не попадает в config.json; после перезапуска введите снова или задайте переменную окружения SKAZITEL_LLM_KEY</div>
+      <label class="field inline"><span>Цена входных токенов, за 1 млн</span>
+        <input id="set-price-in" type="number" step="any" min="0" placeholder="0" aria-label="Цена входных токенов за 1 млн">
+      </label>
+      <label class="field inline"><span>Цена выходных токенов, за 1 млн</span>
+        <input id="set-price-out" type="number" step="any" min="0" placeholder="0" aria-label="Цена выходных токенов за 1 млн">
+      </label>
+      <label class="field inline"><span>Дневной лимит</span>
+        <input id="set-daily-limit" type="number" step="any" min="0" placeholder="0 — без лимита" aria-label="Дневной лимит расхода внешнего API">
+      </label>
+      <div class="notehint">цены и лимит — в одной валюте, как у сервиса; сохраняются кнопкой «Сохранить». Потрачен лимит — внешняя ветка отключается до завтра и работает локальная, вы узнаете уведомлением. Без цен расход показан в токенах и картинках</div>
+      <span class="diag-out" id="usage-line"></span>
     </div>
     <div id="prov-text-hybrid" class="prov-external" hidden>
       <label class="field inline"><span>Кто первый</span>
@@ -436,6 +447,9 @@
       </label>
       <label class="keyrow"><input id="set-img-key" type="password" placeholder="API-ключ"><button class="icon-btn" id="btn-img-key-eye" title="Показать ключ" tabindex="-1"><span data-ic="eye"></span></button></label>
       <div class="notehint">ключ — только в памяти сервера; переменная окружения SKAZITEL_IMG_KEY. Проверка внешней ветки — доступность без генерации (генерация платная)</div>
+      <label class="field inline"><span>Цена картинки</span>
+        <input id="set-img-price" type="number" step="any" min="0" placeholder="0" aria-label="Цена картинки внешнего художника">
+      </label>
     </div>
     <div id="img-hybrid" class="prov-external" hidden>
       <label class="field inline"><span>Кто первый</span>
@@ -651,7 +665,7 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="/icons.js?v=54"></script>
-<script src="/app.js?v=54"></script>
+<script src="/icons.js?v=55"></script>
+<script src="/app.js?v=55"></script>
 </body>
 </html>

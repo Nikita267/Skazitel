@@ -31,6 +31,7 @@ from .gm import (STAT_RU, WordIndex, build_system_prompt, chapter_title as gm_ch
                  companion_action, decide_check, extract_state, generate_choices,
                  match_lore, modifier, pc_reply, summarize_chunk, translate_scene)
 from .llm import LLMError, estimate_tokens, llm
+from .usage import usage
 
 router = APIRouter()
 
@@ -333,6 +334,16 @@ def _continue_provider(msg: dict[str, Any], provider: str | None) -> None:
         _set_provider(msg, None)
 
 
+def _cap_notice_sse(report: dict[str, Any]) -> str:
+    """Событие notice: исчерпан дневной лимит внешнего API, до завтра отвечает
+    локальная ветка. '' — не нужно: лимит не сработал или сегодня уже сообщали
+    (usage.cap_notice следит, чтобы игрок получил уведомление один раз за день)."""
+    if not report.get("capped"):
+        return ""
+    notice = usage.cap_notice()
+    return _sse("notice", {"text": notice}) if notice else ""
+
+
 @router.post("/api/games/{game_id}/turn")
 async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> StreamingResponse:
     game = storage.load(game_id)
@@ -565,6 +576,9 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                 yield _sse("death", {"name": game["character"].get("name", "Герой")})
             for d in await _check_achievements():
                 yield _sse("achievement", {"id": d["id"], "title": d["title"], "desc": d["desc"]})
+            cap_event = _cap_notice_sse(report)   # ход зовёт на каждом ответе — текст уйдёт один раз за день
+            if cap_event:
+                yield cap_event
             yield _sse("done", {"messages": len(game["messages"])})
         except (asyncio.CancelledError, GeneratorExit):
             # клиент ушёл посреди стрима (закрыл вкладку, уснул ноутбук): ответ
@@ -1056,6 +1070,9 @@ async def continue_turn(game_id: str) -> StreamingResponse:
             if not text:
                 storage.save(game)
                 yield _sse("state", _public_state(game))
+                cap_event = _cap_notice_sse(creport)
+                if cap_event:
+                    yield cap_event
                 yield _sse("done", {"continued": True})
                 return
 
@@ -1088,6 +1105,9 @@ async def continue_turn(game_id: str) -> StreamingResponse:
                     yield _sse("levelup", {"level": leveled_to})
                 if died:
                     yield _sse("death", {"name": game["character"].get("name", "Герой")})
+                cap_event = _cap_notice_sse(creport)
+                if cap_event:
+                    yield cap_event
                 yield _sse("done", {"continued": True})
                 return
 
@@ -1133,6 +1153,9 @@ async def continue_turn(game_id: str) -> StreamingResponse:
             yield _sse("state", _public_state(game))
             if died:
                 yield _sse("death", {"name": char.get("name", "Герой")})
+            cap_event = _cap_notice_sse(creport)
+            if cap_event:
+                yield cap_event
             yield _sse("done", {"continued": True})
         except (asyncio.CancelledError, GeneratorExit):
             save_cut()   # клиент ушёл во время расчёта итогов — дописанное не теряется
