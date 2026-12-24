@@ -21,7 +21,7 @@ from pydantic import BaseModel
 from . import anchors, images, storage
 from .achievements import ACHIEVEMENTS
 from .config import config, save_config
-from .gm import (MODES, generate_character, generate_choices, generate_loot,
+from .gm import (DICE_MODES, MODES, generate_character, generate_choices, generate_loot,
                  translate_scene)
 from .llm import cap_cut, llm
 from .templates import TEMPLATES, template_by_id
@@ -67,6 +67,11 @@ class ImageReq(BaseModel):
 
 class DiceReq(BaseModel):
     expr: str = "1d20"
+    mode: str = ""            # advantage | disadvantage — два d20 для броска 1d20
+
+
+class DiceRuleReq(BaseModel):
+    crit: bool                # правило: натуральная 20 — успех, натуральная 1 — провал
 
 
 class HeroReq(BaseModel):
@@ -298,9 +303,27 @@ async def dice(game_id: str, req: DiceReq) -> dict[str, Any]:
         raise HTTPException(400, "формат: NdM+K, например 1d20+3")
     n, sides, mod = int(m[1]), int(m[2]), int(m[3] or 0)
     n = min(n, 20)
+    if req.mode:
+        if req.mode not in DICE_MODES or (n, sides) != (1, 20):
+            raise HTTPException(400, "преимущество и помеха — для броска 1d20")
+        # два кубика тем же броском, что и у проверки судьи; итог — взятый кубик плюс модификатор
+        pair = _roll_d20(mod, req.mode)
+        return {"expr": req.expr.strip(), "rolls": [pair["die"]], "mod": mod, "total": pair["total"],
+                "dice": pair["dice"], "mode": pair["mode"]}
     rolls = [random.randint(1, sides) for _ in range(n)]
     return {"expr": req.expr.strip(), "rolls": rolls, "mod": mod,
             "total": sum(rolls) + mod}
+
+
+@router.put("/api/games/{game_id}/dice")
+async def put_dice_rule(game_id: str, req: DiceRuleReq) -> dict[str, Any]:
+    """Правило критических бросков партии (по умолчанию выключено)."""
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    game["dice_crit"] = req.crit
+    storage.save(game)
+    return {"crit": req.crit}
 
 
 # ---------- изображения ----------

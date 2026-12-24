@@ -86,6 +86,8 @@ COMMANDS = [
     ("ключевые слова лора", [sys.executable, "stack/test_lore.py"]),
     ("подбор знаний мира и кодекса", [sys.executable, "stack/test_lore_match.py"]),
     ("схема сейва и миграции", [sys.executable, "stack/test_save_schema.py"]),
+    ("кубики: преимущество, помеха, критические", [sys.executable, "stack/test_dice_rules.py"]),
+    ("кубики на клиенте", ["node", "stack/test_dice_rules.js"]),
     ("цепочка провайдеров", [sys.executable, "stack/test_providers.py"]),
     ("кто ответил", [sys.executable, "stack/test_who_answered.py"]),
     ("расходы и потолок", [sys.executable, "stack/test_usage.py"]),

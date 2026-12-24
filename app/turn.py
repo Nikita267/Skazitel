@@ -27,7 +27,7 @@ from pydantic import BaseModel
 from . import anchors, images, storage
 from .achievements import evaluate as evaluate_achievements
 from .config import config
-from .gm import (STAT_RU, WordIndex, build_system_prompt, chapter_title as gm_chapter_title,
+from .gm import (DICE_MODES, STAT_RU, WordIndex, build_system_prompt, chapter_title as gm_chapter_title,
                  companion_action, decide_check, extract_state, generate_choices,
                  match_lore, modifier, pc_reply, summarize_chunk, translate_scene)
 from .llm import LLMError, estimate_tokens, llm
@@ -223,9 +223,53 @@ def _history(game: dict[str, Any], action: str = "") -> list[dict[str, str]]:
     return msgs
 
 
-def _roll_d20(mod: int) -> dict[str, Any]:
-    d = random.randint(1, 20)
-    return {"die": d, "modifier": mod, "total": d + mod}
+def _roll_d20(mod: int, mode: str = "", crit: bool = False) -> dict[str, Any]:
+    """Бросок проверки: d20 с модификатором.
+
+    Преимущество и помеха — два кубика, берём старший или младший. Правило
+    критических (включается на партию): натуральная 20 на любом кубике —
+    автоматический успех, натуральная 1 — автоматический провал.
+    """
+    die = random.randint(1, 20)
+    dice = [die]
+    if mode in DICE_MODES:
+        dice = sorted((die, random.randint(1, 20)), reverse=True)   # старший первым
+        die = dice[0] if mode == "advantage" else dice[1]
+    mark = ""
+    if crit:
+        if 20 in dice:
+            mark = "success"
+        elif 1 in dice:
+            mark = "fail"
+    return {"die": die, "modifier": mod, "total": die + mod, "mode": mode if len(dice) > 1 else "",
+            "dice": dice, "crit": mark}
+
+
+def _roll_info(stat: str, decision: dict[str, Any], r: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """Сведения о броске проверки (клиенту и в сейв) и его текст (в историю и модели)."""
+    dc, mod = decision["dc"], r["modifier"]
+    success = True if r["crit"] == "success" else False if r["crit"] == "fail" else r["total"] >= dc
+    verdict = ("КРИТИЧЕСКИЙ УСПЕХ (натуральная 20)" if r["crit"] == "success"
+               else "КРИТИЧЕСКИЙ ПРОВАЛ (натуральная 1)" if r["crit"] == "fail"
+               else "УСПЕХ" if success else "ПРОВАЛ")
+    how = {"advantage": "с преимуществом", "disadvantage": "с помехой"}.get(r["mode"], "")
+    thrown = (f"На кубиках {r['dice'][0]} и {r['dice'][1]}, берём {r['die']}" if len(r["dice"]) > 1
+              else f"На кубике {r['die']}")
+    info = {"stat": STAT_RU[stat], "stat_key": stat, "mod": mod, "dc": dc,
+            "die": r["die"], "total": r["total"], "success": success,
+            "reason": decision.get("reason", ""), "mode": r["mode"], "dice": r["dice"], "crit": r["crit"]}
+    text = (f"[БРОСОК: {STAT_RU[stat]}, сложность {dc}{', ' + how if how else ''}. "
+            f"{thrown} {'+' if mod >= 0 else ''}{mod} = {r['total']} — {verdict}]")
+    return info, text
+
+
+def _check_roll(game: dict[str, Any], decision: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """Проверка по решению судьи: преимущество или помеха — из решения,
+    правило критических — из партии."""
+    char = game["character"]
+    stat = decision["stat"]
+    mod = modifier(char["stats"][stat]) + _equip_bonus(char, stat)
+    return _roll_info(stat, decision, _roll_d20(mod, decision.get("mode", ""), bool(game.get("dice_crit"))))
 
 
 def _merge_messages(fresh: dict[str, Any] | None, base_len: int,
@@ -466,19 +510,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                     yield _sse("phase", {"phase": "judge"})
                     decision = await decide_check(history, action)
                     if decision.get("needs_check"):
-                        char = game["character"]
-                        stat = decision["stat"]
-                        mod = modifier(char["stats"][stat]) + _equip_bonus(char, stat)
-                        r = _roll_d20(mod)
-                        success = r["total"] >= decision["dc"]
-                        roll_info = {
-                            "stat": STAT_RU[stat], "stat_key": stat, "mod": mod, "dc": decision["dc"],
-                            "die": r["die"], "total": r["total"], "success": success,
-                            "reason": decision.get("reason", ""),
-                        }
-                        roll_text = (f"[БРОСОК: {STAT_RU[stat]}, сложность {decision['dc']}. "
-                                     f"На кубике {r['die']} {'+' if mod >= 0 else ''}{mod} = {r['total']} — "
-                                     f"{'УСПЕХ' if success else 'ПРОВАЛ'}]")
+                        roll_info, roll_text = _check_roll(game, decision)
                         game["messages"].append({"role": "user", "content": action, "ts": _now()})
                         game["messages"].append({"role": "system_roll", "content": roll_text,
                                                  "ts": _now(), "roll": roll_info})

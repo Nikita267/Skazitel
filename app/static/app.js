@@ -642,7 +642,7 @@ const ui = {
       const rm = document.createElement("div");
       rm.className = "msg rollmsg";
       rm.innerHTML = `<div class="who"><span>Кубики</span></div><div class="body"></div>`;
-      $(".body", rm).textContent = `Проверка: ${p.stat}, сложность ${p.dc} — d20: ${p.die} ${p.mod >= 0 ? "+" : ""}${p.mod} = ${p.total}, ${p.success ? "успех" : "провал"}`;
+      $(".body", rm).textContent = this.rollText(p);
       chat.appendChild(rm);
       this.scrollChat();
     } else if (event === "companion") {
@@ -1530,6 +1530,7 @@ const ui = {
       : "Что делает ваш герой?  (Enter — отправить, Shift+Enter — новая строка)";
     $("#dice-sec").hidden = mode === "novel";
     $("#auto-image").checked = this.autoImage;
+    $("#dice-crit").checked = !!this.game.dice_crit;
     this.renderSheet();
     this.rebuildChat();
     this.renderGallery();
@@ -2494,7 +2495,7 @@ const ui = {
           const rm = document.createElement("div");
           rm.className = "msg rollmsg";
           rm.innerHTML = `<div class="who"><span>Кубики</span></div><div class="body"></div>`;
-          $(".body", rm).textContent = `Проверка: ${p.stat}, сложность ${p.dc} — d20: ${p.die} ${p.mod >= 0 ? "+" : ""}${p.mod} = ${p.total}, ${p.success ? "успех" : "провал"}`;
+          $(".body", rm).textContent = this.rollText(p);
           chat.insertBefore(rm, bodyEl);
           this.scrollChat();
         } else if (event === "state") {
@@ -2717,9 +2718,10 @@ const ui = {
 
   showDiceWidget(r) {
     const w = document.createElement("div");
+    const two = (r.dice || []).length > 1;   // преимущество или помеха: кубика два
     w.className = "dice-widget";
-    w.innerHTML = `<div class="cube ${r.success ? "" : "fail"}">${r.die} ${r.mod >= 0 ? "+" : ""}${r.mod} = ${r.total}</div>
-      <div class="lbl">${this.esc(r.stat)} · сложность ${r.dc} · ${r.success ? "успех" : "провал"}</div>`;
+    w.innerHTML = `<div class="cube${r.success ? "" : " fail"}${r.crit ? " crit" : ""}">${r.die} ${r.mod >= 0 ? "+" : ""}${r.mod} = ${r.total}${two ? ` <span class="pair">(${r.dice[0]} и ${r.dice[1]})</span>` : ""}</div>
+      <div class="lbl">${this.esc(r.stat)} · сложность ${r.dc}${r.mode ? ` · ${this.rollMode(r.mode)}` : ""} · ${this.rollVerdict(r)}</div>`;
     $("#chat").appendChild(w);
   },
 
@@ -3090,16 +3092,56 @@ const ui = {
   },
 
   // ---------- кубики ----------
-  async roll(expr) {
+  rollMode(mode) {
+    return mode === "advantage" ? "с преимуществом" : "с помехой";
+  },
+
+  rollVerdict(r) {
+    if (r.crit === "success") return "критический успех";
+    if (r.crit === "fail") return "критический провал";
+    return r.success ? "успех" : "провал";
+  },
+
+  // строка броска проверки — одна для потока хода и для мультиплеера
+  rollText(p) {
+    const how = p.mode ? `, ${this.rollMode(p.mode)}` : "";
+    const pair = (p.dice || []).length > 1 ? ` (${p.dice[0]} и ${p.dice[1]})` : "";
+    return `Проверка: ${p.stat}, сложность ${p.dc}${how} — d20: ${p.die}${pair} ${p.mod >= 0 ? "+" : ""}${p.mod} = ${p.total}, ${this.rollVerdict(p)}`;
+  },
+
+  async roll(expr, mode = "") {
     try {
-      const r = await api.req("POST", `/api/games/${this.game.id}/dice`, { expr });
+      const r = await api.req("POST", `/api/games/${this.game.id}/dice`, { expr, mode });
       const log = $("#dicelog");
       const line = document.createElement("div");
       const m = r.mod ? (r.mod > 0 ? "+" : "") + r.mod : "";
-      line.innerHTML = `<span>${this.esc(r.expr)}: [${r.rolls.join(", ")}]${m}</span><b>= ${r.total}</b>`;
+      // с преимуществом или помехой кубика два: показываем оба и тот, что взят
+      const head = (r.dice || []).length > 1
+        ? `${r.expr} ${this.rollMode(r.mode)}: [${r.dice.join(", ")}], берём ${r.rolls[0]}`
+        : `${r.expr}: [${r.rolls.join(", ")}]`;
+      line.innerHTML = `<span>${this.esc(head)}${m}</span><b>= ${r.total}</b>`;
       log.prepend(line);
       while (log.children.length > 12) log.lastChild.remove();
     } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  rollAdv() {
+    return this.roll("1d20", "advantage");
+  },
+
+  rollDis() {
+    return this.roll("1d20", "disadvantage");
+  },
+
+  // правило критических (натуральная 20 — успех, 1 — провал) хранится в партии
+  async toggleDiceCrit(on) {
+    try {
+      await api.req("PUT", `/api/games/${this.game.id}/dice`, { crit: !!on });
+      if (this.game) this.game.dice_crit = !!on;
+    } catch (e) {
+      $("#dice-crit").checked = !on;
+      this.toast(e.message, "err");
+    }
   },
 
   // ---------- картинки ----------

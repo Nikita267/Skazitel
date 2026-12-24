@@ -425,7 +425,10 @@ body[data-theme="night"] select {
   background: var(--gold-soft); border: 2px solid var(--gold-dim); border-radius: var(--radius); color: var(--gold);
 }
 .dice-widget .cube.fail { border-color: var(--red); color: var(--red); }
+.dice-widget .cube.crit { box-shadow: 0 0 0 3px currentColor; }   /* критический бросок: рамка цветом исхода */
+.dice-widget .cube .pair { font-size: 13px; color: var(--muted); }
 .dice-widget .lbl { font-size: 12px; color: var(--muted); margin-top: 4px; }
+#dice-sec .checkline { margin-top: 6px; font-size: 12.8px; }
 .choices { max-width: 780px; margin: 0 auto 16px; display: flex; flex-direction: column; gap: 7px; animation: rise .25s ease; }
 .choices button { justify-content: flex-start; text-align: left; padding: 9px 14px; background: var(--panel2); }
 .choices button::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--gold-dim); flex: none; }

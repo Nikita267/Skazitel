@@ -34,7 +34,7 @@ def _defaults() -> dict[str, Any]:
 
     Единственный источник для new_game и миграций. Полей партии может не быть
     (отсутствие = значение по умолчанию): mp (одиночная партия), companion, sampler,
-    ref_portrait, chronicle, authors_note.
+    ref_portrait, dice_crit (правило критических бросков), chronicle, authors_note.
     """
     return {
         "character": None,

@@ -16,13 +16,13 @@ from pydantic import BaseModel
 
 from . import storage
 from .config import config
-from .gm import (STAT_RU, ai_player_action, companion_action, decide_check,
-                 extract_state, generate_character, generate_choices, modifier)
+from .gm import (ai_player_action, companion_action, decide_check,
+                 extract_state, generate_character, generate_choices)
 from .llm import LLMError, llm
 from .turn import (LENGTH_TOKENS, _apply_codex, _apply_npc_lore, _apply_state_changes,
-                   _bg, _ch_id, _check_achievements, _ctx_usage, _equip_bonus,
+                   _bg, _ch_id, _check_achievements, _check_roll, _ctx_usage,
                    _history, _maybe_new_chapter, _merge_messages, _norm_hero_sheet,
-                   _npc_portrait, _now, _public_state, _roll_d20, _set_provider, _sse,
+                   _npc_portrait, _now, _public_state, _set_provider, _sse,
                    _state_snapshot, maybe_summarize)
 
 router = APIRouter()
@@ -477,17 +477,7 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
                 _mp_publish(game_id, "phase", {"phase": "judge"})
                 decision = await decide_check(history, " / ".join(combined))
                 if decision.get("needs_check"):
-                    char = game["character"]
-                    stat = decision["stat"]
-                    mod = modifier(char["stats"][stat]) + _equip_bonus(char, stat)
-                    r = _roll_d20(mod)
-                    success = r["total"] >= decision["dc"]
-                    roll_info = {"stat": STAT_RU[stat], "stat_key": stat, "mod": mod,
-                                 "dc": decision["dc"], "die": r["die"], "total": r["total"],
-                                 "success": success, "reason": decision.get("reason", "")}
-                    roll_text = (f"[БРОСОК: {STAT_RU[stat]}, сложность {decision['dc']}. "
-                                 f"На кубике {r['die']} {'+' if mod >= 0 else ''}{mod} = {r['total']} — "
-                                 f"{'УСПЕХ' if success else 'ПРОВАЛ'}]")
+                    roll_info, roll_text = _check_roll(game, decision)
                     game["messages"].append({"role": "system_roll", "content": roll_text,
                                              "ts": _now(), "roll": roll_info})
                     _mp_publish(game_id, "roll", roll_info)
