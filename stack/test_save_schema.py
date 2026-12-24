@@ -67,7 +67,7 @@ def _old_with_lore() -> dict:
 def t1_new_game() -> None:
     g = storage.new_game("Новая", "dark_fantasy", "", "classic", "normal")
     check("новая партия несёт текущую версию схемы",
-          g.get("schema_version") == storage.SCHEMA_VERSION == 1, str(g.get("schema_version")))
+          g.get("schema_version") == storage.SCHEMA_VERSION == 2, str(g.get("schema_version")))
     check("у новой партии есть каждое поле, которое миграция дописывает старым",
           set(storage._defaults()) <= set(g), str(sorted(set(storage._defaults()) - set(g))))
     check("поля, которых не было в new_game, а код брал напрямую (lore, master_mode) — теперь есть",
