@@ -20,6 +20,7 @@ COMMANDS = [
     ("ключевые слова лора", [sys.executable, "stack/test_lore.py"]),
     ("подбор знаний мира и кодекса", [sys.executable, "stack/test_lore_match.py"]),
     ("цепочка провайдеров", [sys.executable, "stack/test_providers.py"]),
+    ("кто ответил", [sys.executable, "stack/test_who_answered.py"]),
     ("цепочка художника", [sys.executable, "stack/test_images_chain.py"]),
     ("очередь картинок", [sys.executable, "stack/test_image_queue.py"]),
     ("эндпоинты настроек", [sys.executable, "stack/test_settings_api.py"]),

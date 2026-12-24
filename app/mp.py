@@ -22,7 +22,7 @@ from .llm import LLMError, llm
 from .turn import (LENGTH_TOKENS, _apply_codex, _apply_npc_lore, _apply_state_changes,
                    _bg, _ch_id, _check_achievements, _ctx_usage, _equip_bonus,
                    _history, _maybe_new_chapter, _merge_messages, _norm_hero_sheet,
-                   _npc_portrait, _now, _public_state, _roll_d20, _sse,
+                   _npc_portrait, _now, _public_state, _roll_d20, _set_provider, _sse,
                    _state_snapshot, maybe_summarize)
 
 router = APIRouter()
@@ -509,9 +509,10 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
             parts: list[str] = []
             sampler = game.get("sampler") or {}
             budget = LENGTH_TOKENS.get(game.get("length", "normal"), 650)
+            report: dict[str, Any] = {}   # кто рассказал раунд (заполняет chat_stream)
             async for chunk in llm.chat_stream(history, max_tokens=budget,
                                                temperature=sampler.get("temperature"),
-                                               top_p=sampler.get("top_p")):
+                                               top_p=sampler.get("top_p"), report=report):
                 parts.append(chunk)
                 _mp_publish(game_id, "token", {"text": chunk})
             narrative = "".join(parts).strip()
@@ -519,6 +520,7 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
                 raise LLMError("мастер не ответил")
 
             new_msg = {"role": "assistant", "content": narrative, "ts": _now()}
+            _set_provider(new_msg, report.get("provider"))
             # рассказ шёл долго: влить правки, сделанные участниками в это время
             fresh = storage.load(game_id)
             if fresh:
