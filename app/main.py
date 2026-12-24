@@ -2,7 +2,8 @@
 
 Маршруты по доменам: engine (модели движка/выгрузка/голос), turn (конвейер
 хода), mp (мультиплеер), settings (провайдеры/диагностика), prompts_routes
-(редактор промптов), games (партии/правки/экспорты). Правило #1: новый
+(редактор промптов), games (партии/правки/экспорты), archive (архив партии в
+одном файле). Правило #1: новый
 маршрут объявляется в доменном роутере, а не здесь; StaticFiles-монтаж
 всегда последний (см. stack/test_routes.py)."""
 from __future__ import annotations
@@ -56,6 +57,9 @@ from . import games as games_domain, prompts_routes, settings as settings_domain
 app.include_router(settings_domain.router)
 app.include_router(prompts_routes.router)
 app.include_router(games_domain.router)
+
+from . import archive as archive_domain  # noqa: E402
+app.include_router(archive_domain.router)
 
 # ссылка-приглашение отдаёт тот же SPA — он сам покажет экран входа;
 # ДО app.mount, иначе статика перекроет (правило #1).

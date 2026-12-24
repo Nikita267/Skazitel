@@ -90,6 +90,8 @@
  "DELETE /api/heroes/{hero_id}",
  "POST /api/import/card",
  "GET /api/games/{game_id}/export/card",
+ "GET /api/games/{game_id}/export/archive",
+ "POST /api/import/archive",
  "GET /join/{invite_token}",
  "MOUNT /"
 ]

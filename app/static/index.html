@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<link rel="stylesheet" href="/style.css?v=65">
+<link rel="stylesheet" href="/style.css?v=66">
 </head>
 <body>
 
@@ -29,6 +29,8 @@
       <button class="primary" data-onclick="showSetup"><span data-ic="sword"></span>Новая партия</button>
       <button data-onclick="openAchievements"><span data-ic="trophy"></span>Достижения</button>
       <button data-onclick="importCard"><span data-ic="book"></span>Импорт карточки</button>
+      <button data-onclick="importArchive"><span data-ic="upload"></span>Импорт архива</button>
+      <input type="file" id="archive-file" accept=".zip,application/zip" hidden data-onchange="importArchiveFile">
       <button data-onclick="openSettings"><span data-ic="gear"></span>Настройки</button>
     </div>
     <div class="sub" id="menu-version" hidden></div>
@@ -289,6 +291,7 @@
         <div class="sidebtns">
           <button data-onclick="exportStory"><span data-ic="fileDown"></span>Экспорт истории (.md)</button>
           <button data-onclick="exportStoryHTML"><span data-ic="download"></span>История книгой (.html)</button>
+          <button data-onclick="exportArchive"><span data-ic="fileDown"></span>Архив партии (.zip)</button>
           <button data-onclick="openBackups"><span data-ic="clock"></span>История версий</button>
           <button data-onclick="saveHero"><span data-ic="user"></span>Герой в библиотеку</button>
           <button data-onclick="exportCard"><span data-ic="book"></span>Экспорт карточки мира</button>
@@ -700,7 +703,7 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="/icons.js?v=65"></script>
-<script src="/app.js?v=65"></script>
+<script src="/icons.js?v=66"></script>
+<script src="/app.js?v=66"></script>
 </body>
 </html>
