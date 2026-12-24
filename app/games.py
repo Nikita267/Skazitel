@@ -300,6 +300,12 @@ async def set_character(game_id: str, req: CharacterReq) -> dict[str, Any]:
             raise HTTPException(400, "некорректный лист героя: характеристики должны быть числами")
     else:
         char = await generate_character(req.answers, game["setting"])
+        # мастер придумывал героя минутами: сейв за это время мог измениться, а партию -
+        # удалиться. Перечитываем (правило #11) и не воскрешаем удалённую фантомной
+        # записью — как endpoint картинки
+        game = storage.load(game_id)
+        if game is None:
+            raise HTTPException(404, "партию удалили, пока мастер придумывал героя")
     game["character"] = char
     storage.save(game)
     return char
