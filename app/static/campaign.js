@@ -45,10 +45,12 @@ const campaignScreen = {
     box.innerHTML = list.map((c) => {
       const meta = MODE_META[c.mode] || MODE_META.classic;
       const heroes = (c.heroes || []).length;
+      // карточка узкая: бейдж режима и счётчики — каждый на своей строке, иначе текст мнётся в остаток ширины
       return `<div class="game-card" role="button" tabindex="0" data-spine="${this.esc(c.mode || "classic")}" data-onclick="openCampaign" data-arg="${this.esc(c.id)}" aria-label="Открыть мир: ${this.esc(c.title)}">
         <div class="t">${this.esc(c.title)}</div>
-        <div class="m">${ic(meta.icon, 14)}${this.esc(c.setting)} <span class="badge">${meta.name}</span></div>
+        <div class="m">${ic("book", 14)}<span class="badge">${meta.name}</span></div>
         <div class="m">${c.games} ${fmt.plural(c.games, "партия", "партии", "партий")} · ${c.chronicle} ${fmt.plural(c.chronicle, "итог", "итога", "итогов")} · ${heroes} ${fmt.plural(heroes, "герой", "героя", "героев")}</div>
+        <div class="m">знания ${c.lore} · кодекс ${c.codex}</div>
         <div class="m">${ic("clock", 13)}${fmt.date(c.updated_at)}</div>
       </div>`;
     }).join("");
