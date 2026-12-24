@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 """Проверка цепочки провайдеров мастера (app/llm.py): порядок веток, фолбэк,
-сеттеры режимов, разбор JSON. Сеть не нужна — httpx.MockTransport."""
+сеттеры режимов, разбор JSON. Сеть не нужна — httpx.MockTransport.
+Каталог сейвов уведён во временный: каждый вызов модели записывает статистику
+веток и расход в saves_dir/usage.json — настоящий saves/usage.json не трогается."""
 import asyncio
 import json
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -16,6 +19,10 @@ from app.config import config  # noqa: E402
 from app.llm import LLMError, llm, provider_chain  # noqa: E402
 
 fails = 0
+
+TMP = Path(tempfile.mkdtemp(prefix="sf_providers_"))
+REAL_USAGE = Path(config.saves_dir) / "usage.json"   # каким был до набора — таким и останется
+USAGE_BEFORE = REAL_USAGE.read_bytes() if REAL_USAGE.exists() else None
 
 
 def check(name, got, want):
@@ -225,6 +232,11 @@ async def main():
     saved_last = llm.last_provider
     saved_reasoning = llm._reasoning_off
     try:
+        # каждый вызов модели пишет статистику и расход в saves_dir/usage.json — сейвы
+        # уводим во временный каталог. До конца процесса, без возврата в finally:
+        # потребитель, вышедший из стрима раньше конца, закрывается с задержкой, и
+        # stat_call из finally генератора берёт путь в момент записи — уже после main
+        config.saves_dir = TMP
         os.environ.pop("SKAZITEL_TEST_LLM_KEY", None)
 
         # ---------- 1. матрица provider_chain ----------
@@ -260,6 +272,9 @@ async def main():
         check("стрим: отвечает внешняя", out, "внешний токен")
         check("стрим: локальная не дёргалась", calls["local"], 0)
         check("стрим: last_provider=external", llm.last_provider, "external")
+        check("изоляция: статистика вызовов пишется во временный saves_dir, настоящий usage.json не тронут",
+              (TMP / "usage.json").is_file()
+              and (REAL_USAGE.read_bytes() if REAL_USAGE.exists() else None) == USAGE_BEFORE, True)
 
         calls.update(local=0, external=0)
         llm._external_session = lambda: fake_client(ext_500)
@@ -572,6 +587,7 @@ async def main():
 
 
 asyncio.run(main())
+shutil.rmtree(TMP, ignore_errors=True)   # после asyncio.run: дожатые им генераторы уже отписались
 
 print("\nПРОВАЛОВ: %d" % fails if fails else "\nВсе проверки пройдены")
 sys.exit(1 if fails else 0)
