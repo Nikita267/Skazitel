@@ -20,6 +20,7 @@ from typing import Any, AsyncIterator
 import httpx
 
 from .config import config
+from .usage import usage
 
 
 class LLMError(RuntimeError):
@@ -83,6 +84,19 @@ def _next_reasoning_param(current: dict[str, Any]) -> dict[str, Any] | None:
     return _REASONING_OFF[0]
 
 
+def _rejects_stream_options(resp: httpx.Response) -> bool:
+    """Ошибка 400/422 называет именно stream_options — этого поля сервер не знает
+    («Unrecognized request argument: stream_options»). Любой другой 400 — не повод
+    убирать usage: отвергнутым может оказаться параметр рассуждений, а его лечит
+    своя лестница (лишний повтор без stream_options сбивал её счётчик попыток)."""
+    if resp.status_code not in (400, 422):
+        return False
+    try:
+        return "stream_options" in resp.text.lower()
+    except Exception:
+        return False   # тело ошибки не прочитано — считаем, что поле не названо
+
+
 class _InStreamError(Exception):
     """Сервер вернул 200, но внутри SSE-потока прислал объект error."""
 
@@ -128,6 +142,8 @@ def provider_chain(kind: str) -> list[str]:
 
     Если внешняя нога не настроена (нет адреса/модели), external и hybrid
     вырождаются в локальный режим — мастер не должен молчать из-за конфига.
+    То же, когда исчерпан дневной лимит внешней ветки (usage.capped): до завтра
+    работает локальная — движок это видит и возвращает локальную модель.
     """
     if kind == "text":
         mode = _norm_provider(config.llm_provider)
@@ -137,13 +153,31 @@ def provider_chain(kind: str) -> list[str]:
         mode = _norm_provider(config.image_provider)
         ext_ready = bool(config.image_ext_base_url and config.image_ext_model)
         primary = _norm_primary(config.hybrid_image_primary)
-
+    if usage.capped():
+        ext_ready = False
     if mode == "local" or not ext_ready:
         return ["local"]
     if mode == "external":
         return ["external"]
     second = "local" if primary == "external" else "external"
     return [primary, second]
+
+
+def cap_cut(kind: str) -> bool:
+    """Дневной лимит убрал из цепочки НАСТРОЕННУЮ внешнюю ногу (kind='text'|'image').
+
+    Только в этом случае игроку стоит сказать, что до завтра отвечает локальная
+    ветка: в локальном режиме или без настроенной внешней ноги менять нечего.
+    """
+    if not usage.capped():
+        return False
+    if kind == "text":
+        uses_ext = _norm_provider(config.llm_provider) in ("external", "hybrid")
+        ready = bool(config.external_base_url and config.external_model)
+    else:
+        uses_ext = _norm_provider(config.image_provider) in ("external", "hybrid")
+        ready = bool(config.image_ext_base_url and config.image_ext_model)
+    return uses_ext and ready
 
 
 class LLMClient:
@@ -160,6 +194,9 @@ class LLMClient:
         # сработавший. Поглощающего «запрета» нет: неработающий параметр
         # забывается, в следующий раз подбор начнётся заново.
         self._reasoning_off: dict[str, Any] | None = None
+        # Сервер внешней ветки отверг stream_options (не все шлюзы его знают) —
+        # пока адрес не сменится, usage в стриме не запрашиваем, расход считаем оценкой.
+        self._usage_opt_off: bool = False
         self.last_provider: str | None = None  # кто ответил последним (для диагностики)
 
     # --- сессии ---
@@ -172,6 +209,7 @@ class LLMClient:
                 or self._ext_kind != config.external_kind):
             self._external = None  # адрес или диалект сменили — пересоздать на следующем обращении
             self._reasoning_off = None  # опыт выключения рассуждений к новому адресу неприменим
+            self._usage_opt_off = False  # новый адрес может понимать stream_options
         if self._external is None:
             key = os.environ.get(config.api_key_env, "")
             headers = {"Content-Type": "application/json"}
@@ -249,8 +287,9 @@ class LLMClient:
         заполняется по ходу: provider и model — ветка, которая начала
         отвечать, уже с первым токеном; fallback — ответила не первая ветка
         цепочки; errors — сбои веток до первого токена; error — чем закончился
-        вызов, если ничем; seconds — длительность. last_provider для пометки
-        в сейве не годится: его сбрасывает любой параллельный вызов.
+        вызов, если ничем; capped — внешнюю ногу вырезал дневной лимит расхода;
+        seconds — длительность. last_provider для пометки в сейве не годится:
+        его сбрасывает любой параллельный вызов.
         """
         marks = report if report is not None else {}
         marks.clear()
@@ -277,6 +316,9 @@ class LLMClient:
         chain = provider_chain("text")
         last_error: Exception | None = None
         self.last_provider = None
+        if cap_cut("text"):
+            report["capped"] = True   # внешнюю ногу вырезал дневной лимит расхода, а не настройки
+        prompt_est = estimate_tokens("".join(str(m.get("content") or "") for m in messages))
         for prov in chain:
             # Стартовое состояние ветки: сработавший раньше параметр идёт сразу,
             # иначе — чистый запрос (ничего не отправляем «на всякий случай»).
@@ -284,6 +326,10 @@ class LLMClient:
             while True:
                 got_token = False
                 got_reasoning = False
+                produced = reasoned = 0        # сколько текста и рассуждений выдала эта попытка
+                billed = False                 # сервер принял запрос: промпт уже оплачен
+                got: tuple[int, int] | None = None   # usage из финального чанка
+                want_usage = prov == "external" and not self._usage_opt_off
                 try:
                     session, model = self._session_for(prov)
                     payload: dict[str, Any] = {
@@ -296,8 +342,13 @@ class LLMClient:
                     if top_p is not None:
                         payload["top_p"] = top_p
                     payload.update(extra)
+                    if want_usage:
+                        payload["stream_options"] = {"include_usage": True}   # usage придёт финальным чанком
                     async with session.stream("POST", "/chat/completions", json=payload) as resp:
+                        if resp.status_code >= 400:
+                            await resp.aread()   # тело ошибки понадобится для диагноза (см. ниже)
                         resp.raise_for_status()
+                        billed = True
                         async for line in resp.aiter_lines():
                             if not line.startswith("data:"):
                                 continue
@@ -310,6 +361,9 @@ class LLMClient:
                                 continue
                             if not isinstance(chunk, dict):
                                 continue
+                            got_usage = chunk.get("usage")   # у чанка с usage поле choices пустое
+                            if isinstance(got_usage, dict) and isinstance(got_usage.get("prompt_tokens"), (int, float)):
+                                got = (int(got_usage["prompt_tokens"]), int(got_usage.get("completion_tokens") or 0))
                             err = chunk.get("error")
                             if err is not None:
                                 msg = err.get("message") if isinstance(err, dict) else str(err)
@@ -319,7 +373,10 @@ class LLMClient:
                                 text = delta.get("content") or ""
                             except (KeyError, IndexError, AttributeError):
                                 continue
-                            if not text and (delta.get("reasoning_content") or delta.get("reasoning")):
+                            reasoning_text = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                            reasoned += len(reasoning_text)
+                            produced += len(text)
+                            if not text and reasoning_text:
                                 got_reasoning = True  # модель рассуждает — текста ещё нет
                             if text:
                                 got_token = True
@@ -361,6 +418,11 @@ class LLMClient:
                                            f"{_short_error(str(exc)) or type(exc).__name__}")
                         raise LLMError(report["error"]) from exc
                     last_error = exc
+                    # сервер не знает stream_options (не все шлюзы его понимают):
+                    # повторяем без него и больше не шлём до смены адреса
+                    if want_usage and _rejects_stream_options(exc.response):
+                        self._usage_opt_off = True
+                        continue
                     # 4xx при отправленном параметре — сервер мог его отвергнуть:
                     # пробуем следующий; оба отвергнуты — забываем и начнём с чистого.
                     if prov == "external" and extra and 400 <= exc.response.status_code < 500:
@@ -379,9 +441,28 @@ class LLMClient:
                     last_error = exc
                     report["errors"].append(f"{prov}: {_short_error(str(exc)) or type(exc).__name__}")
                     break  # транспорт (таймаут, обрыв связи, 5xx) — сразу фолбэк
+                finally:
+                    # каждая принятая попытка внешней ветки оплачена — считаем её
+                    self._charge(prov, billed, prompt_est, produced + reasoned, got)
         report["error"] = (f"ни один провайдер не ответил ({', '.join(chain)}): "
                            f"{_short_error(str(last_error)) if last_error else 'нет веток'}")
+        if report.get("capped"):
+            # без пояснения игрок видел бы «локальная не отвечает» и не понял бы, почему внешняя молчит
+            report["error"] = ("дневной лимит внешнего API исчерпан — до завтра отвечает локальная модель, "
+                               f"а она не смогла ({report['error']})")
         raise LLMError(report["error"])
+
+    def _charge(self, prov: str, billed: bool, prompt_est: int, produced: int,
+                got: tuple[int, int] | None) -> None:
+        """Записать расход одной попытки внешней ветки: точно по usage из ответа,
+        нет usage — оценкой по знакам (промпт + всё, что модель выдала).
+        Локальная ветка бесплатна; неотправленный запрос не стоит ничего."""
+        if prov != "external" or not billed:
+            return
+        if got is not None:
+            usage.add_text(*got)
+        else:
+            usage.add_text(prompt_est, estimate_tokens(" " * produced))
 
     async def chat_json(
         self,
@@ -396,11 +477,13 @@ class LLMClient:
         Ответ из одних рассуждений (thinking-модель сожгла лимит) — та же
         ветка повторяется с параметром их отключения, как в chat_stream.
         Ремонт JSON и подбор параметра делят один бюджет: максимум 3 запроса
-        на ветку.
+        на ветку. Каждая принятая попытка внешней ветки попадает в дневной счёт
+        расхода (usage из ответа, нет — оценка по знакам).
         """
         chain = provider_chain("text")
         last_error: Exception | None = None
         self.last_provider = None
+        prompt_est = estimate_tokens("".join(str(m.get("content") or "") for m in messages))
         for prov in chain:
             # как в chat_stream: сработавший параметр идёт сразу, иначе чистый запрос
             extra: dict[str, Any] = dict(self._reasoning_off or {}) if prov == "external" else {}
@@ -422,13 +505,23 @@ class LLMClient:
                         payload["top_p"] = top_p
                     payload.update(extra)
                     requests += 1
+                    billed = False                 # сервер принял запрос: промпт уже оплачен
+                    produced = 0                   # сколько текста и рассуждений выдала эта попытка
+                    got: tuple[int, int] | None = None   # usage из тела ответа
                     try:
                         resp = await session.post("/chat/completions", json=payload)
                         resp.raise_for_status()
-                        msg = resp.json()["choices"][0]["message"]
+                        billed = True
+                        body = resp.json()
+                        got_usage = body.get("usage") if isinstance(body, dict) else None
+                        if isinstance(got_usage, dict) and isinstance(got_usage.get("prompt_tokens"), (int, float)):
+                            got = (int(got_usage["prompt_tokens"]), int(got_usage.get("completion_tokens") or 0))
+                        msg = body["choices"][0]["message"]
                         # content может быть None (отказ по политике у OpenAI-формы)
                         text = msg.get("content") or ""
-                        reasoned = bool(msg.get("reasoning_content") or msg.get("reasoning"))
+                        reasoning_text = msg.get("reasoning_content") or msg.get("reasoning") or ""
+                        produced = len(str(text)) + len(str(reasoning_text))
+                        reasoned = bool(reasoning_text)
                         if not text and reasoned:
                             if prov == "external":
                                 nxt = _next_reasoning_param(extra)
@@ -460,6 +553,9 @@ class LLMClient:
                         if strict:
                             break  # повтор уже был — эта ветка не справилась, фолбэк
                         strict = True
+                    finally:
+                        # каждая принятая попытка внешней ветки оплачена — считаем её
+                        self._charge(prov, billed, prompt_est, produced, got)
             except (httpx.HTTPError, httpx.InvalidURL) as exc:
                 last_error = exc
                 continue  # ветка не смогла даже открыть сессию — фолбэк к следующей

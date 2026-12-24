@@ -31,6 +31,7 @@ import httpx
 
 from .config import config
 from .llm import attribution_headers, provider_chain
+from .usage import usage
 
 STYLES: dict[str, dict[str, Any]] = {
     "zimage": {"steps": 8, "cfg": 1.0, "prefix": "", "sampler": "Euler a",
@@ -334,7 +335,9 @@ async def _draw(game_id: str, prompt_en: str, mode: str) -> dict[str, Any]:
     for prov in provider_chain("image"):
         try:
             if prov == "external":
-                return await _gen_external(game_id, prompt_en, mode)
+                meta = await _gen_external(game_id, prompt_en, mode)
+                usage.add_image()   # внешняя картинка оплачена — в дневной счёт расхода
+                return meta
             return await _gen_local(game_id, prompt_en, mode)
         except Exception as exc:
             failures.append(f"{prov}: {_short(str(exc))}")

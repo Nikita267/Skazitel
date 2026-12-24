@@ -45,6 +45,10 @@ class Config:
     external_kind: str = "openai"            # openai | openrouter — диалект внешнего API
     api_key_env: str = "SKAZITEL_LLM_KEY"
     external_text_timeout: float = 180.0     # сек: дольше — считаем сбоем и делаем фолбэк
+    # Расход внешней ветки (app/usage.py): цены — в любой одной валюте, как у сервиса
+    external_price_in: float = 0.0           # входные токены мастера, за 1 млн
+    external_price_out: float = 0.0          # выходные токены мастера, за 1 млн
+    external_daily_limit: float = 0.0        # общий потолок на день (текст + картинки); 0 — лимита нет
 
     image_provider: str = "local"            # картинки («художник»)
     hybrid_image_primary: str = "external"   # кто первый в hybrid
@@ -54,6 +58,7 @@ class Config:
     image_ext_size: str = "1024x1024"        # размер у внешнего API
     image_ext_key_env: str = "SKAZITEL_IMG_KEY"
     external_image_timeout: float = 240.0
+    image_ext_price: float = 0.0             # картинка внешнего художника, за штуку
 
     # --- Картинки: авто-портреты новых НПС ---
     auto_npc_portraits: bool = True
