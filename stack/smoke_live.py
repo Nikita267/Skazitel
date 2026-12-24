@@ -4,7 +4,10 @@
 Требует поднятого KoboldCpp и сервера (cmd /c start_game.bat). Создаёт
 партию из шаблона, генерирует героя ИИ, полный ход (SSE), «Продолжить»,
 картинку локальным художником; проверяет сейв и удаляет партию за собой.
-Запуск: python stack/smoke_live.py  (~3-4 минуты на локальном железе)."""
+Запуск: python stack/smoke_live.py [адрес сервера]  (по умолчанию
+http://127.0.0.1:8431). Длительность зависит от модели: модель с
+рассуждениями (<think>) думает минутами — один герой на Qwen3.8-27B занял
+293 с, — поэтому потолок одного запроса 15 минут, а не две минуты."""
 import json
 import sys
 import time
@@ -16,7 +19,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-BASE = "http://127.0.0.1:8431"
+BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8431"
+ONE_REQUEST = 900.0          # секунд на один запрос к серверу: генерация идёт минутами
 ok_count = fail_count = 0
 
 
@@ -45,7 +49,7 @@ def sse_events(client, method, url, **kw):
     return 200, out
 
 
-c = httpx.Client(base_url=BASE, timeout=120.0)
+c = httpx.Client(base_url=BASE, timeout=httpx.Timeout(ONE_REQUEST, connect=10.0))
 
 st = c.get("/api/engine/models/status").json()
 check("движок поднят с моделью", (st["up"], bool(st["model"])), (True, True))
@@ -73,7 +77,7 @@ try:
     t0 = time.time()
     code, events = sse_events(c, "POST", f"/api/games/{gid}/turn",
                               json={"action": "осмотреться на площади и спросить о дочери"},
-                              timeout=300.0)
+                              timeout=ONE_REQUEST)
     phases = [json.loads(e["data"]).get("phase") for e in events if e["event"] == "phase"]
     tokens = sum(len(json.loads(e["data"]).get("text", "")) for e in events if e["event"] == "token")
     check("ход: HTTP 200", code, 200)
@@ -86,7 +90,7 @@ try:
     print(f"       ход: {len(events)} событий, {tokens} символов, {time.time()-t0:.1f} с")
 
     t0 = time.time()
-    code, ev2 = sse_events(c, "POST", f"/api/games/{gid}/continue", timeout=300.0)
+    code, ev2 = sse_events(c, "POST", f"/api/games/{gid}/continue", timeout=ONE_REQUEST)
     check("продолжить: токены и done",
           (code, any(e["event"] == "token" for e in ev2), ev2[-1]["event"]),
           (200, True, "done"))
@@ -99,7 +103,7 @@ try:
     check("сейв: state_before у ответа", bool(msgs[-1].get("state_before")))
 
     t0 = time.time()
-    r = c.post(f"/api/games/{gid}/image", json={"mode": "scene"}, timeout=300.0)
+    r = c.post(f"/api/games/{gid}/image", json={"mode": "scene"}, timeout=ONE_REQUEST)
     meta = r.json()
     check("картинка нарисована локально", (r.status_code, meta.get("origin")), (200, "local"))
     print(f"       картинка: {meta.get('file')} ({time.time()-t0:.1f} с)")
