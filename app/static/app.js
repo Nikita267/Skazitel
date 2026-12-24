@@ -993,6 +993,28 @@ const ui = {
 
   exportCard() { window.open(`/api/games/${this.game.id}/export/card`, "_blank"); },
 
+  // ---------- архив партии: сейв с картинками одним файлом ----------
+  exportArchive() { window.open(`/api/games/${this.game.id}/export/archive`, "_blank"); },
+
+  importArchive() { $("#archive-file").click(); },
+
+  async importArchiveFile() {
+    const box = $("#archive-file");
+    const f = box.files && box.files[0];
+    box.value = "";   // тот же файл можно выбрать снова
+    if (!f) return;
+    try {
+      // архив уходит телом запроса как есть: JSON-обёртка только раздует его
+      const r = await fetch("/api/import/archive", { method: "POST", body: f, headers: { "Content-Type": "application/zip" } });
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(readableError(r.status, body.detail));
+      const got = body.imported ? body.imported.images : 0;
+      const lost = body.imported && body.imported.missing ? `, ещё ${body.imported.missing} не нашлось в архиве` : "";
+      this.toast(`Партия «${body.title}» импортирована: картинок ${got}${lost}`, "ok");
+      await this.renderGameList();
+    } catch (e) { this.toast("Импорт не прошёл: " + e.message, "err"); }
+  },
+
   // ---------- достижения (глобальные вехи по всем партиям) ----------
   async openAchievements() {
     let data;
