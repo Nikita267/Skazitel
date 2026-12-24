@@ -252,34 +252,11 @@ async def get_game(game_id: str) -> dict[str, Any]:
     game = storage.load(game_id)
     if not game:
         raise HTTPException(404, "партия не найдена")
-    if _backfill_lore_keywords(game):
-        storage.save(game)  # старые записи получил недостающие ключи — сохраняем один раз
     # секреты участников не покидают сервер: свой секрет клиент получает один раз при входе
     for p in (game.get("mp") or {}).get("players", []):
         p.pop("secret", None)
     game["ctx"] = _ctx_usage(game)
     return game
-
-
-def _backfill_lore_keywords(game: dict[str, Any]) -> bool:
-    """Дополнить ключи записей знаний, созданных до появления разбора по словам.
-
-    Было: «Лариса, старшая инженер» -> ключ ["лариса, старшая инженер"] (в тексте не найдётся).
-    Стало: ["лариса", "инженер", ...]. Портреты и прочие поля не трогаются.
-    """
-    changed = False
-    for e in game.get("lore") or []:
-        title = e.get("title", "")
-        keys = _lore_keywords(title, list(e.get("keywords") or []))
-        # добавляем только новые ключи, существующие не теряем
-        merged = list(e.get("keywords") or [])
-        for k in keys:
-            if k not in merged:
-                merged.append(k)
-        if merged != e.get("keywords"):
-            e["keywords"] = merged[:14]
-            changed = True
-    return changed
 
 
 @router.delete("/api/games/{game_id}")
@@ -364,7 +341,7 @@ async def image(game_id: str, req: ImageReq) -> dict[str, Any]:
     note = " ".join(n for n in (ref_skip, meta.pop("note", "")) if n)
     if turn:
         meta["turn"] = turn   # сцена знает свой ход: по этой метке новелла берёт фон для каждого хода
-    fresh.setdefault("images", []).append(meta)
+    fresh["images"].append(meta)
     storage.save(fresh)
     out = {**meta, "achievements": _achv_public(await _check_achievements())}
     if note:
@@ -881,7 +858,7 @@ async def create_volume(game_id: str) -> dict[str, Any]:
     volume = {"id": _ch_id(), "ts": _now_ts(),
               "turns": [from_idx, from_idx + len(to_archive) - 1],
               "prompt": game.get("memory_prompt", "")}
-    game.setdefault("volumes", []).append(volume)
+    game["volumes"].append(volume)
     storage.save(game)
     return {"volume": volume, "archived": len(to_archive)}
 
@@ -946,7 +923,7 @@ async def post_codex(game_id: str, req: CodexReq) -> dict[str, Any]:
     entry = _clean_codex_entry({"kind": req.kind, "title": req.title, "text": req.text}, "manual")
     if not entry:
         raise HTTPException(400, "kind должен быть location/item/npc, заголовок не пуст")
-    codex = game.setdefault("codex", [])
+    codex = game["codex"]
     if len(codex) >= 60:
         raise HTTPException(400, "в кодексе уже 60 записей")
     codex.append(entry)

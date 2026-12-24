@@ -85,6 +85,7 @@ COMMANDS = [
     ("разметка мастера", ["node", "stack/test_rich.js"]),
     ("ключевые слова лора", [sys.executable, "stack/test_lore.py"]),
     ("подбор знаний мира и кодекса", [sys.executable, "stack/test_lore_match.py"]),
+    ("схема сейва и миграции", [sys.executable, "stack/test_save_schema.py"]),
     ("цепочка провайдеров", [sys.executable, "stack/test_providers.py"]),
     ("кто ответил", [sys.executable, "stack/test_who_answered.py"]),
     ("расходы и потолок", [sys.executable, "stack/test_usage.py"]),

@@ -625,13 +625,13 @@ def _now_ts() -> int:
 
 
 def _ensure_chapters(game: dict[str, Any]) -> list[dict[str, Any]]:
-    """Список глав партии; старому сейву без глав создаём «Главу 1» на месте.
+    """Список глав партии; если реплики мастера есть, а глав нет (партия начата до
+    глав), создаём «Главу 1» на месте.
 
     Пустая партия (нет сообщений мастера) главы не имеет. Созданная глава
     попадает в сейв — сохранение делает вызывающий (обычный storage.save хода).
     """
-    chapters = game.setdefault("chapters", [])
-    game.setdefault("chapter_size", 8)
+    chapters = game["chapters"]
     has_master = any(m.get("role") == "assistant" for m in game.get("messages", []))
     if not chapters and has_master:
         chapters.append({"id": _ch_id(), "title": "Глава 1", "start": 0, "ts": _now_ts()})
@@ -793,7 +793,7 @@ def _apply_npc_lore(game: dict[str, Any], state: dict[str, Any]) -> list[str]:
         note = str(npc.get("note", "")).strip()[:300]
         if not name or name.lower() in {hero_name} | guest_names:
             continue
-        lore = game.setdefault("lore", [])
+        lore = game["lore"]
         # модель часто пишет «Имя, роль»: заголовком оставляем только имя,
         # роль уходит в описание, а ключами становятся и имя, и роль по словам
         title, role = _split_npc_title(name)
@@ -817,7 +817,7 @@ def _apply_codex(game: dict[str, Any], state: dict[str, Any]) -> list[str]:
     записи получают first_chapter активной главы. Возвращает новые заголовки.
     """
     new_titles: list[str] = []
-    codex = game.setdefault("codex", [])
+    codex = game["codex"]
     if len(codex) >= 40:
         return new_titles
     chapters = game.get("chapters") or []
