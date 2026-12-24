@@ -1195,6 +1195,60 @@ def t12_bounds(tc: TestClient) -> None:
     check("границы: настоящая модель не звана ни разу", LEAK["n"] == 0, str(LEAK))
 
 
+# ---------- пункт 8: достижение «Наследник» — две завершённые партии в одной кампании ----------
+def t13_heir(tc: TestClient) -> None:
+    from app import achievements as achv
+    _clean()
+
+    def stat() -> int:
+        return storage.gather_stats().get("campaign_finished", -1)
+
+    def ids(resp) -> list[str]:
+        return [x["id"] for x in (resp.json().get("achievements") or [])]
+
+    check("метрика «завершённые партии одного мира»: без кампаний — 0", stat() == 0, str(stat()))
+    a = _story_party("Первый рассказ", hero="Вея")
+    cid = _world_for(a)["id"]
+    c = storage.load_campaign(cid)
+    b = _join_world(_story_party("Второй рассказ", hero="Тим"), c)
+    third = _join_world(_story_party("Третий рассказ", hero="Лен"), c)   # не завершается
+    solo = _story_party("Одиночная", hero="Яса")
+    d = _story_party("Рассказ другого мира", hero="Пётр")
+    other = _world_for(d)["id"]
+    check("метрика: незавершённые партии мира не считаются", stat() == 0, str(stat()))
+    r = tc.put(f"/api/games/{a['id']}/finish", json={"finished": True})
+    check("первая завершённая партия мира «Наследника» не открывает — приходят прежние вехи; метрика — 1",
+          "heir" not in ids(r) and "first_finish" in ids(r) and "heir" not in storage.load_unlocked() and stat() == 1, f"{ids(r)} {stat()}")
+    tc.put(f"/api/games/{solo['id']}/finish", json={"finished": True})
+    check("метрика: завершённая самостоятельная партия её не поднимает", stat() == 1 and "heir" not in storage.load_unlocked(), str(stat()))
+    tc.put(f"/api/games/{d['id']}/finish", json={"finished": True})
+    check("метрика: завершённые партии разных миров не складываются — берётся лучший мир (1, а не 2)",
+          stat() == 1 and "heir" not in storage.load_unlocked(), str(stat()))
+    r = tc.put(f"/api/games/{b['id']}/finish", json={"finished": True})
+    entry = next((x for x in achv.ACHIEVEMENTS if x["id"] == "heir"), None)
+    check("вторая завершённая партия того же мира открывает «Наследника» — в ответе на завершение и в открытых",
+          "heir" in ids(r) and storage.load_unlocked().get("heir") is not None
+          and achv.evaluate(storage.gather_stats(), storage.load_unlocked()) == [] and stat() == 2, f"{ids(r)} {stat()}")
+    check("веха описана по роадмапу: название, условие, метрика, порог 2",
+          isinstance(entry, dict) and (entry.get("title"), entry.get("desc"), entry.get("metric"), entry.get("goal"))
+          == ("Наследник", "завершить две партии в одной кампании", "campaign_finished", 2), str(entry))
+    icons = (ROOT / "app" / "static" / "icons.js").read_text(encoding="utf-8")
+    check("иконка вехи есть в наборе — экран достижений рисует её через ic()",
+          isinstance(entry, dict) and isinstance(entry.get("icon"), str) and entry["icon"] in icons, str(entry))
+    screen = tc.get("/api/achievements").json()["achievements"]
+    row = next((x for x in screen if x["id"] == "heir"), {})
+    check("экран достижений: «Наследник» на месте — с прогрессом 2 из 2 и датой открытия; следом за «Сагой закрыта»",
+          row.get("progress") == 2 and row.get("goal") == 2 and isinstance(row.get("unlocked"), str) and row["unlocked"]
+          and [x["id"] for x in screen].index("heir") == [x["id"] for x in screen].index("saga_closed") + 1, str(row))
+    r = tc.put(f"/api/games/{b['id']}/finish", json={"finished": False})
+    tc.put(f"/api/games/{b['id']}/finish", json={"finished": True})
+    check("возврат в игру и повторное завершение не выдают веху дважды", "heir" not in ids(r) and ids(tc.put(f"/api/games/{b['id']}/finish", json={"finished": True})) == [])
+    tc.delete(f"/api/campaigns/{cid}")
+    check("кампанию удалили: метрика падает до 1 (партии самостоятельные), но открытая веха остаётся открытой",
+          stat() == 1 and storage.load_unlocked().get("heir") is not None and third.get("id") is not None, str(stat()))
+    check("«Наследник»: настоящая модель не звана ни разу", LEAK["n"] == 0, str(LEAK))
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1215,6 +1269,7 @@ def main() -> int:
             t10_screen_api(tc)
             t11_card(tc)
             t12_bounds(tc)
+            t13_heir(tc)
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
     print(f"\nКампания: {PASS} ok, {FAIL} FAIL")

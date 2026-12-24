@@ -488,7 +488,8 @@ def gather_stats() -> dict[str, int]:
     Один проход по saves/*.json (как list_games), битые файлы пропускаются.
     """
     stats = {"games": 0, "finished": 0, "turns": 0, "rolls": 0, "level": 0,
-             "quests_done": 0, "lore": 0, "images": 0, "heroes": 0}
+             "quests_done": 0, "lore": 0, "images": 0, "heroes": 0, "campaign_finished": 0}
+    finished_in: dict[str, int] = {}   # завершённые партии по мирам кампаний: «Наследнику» нужен лучший мир
     for p in config.saves_dir.glob("*.json"):
         try:
             g = json.loads(p.read_text(encoding="utf-8"))
@@ -499,6 +500,8 @@ def gather_stats() -> dict[str, int]:
             stats["games"] += 1
             if g.get("status") == "finished":
                 stats["finished"] += 1
+                if g.get("campaign_id"):
+                    finished_in[g["campaign_id"]] = finished_in.get(g["campaign_id"], 0) + 1
             msgs = g.get("messages") or []
             # ход = действие игрока (ответ мастера — часть того же хода)
             stats["turns"] += sum(1 for m in msgs if isinstance(m, dict) and m.get("role") == "user")
@@ -515,4 +518,6 @@ def gather_stats() -> dict[str, int]:
         stats["heroes"] = len(list_heroes())
     except Exception:
         pass
+    # мир, в котором завершено больше всего партий: разные миры не складываются
+    stats["campaign_finished"] = max(finished_in.values(), default=0)
     return stats

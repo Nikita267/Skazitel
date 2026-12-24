@@ -25,6 +25,8 @@ ACHIEVEMENTS: list[dict] = [
      "icon": "flag", "metric": "finished", "goal": 1},
     {"id": "saga_closed", "title": "Сага закрыта", "desc": "завершить три партии",
      "icon": "scroll", "metric": "finished", "goal": 3},
+    {"id": "heir", "title": "Наследник", "desc": "завершить две партии в одной кампании",
+     "icon": "userPlus", "metric": "campaign_finished", "goal": 2},
     {"id": "questmaster", "title": "Квестовик", "desc": "закрыть 10 квестов во всех партиях",
      "icon": "check", "metric": "quests_done", "goal": 10},
     {"id": "chronicler", "title": "Летописец", "desc": "собрать 15 записей знаний мира",
