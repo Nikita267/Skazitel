@@ -27,6 +27,7 @@
  "DELETE /api/games/{game_id}",
  "POST /api/games/{game_id}/character",
  "POST /api/games/{game_id}/anchor",
+ "PUT /api/games/{game_id}/ref-portrait",
  "POST /api/games/{game_id}/turn",
  "POST /api/games/{game_id}/dice",
  "POST /api/games/{game_id}/image",

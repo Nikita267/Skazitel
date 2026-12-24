@@ -22,6 +22,7 @@ import bisect
 import itertools
 import os
 import re
+import struct
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -45,6 +46,12 @@ STYLES: dict[str, dict[str, Any]] = {
 
 # допустимые режимы картинок: значение попадает в имя файла на диске
 MODES = ("scene", "portrait", "custom", "npc")
+
+# Опорный портрет героя: портреты локальная ветка рисует через img2img с оглядкой на опору.
+# Сцены — нет: движок переносит внешность только вместе с композицией опоры (живой замер
+# 24.12.2026, KoboldCpp 1.125.1, Z-Image и Qwen-Image). Сила шума там же: до 0,65 лицо остаётся
+# тем же и фон уже следует промпту, с 0,75 — уже другой человек
+REF_STRENGTH = 0.6
 
 # ---------- очередь картинок ----------
 # Кто ставит картинки в очередь и кто кому уступает (меньше — раньше).
@@ -198,24 +205,70 @@ def _save_png(game_id: str, mode: str, raw: bytes, origin: str) -> dict[str, Any
             "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
 
 
-async def _gen_local(game_id: str, prompt_en: str, mode: str) -> dict[str, Any]:
-    """KoboldCpp: локальная SD-модель. Возвращает метаданные с origin='local'."""
-    st = STYLES.get(config.image_style, STYLES["zimage"])
-    body = {
+def _style() -> dict[str, Any]:
+    return STYLES.get(config.image_style, STYLES["zimage"])
+
+
+def _txt2img_body(prompt_en: str) -> dict[str, Any]:
+    st = _style()
+    return {
         "prompt": st["prefix"] + prompt_en,
         "negative_prompt": st["neg"],
         "steps": st["steps"], "cfg_scale": st["cfg"],
         "width": config.image_width, "height": config.image_height,
         "sampler_name": st["sampler"],
     }
+
+
+async def _post_image(path: str, body: dict[str, Any]) -> dict[str, Any]:
     async with httpx.AsyncClient(timeout=httpx.Timeout(600.0)) as http:
-        resp = await http.post(f"{config.sd_base_url}/sdapi/v1/txt2img", json=body)
+        resp = await http.post(f"{config.sd_base_url}{path}", json=body)
         resp.raise_for_status()
-        data = resp.json()
-    if not data.get("images"):
+        return resp.json()
+
+
+def _png_size(raw: bytes) -> tuple[int, int] | None:
+    """Размеры PNG из заголовка IHDR — без декодирования; это не PNG — None."""
+    if len(raw) < 24 or not raw.startswith(b"\x89PNG"):
+        return None
+    return struct.unpack(">II", raw[16:24])
+
+
+def _png_from(data: dict[str, Any]) -> bytes:
+    """Картинка из ответа движка.
+
+    Настоящий KoboldCpp при битой опоре отвечает 200 и пустой строкой вместо картинки
+    (живой замер 24.12.2026): это не картинка, а не справившаяся ветка — иначе на диске
+    оказывался пустой файл.
+    """
+    first = (data.get("images") or [""])[0]
+    raw = base64.b64decode(first) if isinstance(first, str) and first else b""
+    if not raw.startswith(b"\x89PNG"):
         raise RuntimeError("SD-сервер не вернул изображение (занят другой генерацией?)")
-    meta = _save_png(game_id, mode, base64.b64decode(data["images"][0]), "local")
+    return raw
+
+
+async def _gen_local(game_id: str, prompt_en: str, mode: str) -> dict[str, Any]:
+    """KoboldCpp: локальная SD-модель. Возвращает метаданные с origin='local'."""
+    data = await _post_image("/sdapi/v1/txt2img", _txt2img_body(prompt_en))
+    meta = _save_png(game_id, mode, _png_from(data), "local")
     meta["prompt"] = prompt_en
+    return meta
+
+
+async def _gen_local_ref(game_id: str, prompt_en: str, mode: str, ref_png: bytes) -> dict[str, Any]:
+    """KoboldCpp: картинка с оглядкой на опору — тот же txt2img плюс init_images и сила шума.
+
+    Опора должна совпадать по размеру с холстом: движок не масштабирует, а встраивает
+    её в центр холста с полями (живой замер). Размер и формат сверяет вызывающий
+    (games._ref_png) — сюда приходит PNG ровно под config.image_*.
+    """
+    body = _txt2img_body(prompt_en)
+    body["init_images"] = ["data:image/png;base64," + base64.b64encode(ref_png).decode()]
+    body["denoising_strength"] = REF_STRENGTH
+    data = await _post_image("/sdapi/v1/img2img", body)
+    meta = _save_png(game_id, mode, _png_from(data), "local")
+    meta.update(prompt=prompt_en, ref="used")
     return meta
 
 
@@ -312,7 +365,7 @@ async def _gen_external(game_id: str, prompt_en: str, mode: str) -> dict[str, An
 
 
 async def generate(game_id: str, prompt_en: str, mode: str = "scene", *, kind: str = "manual",
-                   label: str = "", job_id: str = "") -> dict[str, Any]:
+                   label: str = "", job_id: str = "", ref_png: bytes | None = None) -> dict[str, Any]:
     """Нарисовать картинку по цепочке провайдеров — через общую очередь.
 
     Очередь (см. ImageQueue) держит картинки строго по одной; kind задаёт место
@@ -320,15 +373,18 @@ async def generate(game_id: str, prompt_en: str, mode: str = "scene", *, kind: s
     (фоновый портрет). Авто-арт одной партии заменяет ждущий авто-арт той же
     партии. label — подпись для индикатора, job_id — свой id задания, чтобы
     клиент мог снять его из очереди.
+
+    ref_png — опорный портрет героя (байты картинки): портрет рисуется с оглядкой
+    на него; для прочих режимов и внешнего API игнорируется.
     """
     if mode not in MODES:
         mode = "scene"
-    return await queue.run(lambda: _draw(game_id, prompt_en, mode), kind=kind, mode=mode,
+    return await queue.run(lambda: _draw(game_id, prompt_en, mode, ref_png), kind=kind, mode=mode,
                            game_id=game_id, label=label, job_id=job_id,
                            supersede=("auto", game_id) if kind == "auto" else None)
 
 
-async def _draw(game_id: str, prompt_en: str, mode: str) -> dict[str, Any]:
+async def _draw(game_id: str, prompt_en: str, mode: str, ref_png: bytes | None = None) -> dict[str, Any]:
     """Цепочка из provider_chain('image'): сначала приоритетная ветка, при сбое —
     следующая (например, внешняя отклонила промпт по цензуре → рисует локальная)."""
     chain = provider_chain("image")
@@ -341,7 +397,7 @@ async def _draw(game_id: str, prompt_en: str, mode: str) -> dict[str, Any]:
                 meta = await _gen_external(game_id, prompt_en, mode)
                 usage.add_image()   # внешняя картинка оплачена — в дневной счёт расхода
             else:
-                meta = await _gen_local(game_id, prompt_en, mode)
+                meta = await _draw_local(game_id, prompt_en, mode, ref_png)
         except Exception as exc:
             failures.append(f"{prov}: {_short(str(exc))}")
             failed.append(prov)
@@ -353,9 +409,24 @@ async def _draw(game_id: str, prompt_en: str, mode: str) -> dict[str, Any]:
     raise ImageGenError("ни одна ветка не нарисовала — " + " | ".join(failures))
 
 
+async def _draw_local(game_id: str, prompt_en: str, mode: str, ref_png: bytes | None) -> dict[str, Any]:
+    """Локальная ветка. Портрет с опорой — через img2img; не вышло (старый движок без img2img,
+    битая опора) — обычный txt2img с пометкой: портрет без опоры лучше, чем никакого."""
+    if not ref_png or mode != "portrait":
+        return await _gen_local(game_id, prompt_en, mode)
+    try:
+        return await _gen_local_ref(game_id, prompt_en, mode, ref_png)
+    except Exception as exc:
+        meta = await _gen_local(game_id, prompt_en, mode)
+        meta["ref"] = "skipped"
+        meta["note"] = (f"по опорному портрету нарисовать не вышло ({_short(str(exc)) or type(exc).__name__}) "
+                        "— портрет нарисован обычным путём")
+        return meta
+
+
 async def _probe_local() -> dict[str, Any]:
     """Пробный фонарь 384x384 локальной ветки (бесплатно, ~1 с) с превью."""
-    st = STYLES.get(config.image_style, STYLES["zimage"])
+    st = _style()
     body = {"prompt": "a small glowing lantern on a table, dark fantasy",
             "negative_prompt": st["neg"], "steps": 4, "cfg_scale": st["cfg"],
             "width": 384, "height": 384, "sampler_name": st["sampler"]}

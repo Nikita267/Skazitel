@@ -341,11 +341,13 @@ async def image(game_id: str, req: ImageReq) -> dict[str, Any]:
         raise HTTPException(400, "некорректный id задания")
     prompt_en = (await translate_scene(req.prompt)) if req.mode == "custom" \
         else await _image_prompt(game, req.mode)
+    # портрет героя — с оглядкой на опорный, если он назначен (сцены опору не используют)
+    ref_png, ref_skip = _ref_png(game) if req.mode == "portrait" else (None, "")
     try:
         meta = await images.generate(
             game_id, prompt_en, req.mode, kind="auto" if req.auto else "manual",
             label=("авто-арт: " if req.auto else "") + _IMAGE_LABELS.get(req.mode, "иллюстрация"),
-            job_id=req.job_id)
+            job_id=req.job_id, ref_png=ref_png)
     except images.ImageQueueCancelled:
         raise HTTPException(409, "задание отменено — картинка снята из очереди")
     except images.ImageGenError as exc:
@@ -356,15 +358,67 @@ async def image(game_id: str, req: ImageReq) -> dict[str, Any]:
     fresh = storage.load(game_id)
     if fresh is None:
         return {**meta, "deleted": True}
+    # «по опоре не вышло, нарисован обычный» — игроку уведомлением, в сейв не пишем
+    note = " ".join(n for n in (ref_skip, meta.pop("note", "")) if n)
     fresh.setdefault("images", []).append(meta)
     storage.save(fresh)
     out = {**meta, "achievements": _achv_public(await _check_achievements())}
+    if note:
+        out["notice"] = note
     if meta.get("origin") == "local" and cap_cut("image"):
         # рисовало локальная ветка, потому что исчерпан дневной лимит — скажем (один раз за день)
         notice = usage.cap_notice()
         if notice:
-            out["notice"] = notice
+            out["notice"] = ((out["notice"] + " ") if out.get("notice") else "") + notice
     return out
+
+
+def _ref_png(game: dict[str, Any]) -> tuple[bytes | None, str]:
+    """Опорный портрет героя: (байты, "") либо (None, почему рисунок будет без опоры).
+
+    Движок не масштабирует опору — встраивает её в центр холста с полями (живой замер),
+    поэтому берём только PNG ровно под config.image_*; внешний API может отдать и не PNG.
+    """
+    name = str(game.get("ref_portrait") or "")
+    if not _IMAGE_NAME_RE.fullmatch(name):
+        return None, ""
+    try:
+        raw = (config.saves_dir / game["id"] / "images" / name).read_bytes()
+    except OSError:
+        return None, ""
+    size = images._png_size(raw)
+    if size is None:
+        return None, "опорный портрет не в PNG — портрет нарисован обычным путём"
+    want = (config.image_width, config.image_height)
+    if size != want:
+        return None, (f"опорный портрет {size[0]}×{size[1]} не совпадает с размером картинок "
+                      f"{want[0]}×{want[1]} — портрет нарисован обычным путём: движок не масштабирует опору")
+    return raw, ""
+
+
+class RefPortraitReq(BaseModel):
+    file: str = ""    # имя картинки из галереи партии; пусто — снять опору
+
+
+@router.put("/api/games/{game_id}/ref-portrait")
+async def put_ref_portrait(game_id: str, req: RefPortraitReq) -> dict[str, Any]:
+    """Назначить картинку партии опорным портретом героя (пустое имя — снять опору).
+
+    Новые портреты героя локальная ветка рисует с оглядкой на неё; сцены опора не
+    трогает, и внешнему API не уходит.
+    """
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    name = str(req.file or "").strip()
+    if name:
+        if not any(im.get("file") == name for im in game.get("images", [])):
+            raise HTTPException(404, "картинка не найдена в этой партии")
+        game["ref_portrait"] = name
+    else:
+        game.pop("ref_portrait", None)
+    storage.save(game)
+    return {"ref_portrait": game.get("ref_portrait")}
 
 
 async def _image_prompt(game: dict[str, Any], mode: str) -> str:
