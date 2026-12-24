@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24">
+  <!-- Сказитель: свиток рассказчика из собственного набора иконок (icons.js, «scroll»)
+       на пергаменте — те же цвета, что и палитра светлой темы приложения -->
+  <rect width="24" height="24" rx="4.5" fill="#f3ead8"/>
+  <rect x="0.5" y="0.5" width="23" height="23" rx="4" fill="none" stroke="#c4b190" stroke-width="1"/>
+  <g transform="translate(2.6 3) scale(0.75)" fill="none" stroke="#2a2320" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M8 21h12a2 2 0 0 0 2-2v-2H10v2a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v3a1 1 0 0 0 1 1h3"/>
+    <path d="M19 17V5a2 2 0 0 0-2-2H4"/>
+    <path d="M15 8h-5M15 12h-5"/>
+  </g>
+</svg>
