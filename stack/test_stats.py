@@ -190,6 +190,12 @@ def leg(kind: str, prov: str) -> dict:
     return usage.stats_view()[kind][prov]
 
 
+def secs(kind: str = "text") -> dict[str, float]:
+    """Суммарное время ответов каждой ветки — числами: _stats() отдаёт живую ссылку,
+    снимок «до» из неё не сделаешь (изменится вместе с «после»)."""
+    return {prov: info["sec"] for prov, info in usage._stats()[kind].items()}
+
+
 # ---------- мастер: стрим ----------
 def t_stream():
     fresh()
@@ -250,11 +256,17 @@ def t_stream_details():
     check("отказ: сбой внешней с пометкой отказа, ответила запасная",
           out == "локальный" and v["fail"] == 1 and v["refused"] == 1 and leg("text", "local")["ok"] == 1
           and usage.stats_view()["fallbacks"]["text"] == 1, str(v))
-    with legs(ext_slow_dead(0.06)):
+    # скорость машины не при делах: берём прирост времени за этот вызов, а не «ровно ноль»
+    # (на раннере CI успешный ответ внешней занял миллисекунду — и проверка падала);
+    # ожидание заведомо дольше собственного времени локальной ветки и на медленном раннере
+    slow = 0.3
+    was = secs()
+    with legs(ext_slow_dead(slow)):
         stream()
-    st = usage._stats()["text"]
-    check("время: ожидание сбойной внешней не приписывается локальной — у той только своё время",
-          st["external"]["fail"] == 2 and st["local"]["sec"] < 0.05 and st["external"]["sec"] == 0.0, str(st))
+    st, now = usage._stats()["text"], secs()
+    check("время: ожидание сбойной внешней не приписывается локальной — у той только своё время; сбойной — тоже",
+          st["external"]["fail"] == 2 and now["local"] - was["local"] < slow
+          and now["external"] == was["external"], f"было {was}, стало {now}")
     fresh()
     set_chain("local")
     with legs(ext_dead):
