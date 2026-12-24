@@ -13,6 +13,12 @@ external_price_in / external_price_out за 1 млн токенов, image_ext_p
 Исчерпанный лимит убирает внешнюю ногу из provider_chain (app/llm.py): запросы
 идут локальной ветке, а движок возвращает локальную модель — как при любом
 возврате к локальной ветке. Об этом игрок узнаёт один раз за день (cap_notice).
+
+Здесь же статистика веток (ключ stats в том же файле): сколько раз ответила каждая
+ветка мастера и художника, сколько сбоев и отказов, среднее время ответа ветки,
+сколько раз сработала запасная. В отличие от расхода в полночь не обнуляется —
+копится до сброса (stat_reset). Время считается самой ветки: ожидание сбойной
+не приписывается той, что выручила.
 """
 from __future__ import annotations
 
@@ -41,6 +47,20 @@ def _count(value: Any) -> int:
         return max(0, int(value))
     except (TypeError, ValueError):
         return 0
+
+
+def _seconds(value: Any) -> float:
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _empty_stats() -> dict[str, Any]:
+    leg = {"ok": 0, "fail": 0, "refused": 0, "sec": 0.0}
+    return {"since": _today(), "fallbacks": {"text": 0, "image": 0},
+            "text": {"local": dict(leg), "external": dict(leg)},
+            "image": {"local": dict(leg), "external": dict(leg)}}
 
 
 def _money(value: float) -> str:
@@ -170,6 +190,71 @@ class Usage:
                 "capped": self.capped(),
                 "prices": {"in": config.external_price_in, "out": config.external_price_out,
                            "image": config.image_ext_price}}
+
+    # --- статистика веток ---
+    def _stats(self) -> dict[str, Any]:
+        """Счётчики веток с нормализацией: битый файл начинает счёт с нуля."""
+        data = self._load()
+        stats = data.get("stats")
+        if not isinstance(stats, dict):
+            stats = data["stats"] = _empty_stats()
+        fallbacks = stats.get("fallbacks")
+        if not isinstance(fallbacks, dict):
+            stats["fallbacks"] = fallbacks = {}
+        for kind in ("text", "image"):
+            bucket = stats.get(kind)
+            if not isinstance(bucket, dict):
+                stats[kind] = bucket = {}
+            fallbacks[kind] = _count(fallbacks.get(kind, 0))
+            for prov in ("local", "external"):
+                leg = bucket.get(prov)
+                if not isinstance(leg, dict):
+                    bucket[prov] = leg = {}
+                for field in ("ok", "fail", "refused"):
+                    leg[field] = _count(leg.get(field, 0))
+                leg["sec"] = _seconds(leg.get("sec", 0.0))
+        if not isinstance(stats.get("since"), str) or not stats["since"]:
+            stats["since"] = _today()
+        return stats
+
+    def stat_call(self, kind: str, answered: str | None, failed: list[str], fallback: bool = False,
+                  seconds: float = 0.0, refused: str | None = None) -> None:
+        """Одно обращение к цепочке веток (text | image): кто ответил, кто не смог.
+
+        Отказ — тоже сбой ветки (fail), отказы считаются отдельным счётчиком.
+        Ответившая и одновременно сбойная ветка (обрыв после первых токенов) —
+        только сбой: ответом не считается. Запасная сработала, если ответила
+        не первая ветка цепочки."""
+        stats = self._stats()
+        for prov in failed:
+            if prov in stats[kind]:
+                stats[kind][prov]["fail"] += 1
+        if refused and refused in stats[kind]:
+            stats[kind][refused]["refused"] += 1
+        if answered and answered not in failed and answered in stats[kind]:
+            leg = stats[kind][answered]
+            leg["ok"] += 1
+            leg["sec"] += _seconds(seconds)
+            if fallback:
+                stats["fallbacks"][kind] += 1
+        self._save()
+
+    def stats_view(self) -> dict[str, Any]:
+        """Статистика для настроек: по ветке — ответы, сбои, отказы, среднее время."""
+        stats = self._stats()
+        out: dict[str, Any] = {"since": stats["since"], "fallbacks": dict(stats["fallbacks"])}
+        for kind in ("text", "image"):
+            out[kind] = {}
+            for prov, leg in stats[kind].items():
+                out[kind][prov] = {"ok": leg["ok"], "fail": leg["fail"], "refused": leg["refused"],
+                                   "avg": round(leg["sec"] / leg["ok"], 1) if leg["ok"] else 0.0}
+        return out
+
+    def stat_reset(self) -> dict[str, Any]:
+        """Статистика — с чистого листа; расход за день в том же файле не трогается."""
+        self._load()["stats"] = _empty_stats()
+        self._save()
+        return self.stats_view()
 
 
 usage = Usage()
