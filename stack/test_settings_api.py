@@ -753,8 +753,8 @@ try:
     print("T20 достижения")
     r = client.get("/api/achievements")
     j = r.json()
-    check("экран достижений: 13 вех с прогрессом",
-          r.status_code == 200 and len(j["achievements"]) == 13
+    check("экран достижений: 14 вех с прогрессом",
+          r.status_code == 200 and len(j["achievements"]) == 14
           and all("progress" in a and "goal" in a for a in j["achievements"]), str(len(j.get("achievements", []))))
     unlocked_before = {a["id"] for a in j["achievements"] if a["unlocked"]}
     check("первая партия уже открыта прошлыми ходами", "first_game" in unlocked_before, True)

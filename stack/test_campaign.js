@@ -729,6 +729,15 @@ const CONTRIBUTION = { id: "c1", title: "Тихая гавань", lore_added: 1
   await ui.delCampaign();
   check("без открытой книги мира удалять нечего", calls.length === 0 && dialogShown === null, [calls, dialogShown]);
 
+  // ---------- пункт 8: достижение «Наследник» ----------
+  reset(); ui.game = solo({ campaign_id: "c1" });
+  answer = (method, url) => (url === "/api/heroes" ? {} : { status: "finished", campaign: CONTRIBUTION,
+    achievements: [{ id: "first_finish", title: "Конец истории", desc: "завершить партию" },
+                   { id: "heir", title: "Наследник", desc: "завершить две партии в одной кампании" }] });
+  await ui.toggleFinish();
+  check("вторая завершённая партия мира: «Наследник» приходит тем же путём, что и остальные вехи, — уведомление в очереди",
+    achv.length === 2 && achv[0].length === 2 && achv[0][1]?.id === "heir" && achv[0][1]?.title === "Наследник", achv);
+
   await tick();
 
   console.log(fails ? `\nПРОВАЛОВ: ${fails}` : "\nВсе проверки пройдены");
