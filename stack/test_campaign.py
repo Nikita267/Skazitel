@@ -8,6 +8,7 @@
 Запуск: python stack/test_campaign.py"""
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import os
@@ -50,14 +51,16 @@ EMPTY = {"hp_change": 0, "gold_change": 0, "xp_award": 0, "inventory_add": [], "
          "quest_updates": [], "npc_updates": [], "scene_en": "", "locations": [], "items": []}
 LEAK = {"n": 0}   # настоящие вызовы модели (мимо фейков) — в наборе их быть не должно
 SEEN = []         # системные промпты, дошедшие до фейкового рассказчика
+ASKS = []         # все вызовы фейкового рассказчика: (history, именованные аргументы)
 
 
 @contextmanager
 def patched():
     """Подменить вызовы модели в обоих доменах конвейера. Рассказчику — короткий рассказ,
-    системный промпт запоминается (SEEN); всё, что мимо фейков, — утечка и провал."""
+    системный промпт запоминается (SEEN), весь вызов — в ASKS; всё, что мимо фейков, — утечка."""
     async def stream(history, **kw):
         SEEN.append(history[0]["content"])
+        ASKS.append((history, kw))
         for tok in ("Маяк ", "горит."):
             yield tok
 
@@ -640,6 +643,255 @@ def t8_world_reaches_model(tc: TestClient) -> None:
     check("кампания: настоящая модель не звана ни разу", LEAK["n"] == 0, str(LEAK))
 
 
+# ---------- пункт 4: вклад в мир при завершении партии ----------
+@contextmanager
+def model(stream):
+    """Подменить рассказчика (итог партии вызывает его же) на время блока; вызовы считаются в ASKS."""
+    async def recording(history, **kw):
+        ASKS.append((history, kw))
+        async for tok in stream(history, **kw):
+            yield tok
+
+    saved = m.llm.chat_stream
+    m.llm.chat_stream = recording
+    try:
+        yield
+    finally:
+        m.llm.chat_stream = saved
+
+
+def _story_party(title: str = "Рассказ о маяке", hp: int = 20, level: int = 3, hero: str = "Вея") -> dict:
+    g = _party(title, hero=hero, lore=[
+        {"title": "Лариса, старшая инженер", "keywords": ["лариса"], "content": "Следит за насосами.", "enabled": True},
+        {"title": "Трактирщик", "keywords": ["трактирщик"], "content": "Хмурый хозяин «Соломы».", "enabled": True, "pinned": True}],
+        codex=[{"id": "k1", "kind": "location", "title": "Маяк", "text": "На скале.", "first_chapter": "", "source": "auto"},
+               {"id": "k2", "kind": "item", "title": "Медный ключ", "text": "Открывает люк.", "first_chapter": "", "source": "auto"}])
+    cur = storage.load(g["id"])
+    if cur["character"]:
+        cur["character"]["hp"] = hp
+        cur["character"]["level"] = level
+    cur["chronicle"] = "Старая хроника: гер пришёл в гавань."
+    cur["messages"] = [{"role": "user", "content": "иду к маяку", "ts": 1},
+                       {"role": "assistant", "content": "Маяк погас.", "ts": 2},
+                       {"role": "user", "content": "зажигаю", "ts": 3},
+                       {"role": "assistant", "content": "Огонь вспыхнул.", "ts": 4}]
+    cur["quests"] = [{"title": "Зажечь маяк", "status": "done", "note": ""},
+                     {"title": "Найти ключ", "status": "active", "note": ""}]
+    storage.save(cur)
+    return cur
+
+
+def _world_for(g: dict, lore: list | None = None, codex: list | None = None) -> dict:
+    from app import campaign as camp
+    c = storage.new_campaign("Тихая гавань", {"name": "Тихая гавань", "description": "Мир гавани."}, "classic")
+    c["lore"] = camp.canon_lore(lore or [])
+    c["codex"] = camp.canon_codex(codex or [])
+    c["games"] = [{"id": g["id"], "title": g["title"], "added_at": "2026-12-24T12:00:00"}]
+    storage.save_campaign(c)
+    cur = storage.load(g["id"])
+    cur["campaign_id"] = c["id"]
+    storage.save(cur)
+    return c
+
+
+def _finish(tc: TestClient, g: dict, finished: bool = True):
+    return tc.put(f"/api/games/{g['id']}/finish", json={"finished": finished})
+
+
+def t9_contribute(tc: TestClient) -> None:
+    from app import campaign as camp
+    from app import gm
+    from app.prompts import ROLES, get_parts
+    _clean()
+    ASKS.clear()
+    g = _story_party()
+    cid = _world_for(g, lore=[{"title": "Трактирщик", "keywords": ["трактирщик"], "content": "Хмур.", "enabled": True}],
+                     codex=[{"id": "k9", "kind": "item", "title": "Медный ключ", "text": "Ключ.", "first_chapter": "", "source": "manual"},
+                            {"id": "k8", "kind": "location", "title": "Гавань", "text": "Порт.", "first_chapter": "", "source": "manual"}])["id"]
+    r = _finish(tc, g)
+    ok = r.status_code == 200
+    body = r.json() if ok else {}
+    contrib = body.get("campaign") or {}
+    check("завершение: 200, статус и достижения как раньше, плюс вклад мира с его размером",
+          ok and body.get("status") == "finished" and "achievements" in body
+          and contrib.get("id") == cid and contrib.get("title") == "Тихая гавань"
+          and (contrib.get("lore_added"), contrib.get("lore_updated"), contrib.get("codex_added"), contrib.get("codex_updated")) == (1, 1, 1, 1),
+          r.text[:400])
+    check("завершение: итог подводит один вызов мастера с ролью «итог партии» и запасом токенов",
+          len(ASKS) == 1 and ASKS[0][1].get("role") == "legacy" and ASKS[0][1].get("max_tokens", 0) >= 350,
+          str([(k.get("role"), k.get("max_tokens")) for _, k in ASKS]))
+    if ASKS:
+        user = ASKS[0][0][1]["content"]
+        check("завершение: летописцу мира даны герой с судьбой, прежняя хроника и последние события",
+              "Вея" in user and "завершил путь" in user and "Старая хроника: гер пришёл в гавань." in user
+              and "Огонь вспыхнул." in user and "иду к маяку" in user, user[:300])
+    check("завершение: промпт итога — редактируемая роль реестра, сборщик берёт её текст",
+          ROLES.get("legacy", {}).get("name") == "Летописец: итог партии"
+          and gm.legacy_messages("Вея", "хроника", "события")[0]["content"] == get_parts("legacy")["system"]
+          and gm.legacy_messages("Вея", "", "события")[1]["content"].count("Вея") == 1, str(ROLES.get("legacy")))
+    saved = storage.load_campaign(cid)
+    entry = saved["chronicle"][0] if len(saved["chronicle"]) == 1 else {}
+    check("завершение: итог мастера записан в летопись мира под заголовком партии",
+          len(saved["chronicle"]) == 1 and entry.get("game_id") == g["id"] and entry.get("title") == "Рассказ о маяке"
+          and entry.get("text") == "Маяк горит." and entry.get("source") == "model" and bool(entry.get("ts")), str(saved["chronicle"]))
+    check("завершение: вклад в ответе называет итог и его источник",
+          contrib.get("summary") == "Маяк горит." and contrib.get("summary_source") == "model", str(contrib)[:300])
+    hero = saved["legacy"][0] if len(saved["legacy"]) == 1 else {}
+    check("завершение: наследие героя — имя, раса, класс, уровень, судьба",
+          {k: hero.get(k) for k in ("game_id", "name", "race", "class", "level", "fate", "companions")}
+          == {"game_id": g["id"], "name": "Вея", "race": "эльф", "class": "лучник", "level": 3, "fate": "завершил путь", "companions": []}
+          and bool(hero.get("ts")) and contrib.get("legacy", {}).get("name") == "Вея", str(saved["legacy"]))
+    by = {e["title"]: e for e in saved["lore"]}
+    check("завершение: канон знаний — новая запись добавлена, у совпавшей остался более длинный текст; флаги канона не тронуты",
+          [e["title"] for e in saved["lore"]] == ["Трактирщик", "Лариса, старшая инженер"]
+          and by["Трактирщик"]["content"] == "Хмурый хозяин «Соломы»." and by["Трактирщик"]["pinned"] is False
+          and by["Лариса, старшая инженер"]["pinned"] is False, str(saved["lore"]))
+    kc = {e["title"]: e for e in saved["codex"]}
+    check("завершение: канон кодекса — новая запись добавлена, у совпавшей остался более длинный текст",
+          [e["title"] for e in saved["codex"]] == ["Медный ключ", "Гавань", "Маяк"]
+          and kc["Медный ключ"]["text"] == "Открывает люк." and kc["Гавань"]["text"] == "Порт.", str(saved["codex"]))
+    loaded = storage.load(g["id"])
+    check("завершение: партия не тронута, кроме статуса",
+          loaded["status"] == "finished" and len(loaded["messages"]) == 4 and [e["title"] for e in loaded["lore"]] == ["Лариса, старшая инженер", "Трактирщик"]
+          and loaded["chronicle"] == "Старая хроника: гер пришёл в гавань." and loaded["campaign_id"] == cid, "")
+    row = storage.list_campaigns()[0]
+    check("завершение: сводка кампании называет героя и считает итог",
+          row["heroes"] == ["Вея"] and row["chronicle"] == 1 and row["games"] == 1, str(row))
+
+    # возврат в игру не трогает мир; повторное завершение обновляет записи, а не дублирует
+    shot = storage.load_campaign(cid)
+    r2 = _finish(tc, g, finished=False)
+    check("возврат в игру: как раньше — без вклада, мир не изменился",
+          r2.status_code == 200 and "campaign" not in r2.json() and storage.load_campaign(cid) == shot, r2.text[:200])
+
+    async def second(history, **kw):
+        yield "ВТОРОЙ ИТОГ"
+
+    asks = len(ASKS)
+    with model(second):
+        r3 = _finish(tc, g)
+    again = storage.load_campaign(cid)
+    check("повторное завершение: итог, наследие и канон обновлены по id партии — без дублей",
+          r3.status_code == 200 and len(ASKS) == asks + 1 and len(again["chronicle"]) == 1
+          and again["chronicle"][0]["text"] == "ВТОРОЙ ИТОГ" and len(again["legacy"]) == 1
+          and len(again["lore"]) == 2 and len(again["codex"]) == 3
+          and r3.json()["campaign"]["lore_added"] == 0 and r3.json()["campaign"]["lore_updated"] == 0,
+          f"итогов {len(again['chronicle'])} {again['chronicle']}, наследие {len(again['legacy'])}, знаний {len(again['lore'])}, "
+          f"кодекс {len(again['codex'])}, вызовов {len(ASKS) - asks}, вклад {r3.json().get('campaign')}"[:700])
+
+    async def broken(history, **kw):
+        raise LLMError("движок лёг")
+        yield  # noqa: B901 — делающий генератор
+
+    asks = len(ASKS)
+    dead = _story_party("Гибель героя", hp=0, hero="Тим")
+    _world_for(dead)
+    with model(broken):
+        r4 = _finish(tc, dead)
+    c4 = storage.load_campaign(storage.load(dead["id"])["campaign_id"])
+    fb = r4.json().get("campaign", {})
+    check("сбой модели: партия всё равно завершена, итог записан кратко и помечен запасным",
+          r4.status_code == 200 and fb.get("summary_source") == "fallback" and len(ASKS) == asks + 1
+          and bool(c4["chronicle"]) and c4["chronicle"][0]["source"] == "fallback"
+          and "Тим" in fb.get("summary", "") and fb.get("summary") == c4["chronicle"][0]["text"],
+          f"{r4.status_code} {str(fb)[:300]} {c4['chronicle']}")
+    check("сбой модели: запасной итог говорит о ходе дел без мастера — квесты и ходы",
+          "выполнено 1" in fb.get("summary", "") and "Ходов: 2" in fb.get("summary", ""), fb.get("summary"))
+    check("погибший герой (здоровье 0) оставляет наследие «пал»",
+          bool(c4["legacy"]) and c4["legacy"][0]["fate"] == "пал" and c4["legacy"][0]["name"] == "Тим", str(c4["legacy"]))
+
+    async def slow(history, **kw):
+        await asyncio.sleep(1.0)
+        yield "поздно"
+
+    asks = len(ASKS)
+    late = _story_party("Долий итог")
+    _world_for(late)
+    keep = camp.LEGACY_TIMEOUT
+    camp.LEGACY_TIMEOUT = 0.05
+    try:
+        with model(slow):
+            r5 = _finish(tc, late)
+    finally:
+        camp.LEGACY_TIMEOUT = keep
+    check("таймаут модели: мастер думает дольше лимита — краткий итог, партия завершена",
+          r5.status_code == 200 and r5.json()["campaign"]["summary_source"] == "fallback", r5.text[:200])
+
+    async def blank(history, **kw):
+        yield "   "
+
+    asks = len(ASKS)
+    quiet = _story_party("Пустой ответ")
+    _world_for(quiet)
+    with model(blank):
+        r6 = _finish(tc, quiet)
+    check("пустой ответ модели (лимит ушёл на рассуждения) — краткий итог",
+          r6.status_code == 200 and r6.json()["campaign"]["summary_source"] == "fallback"
+          and bool(r6.json()["campaign"]["summary"]), r6.text[:200])
+
+    async def huge(history, **kw):
+        yield "я" * 5000
+
+    asks = len(ASKS)
+    big = _story_party("Длинный итог")
+    _world_for(big)
+    with model(huge):
+        r7 = _finish(tc, big)
+    check("итог длиннее предела обрезан",
+          r7.status_code == 200 and len(r7.json()["campaign"]["summary"]) == camp.LEGACY_MAX, str(len(r7.json().get("campaign", {}).get("summary", ""))))
+
+    bare = storage.new_game("Без героя", "dark_fantasy")
+    storage.save(bare)   # new_game на диск не пишет
+    _world_for(bare)
+    asks = len(ASKS)
+    r8 = _finish(tc, bare)
+    check("партия без героя и истории: вклад только каноном, модель не зовётся, наследия и итога нет",
+          r8.status_code == 200 and len(ASKS) == asks and r8.json()["campaign"]["legacy"] is None
+          and r8.json()["campaign"]["summary"] == "" and r8.json()["campaign"]["summary_source"] == "none"
+          and storage.load_campaign(storage.load(bare["id"])["campaign_id"])["chronicle"] == [], r8.text[:300])
+
+    together = _story_party("Вместе", hero="Вед")
+    together["companion"] = {"name": "Тим", "personality": "ворчит"}
+    together["mp"] = {"invite_token": "токен-1", "round": 3, "pending": [], "players": [
+        {"player_id": "p1", "secret": "s1", "name": "Вед", "is_host": True, "hero": None},
+        {"player_id": "p2", "secret": "s2", "name": "Лена", "is_host": False, "hero": {"name": "Яса"}},
+        {"player_id": "p3", "secret": "s3", "name": "Зритель", "is_host": False, "hero": None, "spectator": True}]}
+    storage.save(together)
+    _world_for(together)
+    r9 = _finish(tc, together)
+    heirs = storage.load_campaign(storage.load(together["id"])["campaign_id"])["legacy"]
+    check("спутники героя — в наследии: герои гостей мультиплеера и спутник партии, без ведущего и наблюдателей",
+          r9.status_code == 200 and heirs[0]["name"] == "Вед" and heirs[0]["companions"] == ["Тим", "Яса"], str(heirs))
+
+    alone = _story_party("Одиночная")
+    asks = len(ASKS)
+    r10 = _finish(tc, alone)
+    check("самостоятельная партия: завершение как раньше — без вклада и вызова модели",
+          r10.status_code == 200 and "campaign" not in r10.json() and len(ASKS) == asks, r10.text[:200])
+    lost = _story_party("Пропавший мир")
+    lost["campaign_id"] = "000000000000"
+    storage.save(lost)
+    r11 = _finish(tc, lost)
+    check("мир кампании пропал: партия завершается как самостоятельная",
+          r11.status_code == 200 and "campaign" not in r11.json() and len(ASKS) == asks, r11.text[:200])
+
+    keep_lore, keep_codex = camp.CAMPAIGN_LORE, camp.CAMPAIGN_CODEX
+    camp.CAMPAIGN_LORE, camp.CAMPAIGN_CODEX = 3, 3
+    try:
+        full = _story_party("Полный мир")
+        _world_for(full, lore=[{"title": f"Старое {i}", "keywords": [f"старое {i}"], "content": "Текст."} for i in range(3)],
+                    codex=[{"id": f"o{i}", "kind": "item", "title": f"Старая вещь {i}", "text": "Текст."} for i in range(3)])
+        r12 = _finish(tc, full)
+        c12 = storage.load_campaign(storage.load(full["id"])["campaign_id"])
+        check("канон полон: новые записи сверх предела не добавляются, совпавшие обновляются",
+              r12.status_code == 200 and len(c12["lore"]) == 3 and len(c12["codex"]) == 3
+              and r12.json()["campaign"]["lore_added"] == 0 and r12.json()["campaign"]["codex_added"] == 0
+              and len(c12["chronicle"]) == 1, f"{r12.status_code} {len(c12['lore'])} {len(c12['codex'])}")
+    finally:
+        camp.CAMPAIGN_LORE, camp.CAMPAIGN_CODEX = keep_lore, keep_codex
+    check("вклад: настоящая модель не звана ни разу", LEAK["n"] == 0, str(LEAK))
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -656,6 +908,7 @@ def main() -> int:
             t6_wizard_flag(tc)
             t7_world_in_prompt(tc)
             t8_world_reaches_model(tc)
+            t9_contribute(tc)
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
     print(f"\nКампания: {PASS} ok, {FAIL} FAIL")

@@ -220,10 +220,11 @@ const ui = {
   },
 
   // ================= диалоги (вместо confirm/prompt) =================
-  dialog({ title, text, ok = "ОК", danger = false, input = null }) {
+  dialog({ title, text, ok = "ОК", danger = false, input = null, check = null }) {
     return new Promise((resolve) => {
       const modal = $("#dialog");
       const ta = $("#dlg-input");
+      const checkRow = $("#dlg-check-row"), checkEl = $("#dlg-check"), checkLabel = $("#dlg-check-label");
       $("#dlg-title").textContent = title;
       $("#dlg-text").textContent = text || "";
       $("#dlg-text").hidden = !text;
@@ -234,6 +235,12 @@ const ui = {
         ta.hidden = false; ta.value = input.value || "";
         ta.placeholder = input.placeholder || "";
       } else ta.hidden = true;
+      // галочка под текстом ({label, value}): согласие возвращает её состояние объектом {checked}
+      if (check) {
+        checkLabel.textContent = check.label || "";
+        checkEl.checked = check.value !== false;
+        checkRow.hidden = false;
+      } else checkRow.hidden = true;
       modal.hidden = false;
       const prevKeydown = document.onkeydown;
       const prevFocus = document.activeElement;
@@ -244,7 +251,7 @@ const ui = {
         prevFocus?.focus?.();
         resolve(val);
       };
-      okBtn.onclick = () => done(input ? ta.value : true);
+      okBtn.onclick = () => done(input ? ta.value : (check ? { checked: checkEl.checked } : true));
       $("#dlg-cancel").onclick = () => done(input ? null : false);
       modal.onclick = (e) => { if (e.target === modal) done(input ? null : false); };
       document.onkeydown = (e) => {
@@ -352,6 +359,7 @@ const ui = {
     const g = this.game;
     if (!g) return;
     const finished = (g.status || "active") === "finished";
+    if (!finished && g.campaign_id) return this._finishInCampaign();   // мир запоминает партию — мастер подводит итог
     try {
       const r = await api.req("PUT", `/api/games/${g.id}/finish`, { finished: !finished });
       g.status = r.status;
@@ -359,6 +367,55 @@ const ui = {
       this._achvToasts(r.achievements || []);
       this.toast(finished ? "Партия снова в игре" : "Партия завершена — она в списке «Завершённые»", "ok");
     } catch (e) { this.toast(e.message, "err"); }
+  },
+
+  async _finishInCampaign() {
+    const g = this.game;
+    const ok = await this.dialog({
+      title: "Завершить партию?", ok: "Завершить",
+      text: "Мир запомнит партию: знания и кодекс пополнят канон, а в летописи мира останутся итог и наследие героя. Мастер подводит итог — это может занять до минуты.",
+      check: { label: "Сохранить героя в библиотеку", value: !!g.character },
+    });
+    if (!ok) return;
+    const btn = $("#btn-finish");
+    btn.innerHTML = ic("flag") + "Завершаем — мастер подводит итог…";
+    this.setBusy(true);
+    let r;
+    try {
+      r = await api.req("PUT", `/api/games/${g.id}/finish`, { finished: true });
+    } catch (e) {
+      this.setBusy(false);
+      this._syncFinishBtn();
+      this.toast(e.message, "err");
+      return;
+    }
+    g.status = r.status;
+    this.setBusy(false);
+    this._syncFinishBtn();
+    this._achvToasts(r.achievements || []);
+    if (ok.checked && g.character?.name) {
+      try {
+        const h = await api.req("POST", "/api/heroes", { character: g.character });
+        this._achvToasts(h.achievements || []);
+      } catch (e) { this.toast(`Герой не сохранился в библиотеку: ${e.message}`, "err"); }
+    }
+    this.toast(this._campaignFinishText(r.campaign), r.campaign?.summary_source === "fallback" ? "info" : "ok");
+  },
+
+  _campaignFinishText(c) {
+    if (!c) return "Партия завершена — она в списке «Завершённые»";
+    const total = (a, b) => (a || 0) + (b || 0);
+    const what = [];
+    const lore = total(c.lore_added, c.lore_updated), codex = total(c.codex_added, c.codex_updated);
+    if (lore) what.push(`${lore} ${fmt.plural(lore, "знание", "знания", "знаний")} мира`);
+    if (codex) what.push(`${codex} ${fmt.plural(codex, "запись", "записи", "записей")} кодекса`);
+    if (c.summary) what.push("итог и наследие героя");
+    let text = what.length ? `Партия завершена. Мир запомнил: ${what.join(", ")}.`
+                           : "Партия завершена. Нового для мира в ней не было.";
+    if (c.summary_source === "fallback") {
+      text += " Итог записан кратко — мастер не ответил; поправьте его на экране кампании.";
+    }
+    return text;
   },
 
   _syncFinishBtn() {

@@ -43,24 +43,31 @@ let answer = null;       // (method, url, body) => ответ; бросает {m
 const api = { req: async (method, url, body) => { calls.push([method, url, body]); return answer(method, url, body); } };
 const toasts = [];
 const opened = [];
-let dialogAnswer = true, dialogShown = null;
+let dialogAnswer = true, dialogShown = null, dialogChecked = true;
 const sandbox = {
-  $, api, LS: { set: () => {} }, document: { querySelector: () => ({ value: "ai" }) }, location: { href: "" },
+  $, api, LS: { set: () => {} }, document: { querySelector: () => ({ value: "ai" }), onkeydown: null, activeElement: null },
+  location: { href: "" }, nextFrame: (fn) => fn(), ic: (name) => `<i data-ic="${name}"></i>`,
+  fmt: { plural: (n, one, few, many) => (n % 10 === 1 && n % 100 !== 11 ? one : (n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? few : many)) },
   __toast: (text, kind) => toasts.push([text, kind]),
 };
 sandbox.window = sandbox;
 
-const methods = ["  async createGame() {", "  async showSetup() {", "  async campaignStart() {", "  _mpSetup() {"];
+const methods = ["  async createGame() {", "  async showSetup() {", "  async campaignStart() {", "  _mpSetup() {",
+  "  dialog({ title,", "  async toggleFinish() {", "  async _finishInCampaign() {", "  _campaignFinishText(c) {"];
 const ui = vm.runInContext("({" + methods.map(cut).join(",\n") + ",\n  toast(text, kind) { __toast(text, kind); }})", vm.createContext(sandbox));
 ui.show = () => {};
 ui.selectedTemplate = "last_light"; ui.selectedSetting = "dark_fantasy"; ui.selectedMode = "classic";
 ui.renderSettings = async () => {}; ui.renderModes = async () => {}; ui.renderTemplates = async () => {};
-ui.dialog = async (opt) => { dialogShown = opt; return dialogAnswer; };
 ui.openCharScreen = (...a) => opened.push(["char", ...a]);
 ui._mpStop = () => {}; ui._mpNotifyLabel = () => {}; ui._mpRenderRoster = () => {}; ui._mpWait = () => {}; ui._mpConnect = () => {};
 ui._mpCredsFor = () => null;
 ui._mpSelf = () => (ui.game?.mp?.players || []).find((p) => p.player_id === ui.mp?.player_id) || null;
 ui._mpIsGuest = () => !!(ui.game?.mp && ui.mp && ui._mpSelf() && !ui._mpSelf().is_host);
+const busy = [], synced = { n: 0 }, achv = [];
+ui.setBusy = (on) => busy.push(on);
+ui._syncFinishBtn = () => { synced.n += 1; };
+ui._achvToasts = (list) => achv.push(list);
+const realDialog = ui.dialog;   // в группах, где диалог не предмет проверки, он подменяется ответом
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const reset = () => {
@@ -68,9 +75,13 @@ const reset = () => {
   calls.length = 0; toasts.length = 0; opened.length = 0; dialogShown = null; dialogAnswer = true;
   answer = () => ({});
   ui.game = null; ui.mp = null; ui.pendingGameId = ""; ui.pendingGameIsNew = false;
+  ui.dialog = async (opt) => { dialogShown = opt; return dialogAnswer === false ? false : (opt.check ? { checked: dialogChecked } : true); };   // как настоящий: с галочкой согласие — объект
+  busy.length = 0; synced.n = 0; achv.length = 0; dialogChecked = true;
 };
-const solo = () => ({ id: "game11111111", title: "Таверна", status: "active", campaign_id: "", messages: [], mp: undefined });
+const solo = (extra = {}) => ({ id: "game11111111", title: "Таверна", status: "active", campaign_id: "", character: { name: "Вея", race: "эльф" }, messages: [], mp: undefined, ...extra });
 const err = (status, message) => Object.assign(new Error(message), { status });
+const CONTRIBUTION = { id: "c1", title: "Тихая гавань", lore_added: 1, lore_updated: 1, codex_added: 0, codex_updated: 1,
+  legacy: { name: "Вея" }, summary: "Маяк снова горит.", summary_source: "model" };
 
 (async () => {
   // ---------- разметка ----------
@@ -80,7 +91,7 @@ const err = (status, message) => Object.assign(new Error(message), { status });
     html.indexOf('id="master-pick"') < html.indexOf('id="campaign-on"') && /<h3 class="section-title">Кампания<\/h3>/.test(html), null);
   check("в меню партии, в группе «Мир», есть кнопка «Начать кампанию»",
     /<button id="btn-campaign" data-onclick="campaignStart"><span data-ic="book"><\/span>Начать кампанию<\/button>/.test(html), null);
-  check("кэш-бастер статики поднят", !/\?v=69\b/.test(html) && (html.match(/\?v=70\b/g) || []).length === 3, null);
+  check("кэш-бастер статики поднят во всех трёх местах", !/\?v=(69|70)\b/.test(html) && (html.match(/\?v=71\b/g) || []).length === 3, null);
 
   // ---------- мастер: флажок уходит в запрос ----------
   reset();
@@ -170,6 +181,124 @@ const err = (status, message) => Object.assign(new Error(message), { status });
   ui._mpSetup();
   check("мультиплеер, гость: кнопку не показывает — кампанию начинает ведущий",
     $("#btn-campaign").hidden === true && $("#btn-finish").hidden === true, $("#btn-campaign").hidden);
+
+  // ---------- пункт 4: завершение партии кампании ----------
+  check("в диалоге есть строка с галочкой",
+    /<label class="field inline" id="dlg-check-row" hidden><input type="checkbox" id="dlg-check"><span id="dlg-check-label"><\/span><\/label>/.test(html), null);
+  reset();
+  ui.dialog = realDialog;
+  let p = ui.dialog({ title: "Завершить?", ok: "Завершить", text: "Текст", check: { label: "Сохранить героя в библиотеку", value: true } });
+  const shown = { row: $("#dlg-check-row").hidden, label: $("#dlg-check-label").textContent, checked: $("#dlg-check").checked, input: $("#dlg-input").hidden };
+  $("#dlg-ok").onclick();
+  const agreed = await p;
+  check("диалог с галочкой: строка видна, подпись и начальное состояние — из запроса, поле ввода скрыто",
+    shown.row === false && shown.label === "Сохранить героя в библиотеку" && shown.checked === true && shown.input === true, shown);
+  check("согласие возвращает состояние галочки объектом (истинно, как и раньше)", agreed && typeof agreed === "object" && agreed.checked === true, agreed);
+  p = ui.dialog({ title: "Т", check: { label: "Галочка", value: false } });
+  const off = $("#dlg-check").checked;
+  $("#dlg-cancel").onclick();
+  const declined = await p;
+  check("галочка выключена, когда значение false; отмена возвращает false", off === false && declined === false, [off, declined]);
+  p = ui.dialog({ title: "Т", text: "Без галочки" });
+  const noRow = $("#dlg-check-row").hidden;
+  $("#dlg-ok").onclick();
+  const plain = await p;
+  check("без галочки строка скрыта, согласие — как раньше, true", noRow === true && plain === true, [noRow, plain]);
+  p = ui.dialog({ title: "Т", input: { value: "текст", placeholder: "" } });
+  $("#dlg-input").value = "введённое";
+  $("#dlg-ok").onclick();
+  check("диалог с полем ввода по-прежнему возвращает текст", (await p) === "введённое", null);
+
+  // ---------- завершение: маршрут по состоянию партии ----------
+  reset(); ui.game = solo();
+  answer = (method, url) => ({ status: "finished", achievements: [] });
+  await ui.toggleFinish();
+  check("самостоятельная партия завершается как раньше — без диалога",
+    calls.length === 1 && calls[0][0] === "PUT" && calls[0][2].finished === true && dialogShown === null
+    && toasts.length === 1 && toasts[0][0] === "Партия завершена — она в списке «Завершённые»", [calls, toasts]);
+  reset(); ui.game = solo({ status: "finished", campaign_id: "c1" });
+  await ui.toggleFinish();
+  check("завершённая партия кампании возвращается в игру как раньше",
+    calls.length === 1 && calls[0][2].finished === false && dialogShown === null && toasts[0][0] === "Партия снова в игре", [calls, toasts]);
+
+  reset(); ui.game = solo({ campaign_id: "c1" });
+  dialogAnswer = false;
+  await ui.toggleFinish();
+  check("партия кампании: сначала диалог, в нём галочка «Сохранить героя в библиотеку»; отказ — без запроса",
+    !!dialogShown && /Мир запомнит партию/.test(dialogShown.text) && /до минуты/.test(dialogShown.text)
+    && dialogShown.check?.label === "Сохранить героя в библиотеку" && dialogShown.check?.value === true
+    && calls.length === 0, [dialogShown, calls]);
+
+  // ---------- завершение партии кампании: запрос, состояние, уведомление ----------
+  let release;
+  reset(); ui.game = solo({ campaign_id: "c1" });
+  answer = (method, url) => (url === "/api/heroes"
+    ? { id: "h1", character: {}, achievements: [{ id: "hero_maker" }] }
+    : new Promise((ok) => { release = () => ok({ status: "finished", achievements: [{ id: "first_finish" }], campaign: CONTRIBUTION }); }));
+  const finishing = ui.toggleFinish();
+  await tick();
+  const waiting = { label: $("#btn-finish").innerHTML, busy: busy.slice(), disabledAtWait: busy.includes(true) };
+  release();
+  await finishing;
+  check("пока мастер подводит итог: кнопка «Завершаем…», интерфейс занят",
+    /Завершаем — мастер подводит итог/.test(waiting.label) && waiting.disabledAtWait === true, waiting);
+  check("запрос завершения ушёл с finished:true, затем герой — в библиотеку",
+    calls.length === 2 && calls[0][0] === "PUT" && calls[0][1] === "/api/games/game11111111/finish" && calls[0][2].finished === true
+    && calls[1][0] === "POST" && calls[1][1] === "/api/heroes" && calls[1][2].character.name === "Вея", calls);
+  check("после ответа: интерфейс свободен, кнопка восстановлена, статус партии обновлён",
+    busy.join(",") === "true,false" && synced.n === 1 && ui.game.status === "finished", [busy, synced, ui.game.status]);
+  check("достижения пришлись из обоих ответов", achv.length === 2 && achv[0][0]?.id === "first_finish" && achv[1][0]?.id === "hero_maker", achv);
+  check("уведомление называет мир и размер вклада",
+    toasts.length === 1 && toasts[0][1] === "ok"
+    && toasts[0][0] === "Партия завершена. Мир запомнил: 2 знания мира, 1 запись кодекса, итог и наследие героя.", toasts);
+
+  reset(); ui.game = solo({ campaign_id: "c1" });
+  ui.dialog = async (opt) => ({ checked: false });   // галочку сняли
+  answer = (method, url) => (url === "/api/heroes" ? {} : { status: "finished", achievements: [], campaign: CONTRIBUTION });
+  await ui.toggleFinish();
+  check("снятая галочка: герой в библиотеку не сохраняется", calls.length === 1 && calls[0][1].endsWith("/finish"), calls);
+
+  reset(); ui.game = solo({ campaign_id: "c1", character: null });
+  await ui.toggleFinish();
+  check("без героя галочка по умолчанию выключена, в библиотеку ничего не уходит",
+    dialogShown?.check?.value === false && calls.length === 1, [dialogShown?.check, calls]);
+
+  reset(); ui.game = solo({ campaign_id: "c1" });
+  answer = () => ({ status: "finished", achievements: [], campaign: { ...CONTRIBUTION, summary: "Тим — пал. Ходов: 2.", summary_source: "fallback" } });
+  await ui.toggleFinish();
+  check("запасной итог: уведомление спокойнее (info) и предлагает поправить итог на экране кампании",
+    toasts.length === 1 && toasts[0][1] === "info" && /Итог записан кратко — мастер не ответил/.test(toasts[0][0])
+    && /поправьте его на экране кампании/.test(toasts[0][0]), toasts);
+
+  reset(); ui.game = solo({ campaign_id: "c1" });
+  answer = () => { throw err(500, "внутренняя ошибка"); };
+  await ui.toggleFinish();
+  check("сбой завершения: интерфейс свободен, кнопка восстановлена, уведомление об ошибке, герой не сохраняется",
+    busy.join(",") === "true,false" && synced.n === 1 && toasts.length === 1 && toasts[0][1] === "err"
+    && toasts[0][0] === "внутренняя ошибка" && calls.length === 1 && ui.game.status === "active", [busy, synced, toasts, calls]);
+
+  reset(); ui.game = solo({ campaign_id: "c1" });
+  answer = (method, url) => { throw err(0, url === "/api/heroes" ? "библиотека недоступна" : "ошибка"); };
+  answer = (method, url) => {
+    if (url === "/api/heroes") throw err(0, "библиотека недоступна");
+    return { status: "finished", achievements: [], campaign: CONTRIBUTION };
+  };
+  await ui.toggleFinish();
+  check("библиотека не ответила: об этом сказано отдельно, завершение и уведомление о вкладе на месте",
+    toasts.length === 2 && toasts[0][1] === "err" && /Герой не сохранился в библиотеку: библиотека недоступна/.test(toasts[0][0])
+    && toasts[1][1] === "ok" && /Мир запомнил/.test(toasts[1][0]), toasts);
+
+  const text = (c) => ui._campaignFinishText(c);
+  check("текст вклада: 1 — «знание», 3 — «знания», 11 — «знаний»; только обновления тоже считаются",
+    text({ ...CONTRIBUTION, lore_added: 1, lore_updated: 0, codex_added: 0, codex_updated: 0 }).includes("1 знание мира")
+    && text({ ...CONTRIBUTION, lore_added: 2, lore_updated: 1, codex_added: 0, codex_updated: 0 }).includes("3 знания мира")
+    && text({ ...CONTRIBUTION, lore_added: 0, lore_updated: 11, codex_added: 0, codex_updated: 0 }).includes("11 знаний мира")
+    && text({ ...CONTRIBUTION, lore_added: 0, lore_updated: 0, codex_added: 4, codex_updated: 2 }).includes("6 записей кодекса"), null);
+  check("текст вклада: без итога (партия без героя) — только знания; без новизны — «нового не было»; без вклада — обычное уведомление",
+    text({ ...CONTRIBUTION, summary: "", summary_source: "none" }) === "Партия завершена. Мир запомнил: 2 знания мира, 1 запись кодекса."
+    && text({ ...CONTRIBUTION, lore_added: 0, lore_updated: 0, codex_added: 0, codex_updated: 0, summary: "" }) === "Партия завершена. Нового для мира в ней не было."
+    && text(null) === "Партия завершена — она в списке «Завершённые»", null);
+  check("текст вклада называет мир из ответа сервера", !/Тихая гавань/.test(text(CONTRIBUTION)) && typeof text(CONTRIBUTION) === "string", null);
   await tick();
 
   console.log(fails ? `\nПРОВАЛОВ: ${fails}` : "\nВсе проверки пройдены");

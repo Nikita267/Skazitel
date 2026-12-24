@@ -1156,14 +1156,25 @@ async def put_favorite(game_id: str, req: FavoriteReq) -> dict[str, Any]:
 
 @router.put("/api/games/{game_id}/finish")
 async def put_finish(game_id: str, req: FinishReq) -> dict[str, Any]:
-    """Пометить партию завершённой (или вернуть в игру) — как в StoryForge."""
+    """Пометить партию завершённой (или вернуть в игру) — как в StoryForge.
+
+    Партия кампании при завершении оставляет миру вклад — знания, кодекс, итог и
+    наследие героя (app/campaign.py); ответ называет его размер.
+    """
     game = storage.load(game_id)
     if not game:
         raise HTTPException(404, "партия не найдена")
     game["status"] = "finished" if req.finished else "active"
     storage.save(game)
     fresh = await _check_achievements() if req.finished else []
-    return {"status": game["status"], "achievements": _achv_public(fresh)}
+    out: dict[str, Any] = {"status": game["status"], "achievements": _achv_public(fresh)}
+    if req.finished and game.get("campaign_id"):
+        # домен кампании сам зависит от games (create_game, put_finish) — импорт внутри функции
+        from . import campaign
+        world = await campaign.contribute(game)
+        if world:
+            out["campaign"] = world
+    return out
 
 
 # ---------- генератор находок ----------

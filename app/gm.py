@@ -250,6 +250,27 @@ async def summarize_chunk(prev_chronicle: str, chunk: str, memory_hint: str = ""
         return ""
 
 
+def legacy_messages(hero: str, prev: str, tail: str) -> list[dict[str, str]]:
+    parts = get_parts("legacy")
+    return [
+        {"role": "system", "content": parts["system"]},
+        {"role": "user", "content": render(parts["user"], hero=hero, prev=prev or "—", tail=tail)},
+    ]
+
+
+LEGACY_TOKENS = 450   # итог партии: до 120 слов и запас — думающая модель может потратить часть лимита на рассуждения
+
+
+async def party_summary(hero: str, prev: str, tail: str) -> str:
+    """Итог партии для летописи мира кампании. Пустая строка = модель не ответила;
+    сбой не глотает — вызывающий (campaign.contribute) подставляет краткий итог."""
+    parts = []
+    async for tok in llm.chat_stream(legacy_messages(hero, prev, tail),
+                                     temperature=0.3, max_tokens=LEGACY_TOKENS, role="legacy"):
+        parts.append(tok)
+    return "".join(parts).strip()
+
+
 # Окончания, которыми ключевое слово и слово текста могут отличаться от общей
 # основы (род, число, падеж; «ё» заранее приведено к «е»). Так «лариса» находится
 # в «Ларисой», а «кот» не выводится из «который»: остаток «орый» окончанием не бывает.

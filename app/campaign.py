@@ -9,14 +9,17 @@
     список знаний партии остаётся тем, что игрок видит и правит;
   - мир в промпте (world_block): после летописи партии мастер видит летопись мира и
     наследие прошлых героев — читается с диска при каждом сборе промпта, поэтому свежий
-    для всех партий кампании; вызывает turn._history.
-Вклад при завершении и границы — пункты 4 и 7.
+    для всех партий кампании; вызывает turn._history;
+  - вклад при завершении (contribute): партия отдаёт миру знания и кодекс, итог в летопись
+    мира и наследие героя; вызывает games.put_finish.
+Границы (архив, удаление) — пункт 7.
 
 Импорты из games и turn — только внутри функций: те модули сами зовут этот домен
-(create_game, _history), цикл на уровне модулей запрещён.
+(create_game, _history, put_finish), цикл на уровне модулей запрещён.
 """
 from __future__ import annotations
 
+import asyncio
 import shutil
 from datetime import datetime
 from typing import Any
@@ -24,16 +27,21 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from . import anchors, storage
+from . import anchors, gm, storage
 from .config import config
 from .gm import MODES, SETTINGS
 
 router = APIRouter()
 
-CANON_LORE = 50    # предел знаний в партии — как у PUT /lore и импорта карточки
+CANON_LORE = 50    # сколько знаний входит в партию — как у PUT /lore и импорта карточки
 CANON_CODEX = 60   # предел кодекса партии
+CAMPAIGN_LORE = 200    # предел канона знаний: мир знает больше, чем входит в одну партию
+CAMPAIGN_CODEX = 240   # предел канона кодекса
 WORLD_CHRONICLE_CHARS = 2400   # бюджет летописи мира в промпте: свежие итоги важнее старых
 LEGACY_ROWS = 12               # сколько героев наследия мастер видит в промпте — последние
+LEGACY_TIMEOUT = 45.0  # сколько ждать итога партии от мастера; дольше — записываем краткий итог сами
+LEGACY_MAX = 900       # итог партии в летописи мира — не длиннее (знаков)
+LEGACY_TAIL = 12       # сколько последних сообщений партии читает летописец мира
 
 
 class StartCampaignReq(BaseModel):
@@ -241,6 +249,178 @@ def world_block(game: dict[str, Any]) -> str:
         blocks.append("НАСЛЕДИЕ ПРОШЛЫХ ГЕРОЕВ (их дела и имена в мире известны; вспоминай, "
                       "когда это уместно):\n" + "\n".join(_legacy_row(h) for h in heroes[-LEGACY_ROWS:]))
     return "\n\n".join(blocks)
+
+
+def _to_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _companions(game: dict[str, Any]) -> list[str]:
+    """Кто шёл с героем: спутник партии и герои остальных игроков мультиплеера."""
+    names: list[str] = []
+    comp = game.get("companion") if isinstance(game.get("companion"), dict) else {}
+    name = str(comp.get("name") or "").strip()[:40]
+    if name:
+        names.append(name)
+    players = game.get("mp").get("players") if isinstance(game.get("mp"), dict) else None
+    for p in players or []:
+        hero = p.get("hero") if isinstance(p, dict) and not p.get("is_host") else None
+        name = str((hero or {}).get("name") or "").strip()[:40] if isinstance(hero, dict) else ""
+        if name and name not in names:
+            names.append(name)
+    return names[:8]
+
+
+def _tail(game: dict[str, Any]) -> str:
+    """Последние сообщения партии — чем они были, в том же виде, что читает летописец."""
+    def who(m: dict) -> str:
+        if m.get("role") == "user":
+            return str(m.get("who") or "Герой")[:40]   # в мультиплеере действие подписано игроком
+        if m.get("role") == "assistant":
+            return "Мастер"
+        if m.get("role") == "companion":
+            return str(m.get("name") or "Спутник")[:40]
+        return "Кости"
+
+    msgs = [m for m in game.get("messages") or [] if isinstance(m, dict) and not m.get("archived")]
+    if not msgs:   # всё уже сжато в летопись партии — берём последние сообщения из архива
+        msgs = [m for m in game.get("messages") or [] if isinstance(m, dict)]
+    lines = [f"{who(m)}: {str(m.get('content') or '')[:400]}" for m in msgs[-LEGACY_TAIL:]]
+    return "\n".join(lines)[:3000]
+
+
+def _short_summary(game: dict[str, Any], hero: dict[str, Any]) -> str:
+    """Краткий итог без мастера: герой и его судьба, ходы, квесты, последняя сцена."""
+    msgs = [m for m in game.get("messages") or [] if isinstance(m, dict)]
+    turns = sum(1 for m in msgs if m.get("role") == "user")
+    quests = [q for q in game.get("quests") or [] if isinstance(q, dict)]
+    done = sum(1 for q in quests if q.get("status") == "done")
+    failed = sum(1 for q in quests if q.get("status") == "failed")
+    text = f"{hero['name']} — {hero['fate']}. Ходов: {turns}; квесты: выполнено {done}, провалено {failed}."
+    last = next((str(m.get("content") or "").strip() for m in reversed(msgs)
+                 if m.get("role") == "assistant" and str(m.get("content") or "").strip()), "")
+    if last:
+        text += f" Последняя сцена: {last[:300]}"
+    return text
+
+
+async def _legacy_and_summary(game: dict[str, Any]) -> dict[str, Any]:
+    """Наследие героя и итог партии. Мастер подводит итог один раз; сбой, пустой ответ
+    или таймаут — краткий итог, помеченный запасным (на экране кампании его поправят)."""
+    char = game.get("character") if isinstance(game.get("character"), dict) else {}
+    name = str(char.get("name") or "").strip()[:60]
+    if not name or not game.get("messages"):
+        return {"legacy": None, "entry": None, "source": "none"}
+    dead = _to_int(char.get("hp"), 1) <= 0
+    hero = {"game_id": game["id"], "name": name,
+            "race": str(char.get("race") or "").strip()[:40], "class": str(char.get("class") or "").strip()[:40],
+            "level": max(1, min(99, _to_int(char.get("level"), 1))),
+            "fate": "пал" if dead else "завершил путь",
+            "companions": _companions(game), "ts": _now()}
+    folk = ", ".join(x for x in (hero["race"], hero["class"]) if x)
+    line = f"{name}{', ' + folk if folk else ''}, {hero['level']} уровень. Партия окончена: герой {hero['fate']}."
+    text, source = "", "fallback"
+    try:
+        text = (await asyncio.wait_for(
+            gm.party_summary(line, str(game.get("chronicle") or "").strip()[-2000:], _tail(game)),
+            timeout=LEGACY_TIMEOUT)).strip()
+        if text:
+            source = "model"
+    except Exception:   # LLMError, обрыв связи, таймаут — мир не остаётся без итога
+        text = ""
+    if not text:
+        text = _short_summary(game, hero)
+    return {"legacy": hero, "source": source,
+            "entry": {"game_id": game["id"], "title": str(game.get("title") or "")[:60],
+                      "ts": _now(), "text": text[:LEGACY_MAX], "source": source}}
+
+
+def _replace_or_append(rows: list, row: dict) -> None:
+    """Записи ключованы по id партии: повторное завершение обновляет, а не дублирует."""
+    for i, old in enumerate(rows):
+        if isinstance(old, dict) and old.get("game_id") == row["game_id"]:
+            rows[i] = row
+            return
+    rows.append(row)
+
+
+def _merge_lore(campaign: dict[str, Any], entries: Any) -> tuple[int, int]:
+    """Знания партии → канон: по заголовку; у совпавшей записи остаётся более длинный текст."""
+    canon = campaign.setdefault("lore", [])
+    index = {str(e.get("title") or "").strip().lower(): i for i, e in enumerate(canon) if isinstance(e, dict)}
+    added = updated = 0
+    for e in canon_lore(entries):
+        key = e["title"].lower()
+        if key in index:
+            cur = canon[index[key]]
+            changed = False
+            if len(e["content"]) > len(str(cur.get("content") or "")):
+                cur["content"] = e["content"]
+                changed = True
+            for field in ("portrait", "anchor"):   # портрет и якорь у канона появляются, только если их не было
+                if e[field] and not cur.get(field):
+                    cur[field] = e[field]
+                    changed = True
+            updated += int(changed)
+        elif len(canon) < CAMPAIGN_LORE:
+            canon.append(e)
+            index[key] = len(canon) - 1
+            added += 1
+    return added, updated
+
+
+def _merge_codex(campaign: dict[str, Any], entries: Any) -> tuple[int, int]:
+    canon = campaign.setdefault("codex", [])
+    index = {str(e.get("title") or "").strip().lower(): i for i, e in enumerate(canon) if isinstance(e, dict)}
+    added = updated = 0
+    for e in canon_codex(entries):
+        key = e["title"].lower()
+        if key in index:
+            cur = canon[index[key]]
+            if len(e["text"]) > len(str(cur.get("text") or "")):
+                cur["text"] = e["text"]
+                updated += 1
+        elif len(canon) < CAMPAIGN_CODEX:
+            canon.append(e)
+            index[key] = len(canon) - 1
+            added += 1
+    return added, updated
+
+
+async def contribute(game: dict[str, Any]) -> dict[str, Any] | None:
+    """Вклад завершённой партии в мир кампании; None — партия самостоятельная или мир пропал.
+
+    Итог и наследие считаются первыми: мастер думает, и за это время кампанию могли
+    поправить в другой вкладке — канон сливается уже после вызова модели, с чтением
+    и записью подряд, без ожиданий между ними.
+    """
+    cid = game.get("campaign_id") or ""
+    if not storage.load_campaign(cid):
+        return None
+    done = await _legacy_and_summary(game)
+    campaign = storage.load_campaign(cid)
+    if not campaign:
+        return None   # кампанию удалили, пока мастер подводил итог
+    lore_added, lore_updated = _merge_lore(campaign, game.get("lore"))
+    codex_added, codex_updated = _merge_codex(campaign, game.get("codex"))
+    if done["legacy"]:
+        _replace_or_append(campaign.setdefault("legacy", []), done["legacy"])
+    if done["entry"]:
+        _replace_or_append(campaign.setdefault("chronicle", []), done["entry"])
+    for member in campaign.get("games") or []:
+        if isinstance(member, dict) and member.get("id") == game["id"]:
+            member["title"] = str(game.get("title") or "")[:60]
+    storage.save_campaign(campaign)
+    entry = done["entry"] or {}
+    return {"id": campaign["id"], "title": campaign["title"],
+            "lore_added": lore_added, "lore_updated": lore_updated,
+            "codex_added": codex_added, "codex_updated": codex_updated,
+            "legacy": done["legacy"], "summary": entry.get("text", ""), "summary_source": done["source"]}
 
 
 @router.get("/api/campaigns")
