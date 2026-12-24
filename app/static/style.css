@@ -576,6 +576,9 @@ h3 .qbtn { margin-left: 6px; }
 .diag-out.ok { color: var(--green); }
 .diag-out.err { color: var(--red); }
 .diag-preview { display: block; width: 160px; border-radius: var(--radius-sm); border: 1px solid var(--border); margin: 4px 0 6px; }
+/* журнал запросов: строки-роли и просмотр промпта с ответом */
+.llmlog-row { display: flex; width: 100%; justify-content: flex-start; text-align: left; white-space: normal; font-variant: normal; letter-spacing: 0; font-weight: 400; font-size: 13px; line-height: 1.4; margin: 4px 0; overflow-wrap: anywhere; }
+.llmlog-view { max-height: 46vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12.5px/1.5 Consolas, "Cascadia Mono", monospace; background: var(--bg3); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px 12px; margin-top: 8px; }
 .prov-switch { display: flex; flex-direction: column; gap: 8px; }
 .prov-switch b { color: var(--text); font-weight: 600; }
 .prov-external { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }

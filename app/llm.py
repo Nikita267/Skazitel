@@ -20,6 +20,7 @@ from typing import Any, AsyncIterator
 import httpx
 
 from .config import config
+from .llmlog import llm_log
 from .usage import usage
 
 
@@ -311,6 +312,7 @@ class LLMClient:
         max_tokens: int = 500,
         top_p: float | None = None,
         report: dict[str, Any] | None = None,
+        role: str = "",
     ) -> AsyncIterator[str]:
         """Стриминг текста по цепочке провайдеров.
 
@@ -334,7 +336,8 @@ class LLMClient:
         узнаётся по первым словам ответа и только при галочке
         external_refusal_fallback — см. refusal_opener); seconds — длительность
         всего вызова, leg_seconds — время ответившей ветки. Каждый вызов попадает
-        в статистику веток (usage.stat_call), отчёт передан или нет.
+        в статистику веток (usage.stat_call), отчёт передан или нет, и — при
+        включённом журнале запросов — в журнал под ролью role (llm_log).
         last_provider для пометки в сейве не годится:
         его сбрасывает любой параллельный вызов.
         """
@@ -343,12 +346,17 @@ class LLMClient:
         marks.update(provider=None, model=None, fallback=False, errors=[], failed=[], error="", seconds=0.0,
                      leg_seconds=0.0)
         started = time.monotonic()
+        parts: list[str] = []   # ответ целиком — копим, только когда ведётся журнал запросов
         try:
             async for text in self._chat_stream(messages, temperature=temperature, max_tokens=max_tokens,
                                                 top_p=top_p, report=marks):
+                if config.llm_log:
+                    parts.append(text)
                 yield text
         finally:
             marks["seconds"] = round(time.monotonic() - started, 3)
+            llm_log.add(role, messages, "".join(parts), provider=marks["provider"], model=marks["model"],
+                        seconds=marks["seconds"], error=marks["error"])
             # статистика веток: кто ответил и кто не смог — по именам; обрыв после
             # первых токенов считает ответившую ветку сбойной (она в failed)
             usage.stat_call("text", answered=marks["provider"], failed=marks["failed"],
@@ -564,6 +572,31 @@ class LLMClient:
             usage.add_text(prompt_est, estimate_tokens(" " * produced))
 
     async def chat_json(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float = 0.3,
+        max_tokens: int = 400,
+        top_p: float | None = None,
+        role: str = "",
+    ) -> dict[str, Any]:
+        """JSON-вызов по цепочке провайдеров (сам вызов — в _chat_json); попадает в
+        журнал запросов под ролью role — с ответом тем JSON, что вернулся."""
+        started = time.monotonic()
+        answer, error = "", ""
+        try:
+            result = await self._chat_json(messages, temperature=temperature, max_tokens=max_tokens,
+                                           top_p=top_p)
+            answer = json.dumps(result, ensure_ascii=False)
+            return result
+        except LLMError as exc:
+            error = str(exc)
+            raise
+        finally:
+            llm_log.add(role, messages, answer, provider=self.last_provider,
+                        seconds=time.monotonic() - started, error=error)
+
+    async def _chat_json(
         self,
         messages: list[dict[str, str]],
         *,

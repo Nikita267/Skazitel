@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<link rel="stylesheet" href="/style.css?v=57">
+<link rel="stylesheet" href="/style.css?v=58">
 </head>
 <body>
 
@@ -377,6 +377,17 @@
     </div>
     <div class="notehint">копится с указанной даты до сброса; расход за день сброс не трогает. Время — среднее для самой ветки: ожидание сбойной не приписывается той, что выручила</div>
 
+    <h3 class="section-title">Журнал запросов</h3>
+    <label class="checkline"><input type="checkbox" id="set-llm-log">Вести журнал запросов к модели — последний промпт и ответ каждой роли</label>
+    <div class="diag-row">
+      <button data-onclick="llmLogRefresh">Показать журнал</button>
+      <button data-onclick="llmLogClear">Очистить</button>
+      <span class="diag-out" id="llmlog-out"></span>
+    </div>
+    <div class="notehint">хранится только в памяти сервера до перезапуска; в промптах — текст вашей партии, в сетевой игре журнал видят и гости. Снятая галочка журнал очищает</div>
+    <div id="llmlog-list"></div>
+    <pre id="llmlog-view" class="llmlog-view" hidden></pre>
+
     <h3 class="section-title">Модели движка (локальные)</h3>
     <label class="field"><span>Мастер (текст)</span>
       <select id="set-engine-text"><option value="">автоматически — крупнейший GGUF</option></select>
@@ -676,7 +687,7 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="/icons.js?v=57"></script>
-<script src="/app.js?v=57"></script>
+<script src="/icons.js?v=58"></script>
+<script src="/app.js?v=58"></script>
 </body>
 </html>
