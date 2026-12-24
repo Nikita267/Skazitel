@@ -43,6 +43,7 @@ class NewGameReq(BaseModel):
     length: str = "normal"      # short | normal | long
     template_id: str = ""       # готовый мир из библиотеки шаблонов
     master: str = "ai"          # ai | human — кто ведёт партию (human: ИИ играет героя)
+    campaign: bool = False      # начать с этой партии кампанию: мир запомнит партии и героев
 
 
 class SheetPatchReq(BaseModel):
@@ -231,6 +232,12 @@ async def create_game(req: NewGameReq) -> dict[str, Any]:
         game["taboos"] = _clean_taboos(template.get("taboos"))
         if not req.title.strip():
             game["title"] = template["title"]
+    if req.campaign:
+        # кампания начинается с этой партии: её мир — канон, название партии — имя мира.
+        # Домен кампании сам зависит от games (create_game) — импорт внутри функции
+        from . import campaign
+        world = campaign.start_from_game(game, req.title.strip())
+        return {**game, "campaign_title": world["title"]}
     storage.save(game)
     return game
 

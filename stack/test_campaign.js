@@ -1,0 +1,177 @@
+// Кампания на клиенте (сцена 5): начало кампании — переключатель в мастере новой партии и
+// «Начать кампанию» в меню партии (пункт 2); экран кампании — стекает сюда по пунктам.
+// Серверная часть — stack/test_campaign.py. Запуск: node stack/test_campaign.js
+"use strict";
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+
+const root = path.join(__dirname, "..");
+const src = fs.readFileSync(path.join(root, "app", "static", "app.js"), "utf8");
+const html = fs.readFileSync(path.join(root, "app", "static", "index.html"), "utf8");
+
+let fails = 0;
+const check = (name, cond, extra) => {
+  const ok = cond === true;
+  if (!ok) fails++;
+  console.log(`  ${ok ? "ok " : "FAIL"}  ${name}` + (ok || extra === undefined ? "" : `\n        Got:  ${JSON.stringify(extra)}`));
+};
+
+// вырезать метод объекта ui по сигнатуре: от "  имя(" до конца метода "\n  },"
+function cut(signature) {
+  const start = src.indexOf(signature);
+  const end = src.indexOf("\n  },", start);
+  if (start < 0 || end < 0) { console.error("не найден метод " + signature.trim()); process.exit(2); }
+  return src.slice(start, end + 4);
+}
+
+// мини-DOM
+const makeEl = (tag) => {
+  const el = { tag, className: "", children: [], hidden: false, disabled: false, checked: false, title: "", value: "", placeholder: "", _text: "" };
+  Object.defineProperty(el, "textContent", { get: () => el._text, set: (v) => { el._text = String(v); } });
+  Object.defineProperty(el, "innerHTML", { get: () => el._text, set: (v) => { el._text = String(v); } });
+  el.classList = { add: () => {}, remove: () => {}, contains: () => false, toggle: () => {} };
+  el.appendChild = (c) => { el.children.push(c); return c; };
+  el.focus = () => {};
+  return el;
+};
+const nodes = {};
+const $ = (sel) => (nodes[sel] ||= makeEl("div"));
+
+const calls = [];        // запросы к API: [method, url, body]
+let answer = null;       // (method, url, body) => ответ; бросает {message} — как api.req
+const api = { req: async (method, url, body) => { calls.push([method, url, body]); return answer(method, url, body); } };
+const toasts = [];
+const opened = [];
+let dialogAnswer = true, dialogShown = null;
+const sandbox = {
+  $, api, LS: { set: () => {} }, document: { querySelector: () => ({ value: "ai" }) }, location: { href: "" },
+  __toast: (text, kind) => toasts.push([text, kind]),
+};
+sandbox.window = sandbox;
+
+const methods = ["  async createGame() {", "  async showSetup() {", "  async campaignStart() {", "  _mpSetup() {"];
+const ui = vm.runInContext("({" + methods.map(cut).join(",\n") + ",\n  toast(text, kind) { __toast(text, kind); }})", vm.createContext(sandbox));
+ui.show = () => {};
+ui.selectedTemplate = "last_light"; ui.selectedSetting = "dark_fantasy"; ui.selectedMode = "classic";
+ui.renderSettings = async () => {}; ui.renderModes = async () => {}; ui.renderTemplates = async () => {};
+ui.dialog = async (opt) => { dialogShown = opt; return dialogAnswer; };
+ui.openCharScreen = (...a) => opened.push(["char", ...a]);
+ui._mpStop = () => {}; ui._mpNotifyLabel = () => {}; ui._mpRenderRoster = () => {}; ui._mpWait = () => {}; ui._mpConnect = () => {};
+ui._mpCredsFor = () => null;
+ui._mpSelf = () => (ui.game?.mp?.players || []).find((p) => p.player_id === ui.mp?.player_id) || null;
+ui._mpIsGuest = () => !!(ui.game?.mp && ui.mp && ui._mpSelf() && !ui._mpSelf().is_host);
+
+const tick = () => new Promise((r) => setTimeout(r, 0));
+const reset = () => {
+  for (const k of Object.keys(nodes)) delete nodes[k];
+  calls.length = 0; toasts.length = 0; opened.length = 0; dialogShown = null; dialogAnswer = true;
+  answer = () => ({});
+  ui.game = null; ui.mp = null; ui.pendingGameId = ""; ui.pendingGameIsNew = false;
+};
+const solo = () => ({ id: "game11111111", title: "Таверна", status: "active", campaign_id: "", messages: [], mp: undefined });
+const err = (status, message) => Object.assign(new Error(message), { status });
+
+(async () => {
+  // ---------- разметка ----------
+  check("в мастере новой партии есть переключатель «Это кампания»",
+    /<input type="checkbox" id="campaign-on">/.test(html) && /Это кампания — мир запомнит завершённые партии/.test(html), null);
+  check("переключатель стоит в разделе «Кампания» после «Кто ведёт»",
+    html.indexOf('id="master-pick"') < html.indexOf('id="campaign-on"') && /<h3 class="section-title">Кампания<\/h3>/.test(html), null);
+  check("в меню партии, в группе «Мир», есть кнопка «Начать кампанию»",
+    /<button id="btn-campaign" data-onclick="campaignStart"><span data-ic="book"><\/span>Начать кампанию<\/button>/.test(html), null);
+  check("кэш-бастер статики поднят", !/\?v=69\b/.test(html) && (html.match(/\?v=70\b/g) || []).length === 3, null);
+
+  // ---------- мастер: флажок уходит в запрос ----------
+  reset();
+  $("#game-title").value = "Тихая гавань"; $("#custom-desc").value = ""; $("#length-sel").value = "normal";
+  $("#campaign-on").checked = false;
+  answer = (method, url, body) => ({ id: "g1", campaign_id: "" });
+  await ui.createGame();
+  check("флажок выключен: в теле campaign:false и без уведомления о кампании",
+    calls.length === 1 && calls[0][0] === "POST" && calls[0][1] === "/api/games" && calls[0][2].campaign === false
+    && toasts.length === 0, [calls, toasts]);
+  check("после создания — экран героя", opened.length === 1 && opened[0][0] === "char" && ui.pendingGameId === "g1", opened);
+
+  reset();
+  $("#campaign-on").checked = true;
+  answer = (method, url, body) => ({ id: "g2", campaign_id: "c1", campaign_title: "Тихая гавань" });
+  await ui.createGame();
+  check("флажок включён: в теле campaign:true",
+    calls.length === 1 && calls[0][2].campaign === true, calls);
+  check("начатая кампания названа в уведомлении",
+    toasts.length === 1 && toasts[0][1] === "ok" && /Кампания «Тихая гавань» начата/.test(toasts[0][0]), toasts);
+
+  reset();
+  $("#campaign-on").checked = true;
+  answer = () => { throw err(400, "неизвестный шаблон мира"); };
+  await ui.createGame();
+  check("отказ сервера — уведомление об ошибке, экран героя не открывается",
+    toasts.length === 1 && toasts[0][1] === "err" && toasts[0][0] === "неизвестный шаблон мира" && opened.length === 0, [toasts, opened]);
+
+  reset();
+  $("#campaign-on").checked = true; $("#game-title").value = "Старое название"; $("#custom-desc").value = "Старый текст";
+  await ui.showSetup();
+  check("возврат в мастера сбрасывает переключатель вместе с полями",
+    $("#campaign-on").checked === false && $("#game-title").value === "" && $("#custom-desc").value === "", null);
+
+  // ---------- меню партии: «Начать кампанию» ----------
+  reset(); ui.game = solo();
+  dialogAnswer = false;
+  await ui.campaignStart();
+  check("отказ в диалоге — запроса нет и ничего не меняется", calls.length === 0 && ui.game.campaign_id === "" && toasts.length === 0, [calls, toasts]);
+  check("диалог объясняет, что сделает кампания",
+    !!dialogShown && dialogShown.ok === "Начать кампанию" && /знания и кодекс перейдут новым героям/.test(dialogShown.text), dialogShown);
+
+  reset(); ui.game = solo();
+  dialogAnswer = true;
+  answer = (method, url, body) => ({ campaign: { id: "c77", title: "Тёмное фэнтези" }, game_id: "game11111111" });
+  $("#btn-campaign").hidden = false;
+  await ui.campaignStart();
+  check("согласие: POST /api/campaigns с id партии, без лишнего",
+    calls.length === 1 && calls[0][0] === "POST" && calls[0][1] === "/api/campaigns"
+    && JSON.stringify(calls[0][2]) === JSON.stringify({ game_id: "game11111111" }), calls);
+  check("партия получает campaign_id, кнопка гаснет, кампания названа в уведомлении",
+    ui.game.campaign_id === "c77" && $("#btn-campaign").hidden === true
+    && toasts.length === 1 && toasts[0][1] === "ok" && /Кампания «Тёмное фэнтези» начата/.test(toasts[0][0]), [ui.game, $("#btn-campaign").hidden, toasts]);
+
+  reset(); ui.game = { ...solo(), campaign_id: "c5" };
+  await ui.campaignStart();
+  check("партия уже в кампании — повторный старт ни чего не делает", calls.length === 0 && dialogShown === null, [calls, dialogShown]);
+
+  reset(); ui.game = null;
+  await ui.campaignStart();
+  check("без открытой партии — ничего не происходит", calls.length === 0 && dialogShown === null, [calls, dialogShown]);
+
+  reset(); ui.game = solo();
+  answer = () => { throw err(409, "партия уже в кампании"); };
+  await ui.campaignStart();
+  check("409 с сервера — уведомление с его текстом, партия не помечена",
+    toasts.length === 1 && toasts[0][1] === "err" && toasts[0][0] === "партия уже в кампании" && ui.game.campaign_id === "", [toasts, ui.game.campaign_id]);
+
+  reset(); ui.game = solo();
+  answer = () => { throw err(0, "Сервер недоступен"); };
+  await ui.campaignStart();
+  check("сервер не ответил — уведомление об ошибке, а не тишина", toasts.length === 1 && toasts[0][1] === "err", toasts);
+
+  // ---------- видимость кнопки ----------
+  reset(); ui.game = solo();
+  ui._mpSetup();
+  check("одиночная партия без кампании: кнопка видна", $("#btn-campaign").hidden === false, $("#btn-campaign").hidden);
+  reset(); ui.game = { ...solo(), campaign_id: "c1" };
+  ui._mpSetup();
+  check("партия в кампании: кнопка «Начать кампанию» спрятана", $("#btn-campaign").hidden === true, $("#btn-campaign").hidden);
+  const mpGame = () => ({ ...solo(), mp: { round: 0, players: [
+    { player_id: "p1", name: "Вед", is_host: true }, { player_id: "p2", name: "Лена", is_host: false }] } });
+  reset(); ui.game = mpGame(); ui.mp = { player_id: "p1" };
+  ui._mpSetup();
+  check("мультиплеер, ведущий: кнопка видна", $("#btn-campaign").hidden === false, $("#btn-campaign").hidden);
+  reset(); ui.game = mpGame(); ui.mp = { player_id: "p2" };
+  ui._mpSetup();
+  check("мультиплеер, гость: кнопку не показывает — кампанию начинает ведущий",
+    $("#btn-campaign").hidden === true && $("#btn-finish").hidden === true, $("#btn-campaign").hidden);
+  await tick();
+
+  console.log(fails ? `\nПРОВАЛОВ: ${fails}` : "\nВсе проверки пройдены");
+  process.exit(fails ? 1 : 0);
+})().catch((e) => { console.error("набор упал:", e); process.exit(2); });

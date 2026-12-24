@@ -176,6 +176,7 @@ const ui = {
     this.show("setup");
     $("#game-title").value = "";
     $("#custom-desc").value = "";
+    $("#campaign-on").checked = false;
     this.selectedSetting = "dark_fantasy";
     this.selectedMode = "classic";
     this.selectedTemplate = "";
@@ -367,6 +368,22 @@ const ui = {
     btn.innerHTML = ic(finished ? "refresh" : "flag") + (finished ? "Вернуть в игру" : "Завершить партию");
   },
 
+  async campaignStart() {
+    const g = this.game;
+    if (!g || g.campaign_id) return;
+    const ok = await this.dialog({
+      title: "Начать кампанию?", ok: "Начать кампанию",
+      text: "Мир запомнит эту партию и следующие в нём: знания и кодекс перейдут новым героям, а завершённые партии оставят в летописи мира итог и наследие героя.",
+    });
+    if (!ok) return;
+    try {
+      const r = await api.req("POST", "/api/campaigns", { game_id: g.id });
+      g.campaign_id = r.campaign.id;
+      $("#btn-campaign").hidden = true;
+      this.toast(`Кампания «${r.campaign.title}» начата — мир запомнит эту партию`, "ok");
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
   _achvToasts(list) {
     const items = (list || []).filter(Boolean);
     if (!items.length) return;
@@ -493,6 +510,8 @@ const ui = {
       $("#action").disabled = false;
       $("#btn-mic").hidden = false;
       $("#btn-finish").hidden = false;
+      // кампанию начинают с самостоятельной партии; начатая видна в лобби и на её экране
+      $("#btn-campaign").hidden = !!this.game.campaign_id;
       $("#btn-regen").hidden = false;
       $("#btn-cont").hidden = false;
       $("#btn-menu").hidden = false;
@@ -515,6 +534,7 @@ const ui = {
     $("#btn-mic").hidden = watching;
     if (watching) $("#action").placeholder = "Вы наблюдаете — действия пишут игроки";
     $("#btn-finish").hidden = !isHost;
+    $("#btn-campaign").hidden = !isHost || !!this.game.campaign_id;
     $("#btn-regen").hidden = true;
     $("#btn-cont").hidden = true;
     $("#btn-menu").hidden = !!this._mpIsGuest();
@@ -1003,8 +1023,10 @@ const ui = {
         length: $("#length-sel").value,
         template_id: this.selectedTemplate,
         master: masterEl ? masterEl.value : "ai",
+        campaign: !!$("#campaign-on").checked,
       });
     } catch (e) { this.toast(e.message, "err"); return; }
+    if (game.campaign_title) this.toast(`Кампания «${game.campaign_title}» начата — мир запомнит эту партию и следующих героев`, "ok");
     LS.set("sf_last_game", game.id);   // F5 во время создания героя вернёт сюда
     this.pendingGameId = game.id;
     this.pendingGameIsNew = true;
