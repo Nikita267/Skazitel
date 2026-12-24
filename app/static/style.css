@@ -710,7 +710,10 @@ h3 .qbtn { margin-left: 6px; }
 
 /* ---------- просмотр картинки ---------- */
 .lightbox { position: fixed; inset: 0; z-index: 90; display: grid; place-items: center; padding: 24px; background: rgba(5,6,9,.94); cursor: zoom-out; animation: fade .15s ease; }
-.lightbox img { max-width: 100%; max-height: 100%; border-radius: 8px; box-shadow: 0 20px 60px rgba(0,0,0,.7); }
+/* пределы — от окна: проценты высоты в этой сетке ни к чему не привязаны, и картинка 1024 px
+   на экране ниже 1072 px обрезалась. С кнопкой опорного портрета внизу — оставляем ей место */
+.lightbox img { max-width: calc(100vw - 48px); max-height: calc(100vh - 48px); border-radius: 8px; box-shadow: 0 20px 60px rgba(0,0,0,.7); }
+.lightbox:has(.lightbox-ref:not([hidden])) img { max-height: calc(100vh - 124px); }
 .lightbox-ref { position: absolute; bottom: 24px; left: 50%; transform: translateX(-50%); cursor: default; z-index: 1;
   box-shadow: 0 8px 24px rgba(0,0,0,.6); }
 .gref { position: absolute; top: 4px; left: 4px; z-index: 1; font-size: 10px; line-height: 1; padding: 2px 5px; border-radius: 8px;
