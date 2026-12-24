@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 
-from typing import Any
+from typing import Any, AsyncIterator
 
 from .llm import llm
 from .prompts import get_parts, render
@@ -258,17 +258,24 @@ def legacy_messages(hero: str, prev: str, tail: str) -> list[dict[str, str]]:
     ]
 
 
-LEGACY_TOKENS = 450   # итог партии: до 120 слов и запас — думающая модель может потратить часть лимита на рассуждения
+LEGACY_TOKENS = 450   # итог партии: до 120 слов и запас — внешняя нога может потратить часть лимита на рассуждения
 
 
-async def party_summary(hero: str, prev: str, tail: str) -> str:
-    """Итог партии для летописи мира кампании. Пустая строка = модель не ответила;
-    сбой не глотает — вызывающий (campaign.contribute) подставляет краткий итог."""
-    parts = []
+async def party_summary(hero: str, prev: str, tail: str) -> AsyncIterator[str]:
+    """Итог партии для летописи мира кампании — токенами, как chat_stream: вызывающий
+    (campaign.contribute) копит написанное и при таймауте или обрыве сохраняет целые
+    предложения. Ничего не выдало = модель не ответила; сбой не глотает — вызывающий
+    подставляет краткий итог.
+
+    reasoning=False: итог — перечисление случившегося, размышления тут не нужны.
+    Живой замер 25.12.2026 (KoboldCpp 1.125.1, Qwen3.8-27B с рассуждениями): без поля
+    летописец все 45 с лимита думал и не написал ни знака — итог каждый раз был
+    запасным. Локальной ноге уходит reasoning_effort="none", как якорю и переводчику.
+    """
     async for tok in llm.chat_stream(legacy_messages(hero, prev, tail),
-                                     temperature=0.3, max_tokens=LEGACY_TOKENS, role="legacy"):
-        parts.append(tok)
-    return "".join(parts).strip()
+                                     temperature=0.3, max_tokens=LEGACY_TOKENS, role="legacy",
+                                     reasoning=False):
+        yield tok
 
 
 # Окончания, которыми ключевое слово и слово текста могут отличаться от общей

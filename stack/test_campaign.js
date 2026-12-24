@@ -8,7 +8,7 @@ const path = require("path");
 const vm = require("vm");
 
 const root = path.join(__dirname, "..");
-const V = 75;   // текущий кэш-бастер статики (index.html)
+const V = 76;   // текущий кэш-бастер статики (index.html)
 const src = fs.readFileSync(path.join(root, "app", "static", "app.js"), "utf8");
 const campSrc = fs.readFileSync(path.join(root, "app", "static", "campaign.js"), "utf8");
 const html = fs.readFileSync(path.join(root, "app", "static", "index.html"), "utf8");
@@ -267,7 +267,7 @@ const CONTRIBUTION = { id: "c1", title: "Тихая гавань", lore_added: 1
   dialogAnswer = false;
   await ui.toggleFinish();
   check("партия кампании: сначала диалог, в нём галочка «Сохранить героя в библиотеку»; отказ — без запроса",
-    !!dialogShown && /Мир запомнит партию/.test(dialogShown.text) && /до минуты/.test(dialogShown.text)
+    !!dialogShown && /Мир запомнит партию/.test(dialogShown.text) && /до полутора минут/.test(dialogShown.text)
     && dialogShown.check?.label === "Сохранить героя в библиотеку" && dialogShown.check?.value === true
     && calls.length === 0, [dialogShown, calls]);
 
@@ -311,6 +311,19 @@ const CONTRIBUTION = { id: "c1", title: "Тихая гавань", lore_added: 1
   check("запасной итог: уведомление спокойнее (info) и предлагает поправить итог на экране кампании",
     toasts.length === 1 && toasts[0][1] === "info" && /Итог записан кратко — мастер не ответил/.test(toasts[0][0])
     && /поправьте его на экране кампании/.test(toasts[0][0]), toasts);
+
+  reset(); ui.game = solo({ campaign_id: "c1" });
+  answer = () => ({ status: "finished", achievements: [], campaign: { ...CONTRIBUTION, summary: "Вея зажгла маяк.", summary_source: "cut" } });
+  await ui.toggleFinish();
+  check("недописанный итог (мастер не успел по времени): спокойное уведомление говорит, что написанное сохранено",
+    toasts.length === 1 && toasts[0][1] === "info" && /Мастер не успел дописать итог — сохранено написанное/.test(toasts[0][0])
+    && /проверьте его на экране кампании/.test(toasts[0][0]), toasts);
+
+  reset(); ui.game = solo({ campaign_id: "c1" });
+  answer = () => ({ status: "finished", achievements: [], campaign: { ...CONTRIBUTION, legacy: null, summary: "", summary_source: "none" } });
+  await ui.toggleFinish();
+  check("партия без героя: вклад в канон есть, итога нет — обычное уведомление, без тревоги",
+    toasts.length === 1 && toasts[0][1] === "ok" && /Мир запомнил/.test(toasts[0][0]) && !/итог/i.test(toasts[0][0]), toasts);
 
   reset(); ui.game = solo({ campaign_id: "c1" });
   answer = () => { throw err(500, "внутренняя ошибка"); };
@@ -425,6 +438,11 @@ const CONTRIBUTION = { id: "c1", title: "Тихая гавань", lore_added: 1
     && (list("#camp-chronicle").match(/записан кратко/g) || []).length === 1
     && /data-onclick="editCampChronicle" data-arg="g11"/.test(list("#camp-chronicle")) && /data-onclick="delCampChronicle" data-arg="g12"/.test(list("#camp-chronicle"))
     && /дата:2026-12-20T12:00:00/.test(list("#camp-chronicle")), list("#camp-chronicle"));
+  const one = (source) => ui._campChronicle([{ game_id: "g1", title: "Рассказ", ts: "2026-12-20T12:00:00", text: "Итог.", source }]);
+  check("летопись: пометка у запасного итога — «записан кратко», у недописанного — «не договорён», у итога мастера пометки нет",
+    /class="badge">записан кратко — поправьте</.test(one("fallback")) && /class="badge">не договорён — поправьте</.test(one("cut"))
+    && (one("cut").match(/class="badge">/g) || []).length === 1 && !/class="badge">/.test(one("model"))
+    && !/class="badge">/.test(one("manual")), one("cut"));
   check("открытие: наследие — свежие герои сверху; имя, раса, класс, уровень, судьба, спутники; правка и удаление",
     list("#camp-legacy").indexOf("Тим") < list("#camp-legacy").indexOf("Вея")
     && /Вея/.test(list("#camp-legacy")) && /эльф, лучник/.test(list("#camp-legacy")) && /3 ур\./.test(list("#camp-legacy")) && /завершил путь/.test(list("#camp-legacy"))
