@@ -3059,7 +3059,7 @@ const ui = {
       this.renderGallery();
       if (mode === "portrait") this.renderSheet();
       else this.updateVN();
-      if (manual) this.openLightbox(`/images/${gid}/${meta.file}`);
+      if (manual) this.openLightbox(`/images/${gid}/${meta.file}`, meta.file);
     } catch (e) {
       if (e.status === 409 && /отменено/.test(e.message)) {
         if (manual) this.toast("Рисование отменено", "info");   // сняли с очереди
@@ -3175,19 +3175,53 @@ const ui = {
       b.title = im.prompt || "";
       if (k === 0) b.classList.add("last");
       b.innerHTML = `<img src="/images/${this.game.id}/${im.file}" alt="" loading="lazy">` +
-        (im.origin === "external" ? `<span class="gext">API</span>` : "");
-      b.onclick = () => this.openLightbox(b.querySelector("img").src);
+        (im.origin === "external" ? `<span class="gext">API</span>` : "") +
+        (im.file === this.game.ref_portrait ? `<span class="gref" title="Опорный портрет героя — новые портреты рисуются с оглядкой на эту картинку">опора</span>` : "");
+      b.onclick = () => this.openLightbox(b.querySelector("img").src, im.file);
       g.appendChild(b);
     });
   },
 
-  openLightbox(src) {
+  openLightbox(src, file = "") {
+    // file — имя картинки в партии: для неё можно назначить опорный портрет героя
+    this._lightboxFile = file;
     $("#lightbox-img").src = src;
     $("#lightbox").hidden = false;
+    this._renderLightboxRef();
   },
+
   closeLightbox() {
     $("#lightbox").hidden = true;
     $("#lightbox-img").src = "";
+    this._lightboxFile = "";
+  },
+
+  // ---------- опорный портрет героя: новые портреты рисуются с оглядкой на эту картинку ----------
+  _renderLightboxRef() {
+    const btn = $("#lightbox-ref");
+    if (!btn) return;
+    const file = this._lightboxFile || "";
+    const on = !!file && this.game?.ref_portrait === file;
+    btn.hidden = !file;
+    btn.textContent = on ? "Это опорный портрет героя — убрать" : "Сделать опорным портретом героя";
+    btn.title = "Новые портреты героя рисуются с оглядкой на эту картинку. Только портреты: " +
+      "в сценах движок переносит внешность лишь вместе с кадром — там героя делает узнаваемым описание для художника";
+  },
+
+  async refPortraitToggle() {
+    const gid = this.game?.id;
+    const file = this._lightboxFile || "";
+    if (!gid || !file) return;
+    const on = this.game.ref_portrait !== file;
+    try {
+      const r = await api.req("PUT", `/api/games/${gid}/ref-portrait`, { file: on ? file : "" });
+      this.game.ref_portrait = r.ref_portrait || null;
+      this._renderLightboxRef();
+      this.renderGallery();
+      this.toast(on
+        ? "Теперь новые портреты героя рисуются с оглядкой на эту картинку. Сцены — без опоры."
+        : "Опорный портрет снят — портреты рисуются по описанию для художника", on ? "ok" : "info");
+    } catch (e) { this.toast(e.message, "err"); }
   },
 
   exportStory() { window.open(`/api/games/${this.game.id}/export`, "_blank"); },
