@@ -2,6 +2,7 @@
  "GET /api/settings",
  "PUT /api/settings",
  "PUT /api/settings/flags",
+ "POST /api/settings/stats/reset",
  "GET /api/status",
  "GET /api/models-info",
  "GET /api/engine/models/status",

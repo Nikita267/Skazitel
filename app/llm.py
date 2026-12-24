@@ -327,17 +327,21 @@ class LLMClient:
         report — необязательный словарь-отчёт о вызове; очищается в начале и
         заполняется по ходу: provider и model — ветка, которая начала
         отвечать, уже с первым токеном; fallback — ответила не первая ветка
-        цепочки; errors — сбои веток до первого токена; error — чем закончился
-        вызов, если ничем; capped — внешнюю ногу вырезал дневной лимит расхода;
+        цепочки; errors — сбои веток до первого токена; failed — те же ветки
+        поимённо (local | external); error — чем закончился вызов, если ничем;
+        capped — внешнюю ногу вырезал дневной лимит расхода;
         refused — ветка, которая отказалась отвечать («не могу помочь» с кодом 200;
         узнаётся по первым словам ответа и только при галочке
-        external_refusal_fallback — см. refusal_opener); seconds — длительность.
+        external_refusal_fallback — см. refusal_opener); seconds — длительность
+        всего вызова, leg_seconds — время ответившей ветки. Каждый вызов попадает
+        в статистику веток (usage.stat_call), отчёт передан или нет.
         last_provider для пометки в сейве не годится:
         его сбрасывает любой параллельный вызов.
         """
         marks = report if report is not None else {}
         marks.clear()
-        marks.update(provider=None, model=None, fallback=False, errors=[], error="", seconds=0.0)
+        marks.update(provider=None, model=None, fallback=False, errors=[], failed=[], error="", seconds=0.0,
+                     leg_seconds=0.0)
         started = time.monotonic()
         try:
             async for text in self._chat_stream(messages, temperature=temperature, max_tokens=max_tokens,
@@ -345,6 +349,11 @@ class LLMClient:
                 yield text
         finally:
             marks["seconds"] = round(time.monotonic() - started, 3)
+            # статистика веток: кто ответил и кто не смог — по именам; обрыв после
+            # первых токенов считает ответившую ветку сбойной (она в failed)
+            usage.stat_call("text", answered=marks["provider"], failed=marks["failed"],
+                            fallback=bool(marks["fallback"]), seconds=marks["leg_seconds"],
+                            refused=marks.get("refused"))
 
     async def _chat_stream(
         self,
@@ -357,10 +366,18 @@ class LLMClient:
     ) -> AsyncIterator[str]:
         """Тело chat_stream: цепочка веток с повторами и подбором параметров
         (условия фолбэка — в докстринге chat_stream)."""
+        def leg_fail(prov: str, detail: str) -> str:
+            """Сбой ветки: в отчёт текстом и поимённо — статистика считает по именам."""
+            note = f"{prov}: {detail}"
+            report["errors"].append(note)
+            report["failed"].append(prov)
+            return note
+
         chain = provider_chain("text")
         last_error: Exception | None = None
         refusal_note = ""
         self.last_provider = None
+        leg_started = 0.0
         if cap_cut("text"):
             report["capped"] = True   # внешнюю ногу вырезал дневной лимит расхода, а не настройки
         prompt_est = estimate_tokens("".join(str(m.get("content") or "") for m in messages))
@@ -368,6 +385,7 @@ class LLMClient:
             # Стартовое состояние ветки: сработавший раньше параметр идёт сразу,
             # иначе — чистый запрос (ничего не отправляем «на всякий случай»).
             extra: dict[str, Any] = dict(self._reasoning_off or {}) if prov == "external" else {}
+            leg_started = time.monotonic()
             while True:
                 got_token = False
                 got_reasoning = False
@@ -457,13 +475,13 @@ class LLMClient:
                     if refused:
                         # переспрашивать ту же ветку бессмысленно — отказ повторится
                         last_error = RuntimeError(f"{prov}: модель отказалась отвечать")
-                        refusal_note = f"{prov}: отказ — {_short_error(''.join(head))}"
-                        report["errors"].append(refusal_note)
+                        refusal_note = leg_fail(prov, f"отказ — {_short_error(''.join(head))}")
                         report["refused"] = prov
                         break
                     if got_token:
                         if extra and prov == "external" and not got_reasoning:
                             self._reasoning_off = extra  # параметр сработал — запомнить
+                        report["leg_seconds"] = round(time.monotonic() - leg_started, 3)   # время самой ветки
                         return
                     if got_reasoning and prov == "external":
                         nxt = _next_reasoning_param(extra)
@@ -478,20 +496,22 @@ class LLMClient:
                         f"{prov}: модель потратила лимит на рассуждения (thinking) — "
                         f"выберите модель без режима рассуждений или увеличьте лимит токенов"
                         if got_reasoning else f"{prov}: пустой ответ")
-                    report["errors"].append(f"{prov}: {'рассуждения вместо текста' if got_reasoning else 'пустой ответ'}")
+                    leg_fail(prov, "рассуждения вместо текста" if got_reasoning else "пустой ответ")
                     break
                 except _InStreamError as exc:
                     if got_token:
                         # часть текста уже ушла в SSE игроку — повтор даст дубликат
                         report["error"] = f"ошибка потока {prov} посреди генерации: {exc}"
+                        report["failed"].append(prov)
                         raise LLMError(report["error"]) from exc
                     last_error = exc
-                    report["errors"].append(f"{prov}: {_short_error(str(exc))}")
+                    leg_fail(prov, _short_error(str(exc)))
                     break  # ошибка до первого токена — сразу фолбэк на следующую ветку
                 except httpx.HTTPStatusError as exc:
                     if got_token:
                         report["error"] = (f"обрыв ответа от {prov} посреди генерации: "
                                            f"{_short_error(str(exc)) or type(exc).__name__}")
+                        report["failed"].append(prov)
                         raise LLMError(report["error"]) from exc
                     last_error = exc
                     # сервер не знает stream_options (не все шлюзы его понимают):
@@ -507,15 +527,16 @@ class LLMClient:
                             extra = nxt
                             continue
                         self._reasoning_off = None
-                    report["errors"].append(f"{prov}: {_short_error(str(exc)) or type(exc).__name__}")
+                    leg_fail(prov, _short_error(str(exc)) or type(exc).__name__)
                     break  # прочие статусы — фолбэк на следующую ветку цепочки
                 except (httpx.HTTPError, httpx.InvalidURL) as exc:
                     if got_token:
                         report["error"] = (f"обрыв ответа от {prov} посреди генерации: "
                                            f"{_short_error(str(exc)) or type(exc).__name__}")
+                        report["failed"].append(prov)
                         raise LLMError(report["error"]) from exc
                     last_error = exc
-                    report["errors"].append(f"{prov}: {_short_error(str(exc)) or type(exc).__name__}")
+                    leg_fail(prov, _short_error(str(exc)) or type(exc).__name__)
                     break  # транспорт (таймаут, обрыв связи, 5xx) — сразу фолбэк
                 finally:
                     # каждая принятая попытка внешней ветки оплачена — считаем её
@@ -556,15 +577,18 @@ class LLMClient:
         ветка повторяется с параметром их отключения, как в chat_stream.
         Ремонт JSON и подбор параметра делят один бюджет: максимум 3 запроса
         на ветку. Каждая принятая попытка внешней ветки попадает в дневной счёт
-        расхода (usage из ответа, нет — оценка по знакам).
+        расхода (usage из ответа, нет — оценка по знакам), каждый вызов — в
+        статистику веток (usage.stat_call: кто ответил, кто не смог).
         """
         chain = provider_chain("text")
         last_error: Exception | None = None
         self.last_provider = None
         prompt_est = estimate_tokens("".join(str(m.get("content") or "") for m in messages))
+        failed: list[str] = []   # ветки, которые не смогли — по именам, для статистики
         for prov in chain:
             # как в chat_stream: сработавший параметр идёт сразу, иначе чистый запрос
             extra: dict[str, Any] = dict(self._reasoning_off or {}) if prov == "external" else {}
+            leg_started = time.monotonic()
             strict = False
             requests = 0
             try:
@@ -614,6 +638,8 @@ class LLMClient:
                         if extra and prov == "external" and not reasoned:
                             self._reasoning_off = extra  # параметр сработал — запомнить
                         self.last_provider = prov
+                        usage.stat_call("text", answered=prov, failed=failed, fallback=prov != chain[0],
+                                        seconds=round(time.monotonic() - leg_started, 3))
                         return result
                     except httpx.HTTPStatusError as exc:
                         last_error = exc
@@ -634,9 +660,12 @@ class LLMClient:
                     finally:
                         # каждая принятая попытка внешней ветки оплачена — считаем её
                         self._charge(prov, billed, prompt_est, produced, got)
+                failed.append(prov)   # до сюда добирается только не ответившая ветка (успех — return)
             except (httpx.HTTPError, httpx.InvalidURL) as exc:
                 last_error = exc
+                failed.append(prov)
                 continue  # ветка не смогла даже открыть сессию — фолбэк к следующей
+        usage.stat_call("text", answered=None, failed=failed)
         raise LLMError(f"ни один провайдер не вернул корректный JSON ({', '.join(chain)}): "
                        f"{_short_error(str(last_error)) if last_error else 'нет веток'}")
 

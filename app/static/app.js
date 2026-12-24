@@ -3670,6 +3670,66 @@ const ui = {
     } catch (e) { this.toast("Не вышло: " + e.message, "err"); }
   },
 
+  // Статистика веток в настройках: кто сколько раз ответил, сбои, отказы, среднее время
+  _legLine(label, leg, refusals) {
+    const row = document.createElement("div");
+    row.className = "statline";
+    const name = document.createElement("span");
+    name.textContent = label;
+    const val = document.createElement("b");
+    // fmt.plural даёт только форму слова — число ставим сами
+    const num = (n, one, few, many) => `${n} ${fmt.plural(n, one, few, many)}`;
+    const parts = [num(leg.ok, "ответ", "ответа", "ответов")];
+    if (leg.fail) {
+      parts.push(num(leg.fail, "сбой", "сбоя", "сбоев") + (refusals && leg.refused ? ` (отказов ${leg.refused})` : ""));
+    }
+    if (leg.ok && leg.avg) parts.push(`в среднем ${String(leg.avg).replace(".", ",")} с`);
+    val.textContent = parts.join(" · ");
+    row.append(name, val);
+    return row;
+  },
+
+  _renderStats(st) {
+    const box = $("#stats-list");
+    if (!box) return;
+    box.textContent = "";
+    const since = $("#stats-since");
+    if (!st || !st.text || !st.image) {
+      if (since) since.textContent = "";
+      return;
+    }
+    const rows = [
+      ["Мастер · локальная", st.text.local, false],
+      ["Мастер · внешняя", st.text.external, true],
+      ["Художник · локальная", st.image.local, false],
+      ["Художник · внешняя", st.image.external, true],
+    ];
+    for (const [label, leg, refusals] of rows) {
+      if (leg) box.append(this._legLine(label, leg, refusals));
+    }
+    const fb = st.fallbacks || {};
+    const total = document.createElement("div");
+    total.className = "statline";
+    const name = document.createElement("span");
+    name.textContent = "Выручила запасная";
+    const val = document.createElement("b");
+    val.textContent = `текст: ${fb.text || 0} · картинки: ${fb.image || 0}`;
+    total.append(name, val);
+    box.append(total);
+    if (since) {
+      since.textContent = /^\d{4}-\d{2}-\d{2}$/.test(st.since || "")
+        ? `Считается с ${st.since.split("-").reverse().join(".")}` : "";
+    }
+  },
+
+  async resetStats() {
+    try {
+      const r = await api.req("POST", "/api/settings/stats/reset");
+      this._renderStats(r.stats);
+      this.toast("Статистика веток сброшена", "ok");
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
   // ---------- настройки ----------
   async openSettings() {
     const m = $("#settings-modal");
@@ -3702,6 +3762,7 @@ const ui = {
     $("#set-price-out").value = s.external_price_out || "";
     $("#set-daily-limit").value = s.external_daily_limit || "";
     this._renderUsage(s.usage);
+    this._renderStats(s.stats);
     // художник (режим)
     const imgProv = ["local", "external", "hybrid"].includes(s.image_provider) ? s.image_provider : "local";
     this._setRadio("imgprov", imgProv);

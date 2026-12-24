@@ -52,6 +52,8 @@ async def get_settings() -> dict[str, Any]:
             "external_daily_limit": config.external_daily_limit,
             "external_refusal_fallback": config.external_refusal_fallback,
             "usage": usage.snapshot(),
+            # статистика веток: кто сколько раз ответил, сбои, отказы, среднее время, запасные
+            "stats": usage.stats_view(),
             # художник (картинки)
             "image_provider": config.image_provider, "image_chain": provider_chain("image"),
             "hybrid_image_primary": config.hybrid_image_primary,
@@ -99,6 +101,12 @@ async def put_flags(req: AppFlagReq) -> dict[str, Any]:
         save_config(config)
     return {"auto_npc_portraits": config.auto_npc_portraits,
             "external_refusal_fallback": config.external_refusal_fallback}
+
+
+@router.post("/api/settings/stats/reset")
+async def reset_stats() -> dict[str, Any]:
+    """Статистика веток — с чистого листа (расход за день в том же файле не трогается)."""
+    return {"ok": True, "stats": usage.stat_reset()}
 
 
 @router.get("/api/status")

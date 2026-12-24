@@ -331,16 +331,25 @@ async def generate(game_id: str, prompt_en: str, mode: str = "scene", *, kind: s
 async def _draw(game_id: str, prompt_en: str, mode: str) -> dict[str, Any]:
     """Цепочка из provider_chain('image'): сначала приоритетная ветка, при сбое —
     следующая (например, внешняя отклонила промпт по цензуре → рисует локальная)."""
+    chain = provider_chain("image")
     failures: list[str] = []
-    for prov in provider_chain("image"):
+    failed: list[str] = []   # какие ветки не смогли — по именам, для статистики
+    for prov in chain:
+        leg_started = time.monotonic()
         try:
             if prov == "external":
                 meta = await _gen_external(game_id, prompt_en, mode)
                 usage.add_image()   # внешняя картинка оплачена — в дневной счёт расхода
-                return meta
-            return await _gen_local(game_id, prompt_en, mode)
+            else:
+                meta = await _gen_local(game_id, prompt_en, mode)
         except Exception as exc:
             failures.append(f"{prov}: {_short(str(exc))}")
+            failed.append(prov)
+            continue
+        usage.stat_call("image", answered=prov, failed=failed, fallback=prov != chain[0],
+                        seconds=round(time.monotonic() - leg_started, 3))
+        return meta
+    usage.stat_call("image", answered=None, failed=failed)
     raise ImageGenError("ни одна ветка не нарисовала — " + " | ".join(failures))
 
 

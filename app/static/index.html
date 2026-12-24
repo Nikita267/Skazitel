@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<link rel="stylesheet" href="/style.css?v=56">
+<link rel="stylesheet" href="/style.css?v=57">
 </head>
 <body>
 
@@ -367,6 +367,16 @@
     </div>
     <img id="diag-preview" class="diag-preview" alt="Пробная картинка" hidden>
 
+    <h3 class="section-title">Статистика веток</h3>
+    <div class="diag-row">
+      <span class="diag-out" id="stats-since"></span>
+    </div>
+    <div id="stats-list"></div>
+    <div class="diag-row">
+      <button data-onclick="resetStats">Сбросить статистику</button>
+    </div>
+    <div class="notehint">копится с указанной даты до сброса; расход за день сброс не трогает. Время — среднее для самой ветки: ожидание сбойной не приписывается той, что выручила</div>
+
     <h3 class="section-title">Модели движка (локальные)</h3>
     <label class="field"><span>Мастер (текст)</span>
       <select id="set-engine-text"><option value="">автоматически — крупнейший GGUF</option></select>
@@ -666,7 +676,7 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="/icons.js?v=56"></script>
-<script src="/app.js?v=56"></script>
+<script src="/icons.js?v=57"></script>
+<script src="/app.js?v=57"></script>
 </body>
 </html>
