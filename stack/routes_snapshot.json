@@ -26,6 +26,8 @@
  "POST /api/games/{game_id}/dice",
  "POST /api/games/{game_id}/image",
  "GET /api/games/{game_id}/images",
+ "GET /api/images/queue",
+ "DELETE /api/images/queue/{job_id}",
  "POST /api/games/{game_id}/choices",
  "POST /api/games/{game_id}/regenerate",
  "POST /api/games/{game_id}/swipe/{n}",

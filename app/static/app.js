@@ -34,7 +34,8 @@ const api = {
     }
     if (!r.ok) {
       const detail = (await r.json().catch(() => ({}))).detail;
-      throw new Error(readableError(r.status, detail));
+      // status при ошибке: «отменено» (409) и «уже рисует» caller различает по коду
+      throw Object.assign(new Error(readableError(r.status, detail)), { status: r.status });
     }
     return r.json();
   },
@@ -127,7 +128,10 @@ const ui = {
   selectedTemplate: "",
   gameFilter: LS.get("sf_gfilter", "all"),
   busy: false,
-  drawing: false,
+  _imgqJob: null,        // id своей ручной заявки на картинку (одна в полёте)
+  _imgqAuto: 0,          // сколько моих авто-артов ждут ответа
+  _imgqTimer: null,
+  _imgqGen: 0,
   pendingGameId: null,
   mp: null,              // мои креды в мультиплеере {player_id, secret, name}
   pendingMp: null,       // {game_id, secret} — гость создаёт героя
@@ -158,6 +162,7 @@ const ui = {
     }
     this._mpStop();
     this._engineStop();
+    this._imgqStop();
     this.game = null;
     LS.del("sf_last_game");   // осознанный уход в меню: после F5 показываем меню, а не партию
     this.show("menu");
@@ -1536,6 +1541,7 @@ const ui = {
     this._syncFinishBtn();
     this._mpSetup();
     this._engineStart();
+    this._imgqStart();
     this.setBusy(false);
     fitAction();
     this.pinToBottom();
@@ -2923,7 +2929,11 @@ const ui = {
     if (mode !== "portrait" && mode !== "scene" && mode !== "custom") return;
     // делегирование кликов передаёт (arg, event): событие не строка — промпта нет
     if (typeof promptText !== "string") promptText = "";
-    if (this.drawing) { this.toast("Художник уже рисует — дождитесь картинки", "info"); return; }
+    // Рисунки стоят в общей очереди на сервере, поэтому ручная картинка не ждёт
+    // идущего авто-арта или портрета НПС. Своя ручная заявка — одна в полёте:
+    // случайный дубль стоит минут, а на внешнем API — денег
+    const manual = !silent;
+    if (manual && this._imgqJob) { this.toast("Ваша картинка уже в очереди — дождитесь или снимите её", "info"); return; }
     if (mode === "custom") {
       const p = await this.dialog({
         title: "Что нарисовать?", text: "Можно по-русски — мастер переведёт в промпт.",
@@ -2932,22 +2942,128 @@ const ui = {
       if (!p || !p.trim()) return;
       promptText = p.trim();
     }
-    this.drawing = true;
-    if (!silent) this.toast("Рисую иллюстрацию…", "info");
+    if (!this.game) return;
+    const gid = this.game.id;
+    const jobId = "c" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    if (manual) this._imgqJob = jobId;
+    else this._imgqAuto = (this._imgqAuto || 0) + 1;
+    if (manual) this.toast("Рисую иллюстрацию…", "info");
+    this._imgqWake();
     try {
-      const meta = await api.req("POST", `/api/games/${this.game.id}/image`, { mode, prompt: promptText || "" });
+      const meta = await api.req("POST", `/api/games/${gid}/image`,
+        { mode, prompt: promptText || "", auto: !manual, job_id: jobId });
+      if (!this.game || this.game.id !== gid) return;   // за время рисунка ушли из партии
       this._achvToasts(meta.achievements);
       delete meta.achievements;   // служебное поле не должно попадать в галерею
       this.game.images = [...(this.game.images || []), meta];
       this.renderGallery();
       if (mode === "portrait") this.renderSheet();
       else this.updateVN();
-      if (!silent) this.openLightbox(`/images/${this.game.id}/${meta.file}`);
-    } catch (e) { this.toast("Не получилось: " + e.message, "err"); }
-    this.drawing = false;
+      if (manual) this.openLightbox(`/images/${gid}/${meta.file}`);
+    } catch (e) {
+      if (e.status === 409 && /отменено/.test(e.message)) {
+        if (manual) this.toast("Рисование отменено", "info");   // сняли с очереди
+      } else if (manual || (this.game && this.game.id === gid)) {
+        this.toast("Не получилось: " + e.message, "err");
+      }
+    } finally {
+      if (manual) { if (this._imgqJob === jobId) this._imgqJob = null; }
+      else this._imgqAuto = Math.max(0, (this._imgqAuto || 0) - 1);
+      this._imgqWake();
+    }
   },
 
   genImageCustom() { return this.genImage("custom"); },
+
+  // ---------- очередь картинок ----------
+  // Сама очередь — на сервере (app/images.py): строго по одной, ручная картинка
+  // раньше авто-арта и портретов НПС. Здесь только индикатор и снятие ждущего.
+  _imgqLabel(job) {
+    const other = this.game && job.game_id && job.game_id !== this.game.id;
+    return (other ? "(другая партия) " : "") + (job.label || "картинка");
+  },
+
+  _imgqDelay(st) {
+    // очередь занята или своя заявка в полёте — каждые 1,5 с; в пустую незачем спешить
+    const live = (st && (st.active || st.waiting.length)) || this._imgqJob || this._imgqAuto;
+    return live ? 1500 : 6000;
+  },
+
+  _imgqWake() {
+    // заявку только что поставили: берём статус сразу, а не через 6 с
+    clearTimeout(this._imgqTimer);
+    this._imgqTimer = setTimeout(() => this._imgqTick(), 150);
+  },
+
+  async _imgqTick() {
+    if (!this.game) return;
+    const gen = this._imgqGen;
+    let st = null;
+    try { st = await api.req("GET", "/api/images/queue"); } catch (e) { st = null; }
+    if (!this.game || gen !== this._imgqGen) return;   // за время опроса ушли из партии
+    this._imgqRender(st);
+    clearTimeout(this._imgqTimer);                     // побудка в полёте не удвоит цепочку
+    this._imgqTimer = setTimeout(() => this._imgqTick(), this._imgqDelay(st));
+  },
+
+  _imgqStart() { this._imgqStop(); this._imgqWake(); },
+
+  _imgqStop() {
+    clearTimeout(this._imgqTimer);
+    this._imgqTimer = null;
+    this._imgqGen = (this._imgqGen || 0) + 1;   // опрос в полёте не перезапустит цепочку
+    this._imgqJob = null;
+    this._imgqAuto = 0;
+    const box = $("#img-queue");
+    if (box) { box.hidden = true; box.innerHTML = ""; }
+  },
+
+  _imgqRender(st) {
+    const box = $("#img-queue");
+    if (!box) return;
+    const jobs = (st && st.waiting) || [];
+    if (!st || (!st.active && !jobs.length)) { box.hidden = true; box.innerHTML = ""; return; }
+    box.innerHTML = "";
+    if (st.active) {
+      const s = Math.max(0, st.active.elapsed | 0);
+      const head = document.createElement("div");
+      head.className = "imgq-line";
+      head.textContent = `рисует: ${this._imgqLabel(st.active)} · ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+      box.appendChild(head);
+    }
+    if (jobs.length) {
+      const cap = document.createElement("div");
+      cap.className = "imgq-line";
+      cap.textContent = `в очереди: ${jobs.length}`;
+      box.appendChild(cap);
+      jobs.forEach((job, i) => {
+        const row = document.createElement("div");
+        row.className = "imgq-line imgq-wait";
+        row.textContent = `${i + 1}. ${this._imgqLabel(job)}`;   // имена НПС — только текстом
+        if (this.game && job.game_id === this.game.id) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "qbtn";
+          b.title = "Снять с очереди";
+          b.setAttribute("aria-label", "Снять с очереди");
+          b.dataset.onclick = "imgqCancel";
+          b.dataset.arg = job.id;
+          b.innerHTML = ic("close", 12);
+          row.appendChild(b);
+        }
+        box.appendChild(row);
+      });
+    }
+    box.hidden = false;
+  },
+
+  async imgqCancel(jobId) {
+    try {
+      await api.req("DELETE", `/api/images/queue/${encodeURIComponent(jobId)}`);
+      this.toast("Картинка снята с очереди", "info");
+    } catch (e) { this.toast(e.message, "info"); }   // уже рисует или уже снята — не ошибка
+    this._imgqWake();
+  },
 
   renderGallery() {
     const g = $("#gallery");
