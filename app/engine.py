@@ -146,6 +146,33 @@ def engine_hint(status: dict[str, Any], supports_admin: bool) -> str:
     return "; ".join(notes)
 
 
+# Умеет ли koboldcpp.exe включать админ-API (--help). Исполняемый файл отвечает около
+# 15 с (успевает прощупать видеокарты), поэтому запрос статуса его не ждёт: проверка
+# идёт в фоне один раз за жизнь процесса, а до её ответа считаем, что exe умеет.
+_EXE_ADMIN: dict[str, Any] = {"done": False, "ok": True, "task": None}
+
+
+async def _probe_exe_admin() -> None:
+    from . import models_detect
+    try:
+        _EXE_ADMIN["ok"] = bool(await asyncio.to_thread(models_detect.engine_supports_admin))
+    except Exception:
+        _EXE_ADMIN["ok"] = True
+    finally:
+        _EXE_ADMIN["done"] = True
+        _EXE_ADMIN["task"] = None
+
+
+def _supports_admin() -> bool:
+    """Что известно об exe на этот момент; проверки ещё не было и она не запущена — запускаем."""
+    if not _EXE_ADMIN["done"] and _EXE_ADMIN["task"] is None:
+        try:
+            _EXE_ADMIN["task"] = asyncio.get_running_loop().create_task(_probe_exe_admin())
+        except RuntimeError:
+            pass   # петли событий нет (синхронный вызов) — проверит следующий запрос
+    return bool(_EXE_ADMIN["ok"])
+
+
 @router.get("/api/engine/models/status")
 async def engine_models_status() -> dict[str, Any]:
     """Жив ли движок, есть ли админ-API, какая модель мастера загружена, готова ли озвучка.
@@ -212,14 +239,8 @@ async def engine_models_status() -> dict[str, Any]:
                     out["model"] = None   # nomodel-режим: мастер выгружен, живёт только художник
         except (httpx.HTTPError, ValueError):
             pass
-    # что движок не умеет и что с этим делать; --help exe выполняется один раз за жизнь
-    # процесса (кэш в models_detect) и не в петле событий
-    try:
-        from . import models_detect
-        supports = await asyncio.to_thread(models_detect.engine_supports_admin)
-    except Exception:
-        supports = True
-    out["hint"] = engine_hint(out, supports)
+    # чего движку не хватает — по кэшу проверки exe; сам --help здесь не ждём (см. _supports_admin)
+    out["hint"] = engine_hint(out, _supports_admin())
     return out
 
 
