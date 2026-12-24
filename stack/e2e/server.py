@@ -35,9 +35,12 @@ from fastapi.routing import APIRoute  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
 from app import config as cfgmod  # noqa: E402
+from app import models_detect  # noqa: E402
 import app.engine as engine_mod  # noqa: E402
+import app.games as games_mod  # noqa: E402
 import app.main as m  # noqa: E402
 import app.mp as mp_mod  # noqa: E402
+import app.settings as settings_mod  # noqa: E402
 import app.turn as t  # noqa: E402
 from app.llm import LLMError  # noqa: E402
 
@@ -47,7 +50,23 @@ cfg = cfgmod.config
 cfg.saves_dir = WORK                       # реальные saves/ не затрагиваются
 cfg.auto_npc_portraits = False             # фоновые портреты сценарию не нужны
 cfg.llm_provider = cfg.image_provider = "local"
-cfgmod.save_config = lambda _cfg: None     # e2e никогда не пишет config.json
+
+
+def _no_config_write(_cfg=None) -> None:
+    return None
+
+
+# Стенд не касается ни одного пользовательского файла — не только сейвов. 24.12.2026 «Применить»
+# моделей и настройки со стенда перезаписали НАСТОЯЩИЕ config.json (saves_dir -> временный
+# каталог) и stack/models_pick.json (другой мастер): app.engine, app.settings и app.games держат
+# собственные ссылки на запись (from .config import save_config), а пути pick и kcpps брались
+# из app.models_detect. Подменяем каждую ссылку и уводим каждый путь во временный каталог.
+cfgmod.save_config = _no_config_write
+for _mod in (engine_mod, settings_mod, games_mod):
+    _mod.save_config = _no_config_write
+cfgmod.CONFIG_PATH = WORK / "config.json"
+models_detect.PICK_PATH = WORK / "stack" / "models_pick.json"
+models_detect.MODELS_DIR = WORK / "stack" / "models"   # пусто: стенду нечего применять
 
 EMPTY_STATE = {"hp_change": 0, "gold_change": 0, "xp_award": 0, "inventory_add": [], "inventory_remove": [],
                "quest_updates": [], "npc_updates": [], "scene_en": "", "locations": [], "items": []}

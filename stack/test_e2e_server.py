@@ -72,6 +72,41 @@ def run() -> None:
     check("изоляция: партии пишутся во временный каталог, config.json не пишется",
           cfgmod.config.saves_dir == srv.WORK and srv.WORK.is_dir() and cfgmod.save_config("x") is None,
           str(cfgmod.config.saves_dir))
+    # 24.12.2026: стенд перезаписал НАСТОЯЩИЙ config.json. Домены держат собственную ссылку на
+    # запись (from .config import save_config) — подмена только в app.config их не касалась, и
+    # «Применить» моделей / настройки уходили в пользовательский файл со значениями стенда
+    # (saves_dir -> временный каталог). Проверяем каждую ссылку и путь; в красном состоянии
+    # ничего не вызываем — иначе проверка сама записала бы настоящий файл.
+    import app.engine as engine_mod
+    import app.games as games_mod
+    import app.settings as settings_mod
+    same = (engine_mod.save_config is cfgmod.save_config and settings_mod.save_config is cfgmod.save_config
+            and games_mod.save_config is cfgmod.save_config)
+    check("изоляция: запись конфига подменена в каждом домене, держащем свою ссылку (engine, settings, games)",
+          same, str((engine_mod.save_config is cfgmod.save_config, settings_mod.save_config is cfgmod.save_config,
+                      games_mod.save_config is cfgmod.save_config)))
+    check("изоляция: путь конфига уведён во временный каталог — непатченный писатель не достанет до настоящего",
+          Path(cfgmod.CONFIG_PATH).parent == srv.WORK, str(cfgmod.CONFIG_PATH))
+    from app import models_detect
+    check("изоляция: выбор моделей лаунчера и каталог kcpps уведены во временный каталог — «Применить» не трогает stack/",
+          Path(models_detect.PICK_PATH).is_relative_to(srv.WORK) and Path(models_detect.MODELS_DIR).is_relative_to(srv.WORK),
+          str((models_detect.PICK_PATH, models_detect.MODELS_DIR)))
+    # пользовательские файлы: до и после настоящих запросов к стенду — байт в байт
+    real = ROOT / "config.json"
+    real_pick = ROOT / "stack" / "models_pick.json"
+    before = real.read_bytes() if real.exists() else None
+    pick_before = real_pick.read_bytes() if real_pick.exists() else None
+    r = None
+    if same and Path(models_detect.PICK_PATH).is_relative_to(srv.WORK):
+        engine_mod.save_config(cfgmod.config)
+        settings_mod.save_config(cfgmod.config)
+        # моделей в уведённом каталоге нет — «Применить» обязано отказаться, ничего не записав
+        r = tc.put("/api/engine/models", json={"text": "any.gguf"})
+    after = real.read_bytes() if real.exists() else None
+    pick_after = real_pick.read_bytes() if real_pick.exists() else None
+    check("изоляция: настройки и «Применить» моделей со стенда не трогают config.json и выбор моделей лаунчера",
+          before == after and pick_before == pick_after and (r is None or r.status_code in (400, 409, 503)),
+          f"статус {getattr(r, 'status_code', None)}")
     check("изоляция: список партий пуст — чужие сейвы не видны", tc.get("/api/games").json() == [],
           str(tc.get("/api/games").json())[:200])
 
