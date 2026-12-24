@@ -56,8 +56,20 @@ check("строка роли: один вызов — без счётчиков;
   ui._llmLogMeta(entry({ provider: "local", calls: 1, fail: 1, ok: false })) === "14:02:11 · локальная · 0,75 с · сбой",
   ui._llmLogMeta(entry({ provider: "local", calls: 1, fail: 1, ok: false })));
 check("строка роли: никто не ответил — так и написано, длительность в нулях не теряется",
-  ui._llmLogMeta(entry({ provider: null, seconds: 30.05, ok: false, calls: 2, fail: 2 })) === "14:02:11 · не ответила · 30,05 с · сбой · вызовов 2, сбоев 2",
-  ui._llmLogMeta(entry({ provider: null, seconds: 30.05, ok: false, calls: 2, fail: 2 })));
+  ui._llmLogMeta(entry({ provider: null, seconds: 30.5, ok: false, calls: 2, fail: 2 })) === "14:02:11 · не ответила · 30,5 с · сбой · вызовов 2, сбоев 2",
+  ui._llmLogMeta(entry({ provider: null, seconds: 30.5, ok: false, calls: 2, fail: 2 })));
+// живые числа 24.12.2026 (локальная модель с рассуждениями): сырое число печатало «293,223 с» —
+// читалось как двести девяносто три тысячи секунд
+check("длительность: десятые до минуты, минуты и часы после — без хвоста из трёх знаков",
+  ui._llmLogMeta(entry({ provider: "local", calls: 1, fail: 0, seconds: 54.314 })) === "14:02:11 · локальная · 54,3 с · ответ получен"
+  && ui._llmLogMeta(entry({ provider: "local", calls: 1, fail: 0, seconds: 119.059 })) === "14:02:11 · локальная · 1 мин 59 с · ответ получен"
+  && ui._llmLogMeta(entry({ provider: "local", calls: 1, fail: 0, seconds: 293.223 })) === "14:02:11 · локальная · 4 мин 53 с · ответ получен"
+  && ui._llmLogMeta(entry({ provider: "local", calls: 1, fail: 0, seconds: 9.436 })) === "14:02:11 · локальная · 9,44 с · ответ получен",
+  [54.314, 119.059, 293.223, 9.436].map((s) => ui._llmLogMeta(entry({ provider: "local", calls: 1, fail: 0, seconds: s }))).join(" | "));
+check("длительность: округление через границу минуты и час",
+  ui._llmLogMeta(entry({ provider: "local", calls: 1, fail: 0, seconds: 59.96 })) === "14:02:11 · локальная · 1 мин 0 с · ответ получен"
+  && ui._llmLogMeta(entry({ provider: "local", calls: 1, fail: 0, seconds: 3720 })) === "14:02:11 · локальная · 1 ч 2 мин · ответ получен",
+  [59.96, 3720].map((s) => ui._llmLogMeta(entry({ provider: "local", calls: 1, fail: 0, seconds: s }))).join(" | "));
 
 // ---------- список ----------
 const list = $("#llmlog-list");
@@ -88,6 +100,10 @@ check("просмотр: сбой назван под заголовком, пу
   failed);
 check("просмотр: без сообщений — раздел промпта пустой, не падает",
   ui._llmLogText(entry({ messages: undefined })).includes("——— промпт ———\n\n\n——— ответ ———\n(пусто)"));
+// какая модель ответила — видно в просмотре (у JSON-вызовов в живом журнале модель была пуста)
+check("просмотр: модель, которая ответила, — строкой под заголовком; нет модели — нет строки",
+  text.includes("сбоев 1\nмодель: gpt-test\n") && !ui._llmLogText(entry({ model: null, messages: [] })).includes("модель:"),
+  text.split("\n").slice(0, 3).join(" | "));
 
 // ---------- обновление: галочка применяется сразу ----------
 ui._settings = { llm_log: false };

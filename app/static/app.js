@@ -3734,7 +3734,17 @@ const ui = {
   _llmLogMeta(e) {
     const ru = { local: "локальная", external: "внешняя" };
     const time = new Date(e.ts * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    const parts = [time, ru[e.provider] || "не ответила", `${String(e.seconds).replace(".", ",")} с`, e.ok ? "ответ получен" : "сбой"];
+    // длительность по-человечески: до 10 с — сотые, до минуты — десятые, дальше — «N мин M с»,
+    // от часа — «N ч M мин» (сырое число печатало «293,223 с» — как триста тысяч секунд);
+    // границы считаем по округлённым секундам, иначе 59,96 с превращались в «60 с»
+    const s = Math.max(0, Number(e.seconds) || 0);
+    const t = Math.round(s);
+    let dur;
+    if (t < 10) dur = `${String(Math.round(s * 100) / 100).replace(".", ",")} с`;
+    else if (t < 60) dur = `${String(Math.round(s * 10) / 10).replace(".", ",")} с`;
+    else if (t < 3600) dur = `${Math.floor(t / 60)} мин ${t % 60} с`;
+    else dur = `${Math.floor(t / 3600)} ч ${Math.floor((t % 3600) / 60)} мин`;
+    const parts = [time, ru[e.provider] || "не ответила", dur, e.ok ? "ответ получен" : "сбой"];
     if (e.calls > 1) parts.push(`вызовов ${e.calls}, сбоев ${e.fail}`);
     return parts.join(" · ");
   },
@@ -3782,7 +3792,8 @@ const ui = {
     const prompt = (e.messages || []).map((m) => `[${m.role}]\n${m.content}`).join("\n\n");
     const note = e.truncated ? "\n(слишком длинный промпт или ответ обрезан)" : "";
     const failed = e.ok ? "" : `сбой: ${e.error}\n`;
-    return `${e.title} · ${this._llmLogMeta(e)}\n${failed}\n——— промпт ———\n${prompt}${note}\n\n——— ответ ———\n${e.answer || "(пусто)"}`;
+    const model = e.model ? `модель: ${e.model}\n` : "";
+    return `${e.title} · ${this._llmLogMeta(e)}\n${model}${failed}\n——— промпт ———\n${prompt}${note}\n\n——— ответ ———\n${e.answer || "(пусто)"}`;
   },
 
   async llmLogShow(id) {
@@ -4045,7 +4056,7 @@ const ui = {
       out.textContent = "генерирую пробный ответ…";
       try {
         const r = await api.req("POST", "/api/diag/llm");
-        if (r.ok) set(true, `«${r.reply}» · ответила ${ru(r.answered_by)} · ${r.seconds} с`);
+        if (r.ok) set(true, `«${r.reply}» · ответила ${ru(r.answered_by)} · ${String(r.seconds).replace(".", ",")} с`);
         else set(false, r.error || "нет ответа");
       } catch (e) { set(false, e.message); }
     } else if (kind === "sd") {
@@ -4056,7 +4067,7 @@ const ui = {
         const legs = (r.legs || []).map((l) => l.ok
           ? `${ru(l.provider)}: ok${l.note ? " (" + l.note + ")" : ""}`
           : `${ru(l.provider)}: ${l.error || "сбой"}`);
-        set(r.ok, legs.join(" · ") + ` · ${r.seconds} с`);
+        set(r.ok, legs.join(" · ") + ` · ${String(r.seconds).replace(".", ",")} с`);
         if (r.preview) { prev.src = r.preview; prev.hidden = false; }
       } catch (e) { set(false, e.message); }
     }
