@@ -892,6 +892,136 @@ def t9_contribute(tc: TestClient) -> None:
     check("вклад: настоящая модель не звана ни разу", LEAK["n"] == 0, str(LEAK))
 
 
+# ---------- пункт 5: экран кампании — чтение книги мира и правка ----------
+GONE = "bbbbbbbbbbbb"   # член кампании, файл партии которого удалён
+
+
+def _screen_world() -> tuple[str, dict, dict, dict]:
+    """Кампания с двумя живыми партиями (одна вне журнала — как после восстановления из бэкапа),
+    одним пропавшим членом, итогами, наследием и каноном."""
+    from app import campaign as camp
+    live = _story_party("Первый рассказ", hero="Вея")
+    cid = _world_for(live)["id"]
+    c = storage.load_campaign(cid)
+    c["games"] = [{"id": live["id"], "title": "Первый рассказ", "added_at": "2026-12-24T12:00:00"},
+                  {"id": GONE, "title": "Удалённый рассказ", "added_at": "2026-12-24T12:00:00"}]
+    c["chronicle"] = [_entry(live["id"], "Старый итог.", title="Первый рассказ"),
+                      _entry(GONE, "Итог удалённой партии.", title="Удалённый рассказ")]
+    c["legacy"] = [_legacy(live["id"], "Вея"), _legacy(GONE, "Тим")]
+    c["lore"] = camp.canon_lore([{"title": "Лариса", "keywords": ["лариса"], "content": "Следит за насосами."}])
+    c["codex"] = camp.canon_codex([{"id": "k1", "kind": "location", "title": "Маяк", "text": "На скале."}])
+    storage.save_campaign(c)
+    stray = _join_world(_story_party("Возвращённый рассказ", hero="Яса"), c)
+    return cid, storage.load(live["id"]), stray, c
+
+
+def t10_screen_api(tc: TestClient) -> None:
+    from app import campaign as camp
+    _clean()
+    cid, live, stray, c = _screen_world()
+    r = tc.get(f"/api/campaigns/{cid}")
+    body = r.json() if r.status_code == 200 else {}
+    parts = body.get("parties", [])
+    check("экран: 200 и три части — кампания, живые партии, пропавшие члены",
+          r.status_code == 200 and set(body) == {"campaign", "parties", "missing"}, f"{r.status_code} {list(body)} {r.text[:200]}")
+    check("экран: партии — живые сведения из самих партий (заголовок, герой, статус, ходы), включая ту, что вне журнала",
+          sorted(p["id"] for p in parts) == sorted([live["id"], stray["id"]])
+          and {p["hero"] for p in parts} == {"Вея", "Яса"} and {p["status"] for p in parts} == {"active"}
+          and {p["messages"] for p in parts} == {4} and {p["title"] for p in parts} == {"Первый рассказ", "Возвращённый рассказ"}
+          and all(set(p) == {"id", "title", "hero", "status", "messages", "updated_at"} for p in parts), str(parts)[:400])
+    check("экран: член без файла партии назван пропавшим — по заголовку из журнала",
+          body.get("missing") == [{"id": GONE, "title": "Удалённый рассказ"}], str(body.get("missing")))
+    check("экран: книга мира отдаётся целиком — канон, летопись, наследие",
+          body.get("campaign", {}).get("chronicle") == c["chronicle"] and body["campaign"].get("legacy") == c["legacy"]
+          and len(body["campaign"].get("lore", [])) == 1 and len(body["campaign"].get("codex", [])) == 1, str(body.get("campaign", {}))[:300])
+    check("экран: неизвестная кампания и id не той формы — 404",
+          tc.get("/api/campaigns/000000000000").status_code == 404 and tc.get("/api/campaigns/zzz").status_code == 404)
+
+    # канон знаний — весь списком, как знания партии
+    r = tc.put(f"/api/campaigns/{cid}/lore", json={"lore": [
+        {"title": "Маяк", "keywords": ["маяк"], "content": "Гаснет по ночам.", "enabled": True, "pinned": True}, "мусор",
+        {"title": "", "content": "пусто"},
+        {"title": "Лариса", "keywords": ["лариса"], "content": "Следит за насосами и насосами.", "enabled": False,
+         "pinned": False, "portrait": "card_ab12cd34.png", "anchor": "braid, green cloak"}]})
+    saved = storage.load_campaign(cid)
+    check("канон знаний: сохраняется нормализованным — закреплённые первыми, с портретом и якорем, мусор пропущен",
+          r.status_code == 200 and [e["title"] for e in saved["lore"]] == ["Маяк", "Лариса"]
+          and saved["lore"][1]["portrait"] == "card_ab12cd34.png" and saved["lore"][1]["anchor"] == "braid, green cloak"
+          and saved["lore"][1]["enabled"] is False and saved["lore"][0]["pinned"] is True, f"{r.status_code} {r.text[:200]}")
+    fresh = tc.post(f"/api/campaigns/{cid}/games", json={}).json()
+    check("канон знаний: правка доходит до новой партии — закреплённая запись у неё всегда в контексте",
+          "Гаснет по ночам." in m._history(storage.load(fresh["id"]))[0]["content"], "")
+    keep = camp.CAMPAIGN_LORE
+    camp.CAMPAIGN_LORE = 3
+    try:
+        r2 = tc.put(f"/api/campaigns/{cid}/lore", json={"lore": [{"title": f"Знать {i}", "keywords": [f"знать {i}"], "content": "Текст."} for i in range(6)]})
+    finally:
+        camp.CAMPAIGN_LORE = keep
+    check("канон знаний: сверх предела не растёт", r2.status_code == 200 and len(storage.load_campaign(cid)["lore"]) == 3, str(len(storage.load_campaign(cid)["lore"])))
+    check("канон знаний: неизвестная кампания — 404, тело без списка — 422",
+          tc.put("/api/campaigns/000000000000/lore", json={"lore": []}).status_code == 404
+          and tc.put(f"/api/campaigns/{cid}/lore", json={}).status_code == 422)
+
+    r = tc.put(f"/api/campaigns/{cid}/codex", json={"codex": [
+        {"id": "k1", "kind": "location", "title": "Маяк", "text": "На скале, над гаванью.", "first_chapter": "ab12cd34"},
+        {"kind": "item", "title": "Медный ключ", "text": "От люка."}, {"kind": "чушь", "title": "мусор"}]})
+    saved = storage.load_campaign(cid)
+    check("канон кодекса: сохраняется нормализованным — без глав партии, новые записи получают id, мусор пропущен",
+          r.status_code == 200 and [(e["title"], e["text"], e["first_chapter"]) for e in saved["codex"]]
+          == [("Маяк", "На скале, над гаванью.", ""), ("Медный ключ", "От люка.", "")] and len(saved["codex"][1]["id"]) == 8, str(saved["codex"])[:300])
+
+    r = tc.put(f"/api/campaigns/{cid}/chronicle/{live['id']}", json={"text": "  Поправленный итог: маяк горит.  "})
+    ent = next((e for e in storage.load_campaign(cid)["chronicle"] if e["game_id"] == live["id"]), {})
+    check("летопись мира: итог правится, обрезается по краям и помечается ручным",
+          r.status_code == 200 and ent.get("text") == "Поправленный итог: маяк горит." and ent.get("source") == "manual"
+          and ent.get("title") == "Первый рассказ", f"{r.status_code} {ent}")
+    check("летопись мира: правленый итог виден в промпте других партий мира",
+          "Поправленный итог: маяк горит." in m._history(storage.load(stray["id"]))[0]["content"], "")
+    long = tc.put(f"/api/campaigns/{cid}/chronicle/{live['id']}", json={"text": "я" * 5000})
+    check("летопись мира: пустой итог — 400, чужая запись — 404, длинный режется до предела",
+          tc.put(f"/api/campaigns/{cid}/chronicle/{live['id']}", json={"text": "   "}).status_code == 400
+          and tc.put(f"/api/campaigns/{cid}/chronicle/000000000000", json={"text": "x"}).status_code == 404
+          and long.status_code == 200 and len(long.json()["chronicle"][0]["text"]) == camp.LEGACY_MAX, f"{long.status_code} {long.text[:160]}")
+    r = tc.delete(f"/api/campaigns/{cid}/chronicle/{live['id']}")
+    check("летопись мира: запись убирается; повторно — 404",
+          r.status_code == 200 and [e["game_id"] for e in storage.load_campaign(cid)["chronicle"]] == [GONE]
+          and tc.delete(f"/api/campaigns/{cid}/chronicle/{live['id']}").status_code == 404, r.text[:200])
+
+    r = tc.put(f"/api/campaigns/{cid}/legacy/{live['id']}", json={"name": " Вея Гаванская ", "race": "полуэльф", "class": "капитан",
+                                                                   "level": "7", "fate": "стала смотрительницей маяка"})
+    hero = next((h for h in storage.load_campaign(cid)["legacy"] if h["game_id"] == live["id"]), {})
+    check("наследие: правится по полям (class — как в листе героя), уровень читается из строки",
+          r.status_code == 200 and (hero.get("name"), hero.get("race"), hero.get("class"), hero.get("level"), hero.get("fate"))
+          == ("Вея Гаванская", "полуэльф", "капитан", 7, "стала смотрительницей маяка") and hero.get("companions") == [], f"{r.status_code} {hero}")
+    hi = tc.put(f"/api/campaigns/{cid}/legacy/{live['id']}", json={"level": 500})
+    bad = tc.put(f"/api/campaigns/{cid}/legacy/{live['id']}", json={"level": "abc"})
+    check("наследие: уровень выше предела обрезается до 99, не число — не трогается",
+          hi.status_code == 200 and hi.json()["legacy"][0]["level"] == 99 and bad.status_code == 200
+          and bad.json()["legacy"][0]["level"] == 99, f"{hi.text[:160]} {bad.text[:160]}")
+    check("наследие: пустое имя — 400, чужой герой — 404",
+          tc.put(f"/api/campaigns/{cid}/legacy/{live['id']}", json={"name": "  "}).status_code == 400
+          and tc.put(f"/api/campaigns/{cid}/legacy/000000000000", json={"name": "x"}).status_code == 404)
+    r = tc.delete(f"/api/campaigns/{cid}/legacy/{live['id']}")
+    check("наследие: запись убирается; повторно — 404",
+          r.status_code == 200 and [h["game_id"] for h in storage.load_campaign(cid)["legacy"]] == [GONE]
+          and tc.delete(f"/api/campaigns/{cid}/legacy/{live['id']}").status_code == 404, r.text[:200])
+
+    r = tc.patch(f"/api/campaigns/{cid}", json={"title": "  Круг земли  ", "description": "Мир соли и ветра."})
+    saved = storage.load_campaign(cid)
+    check("мир: имя и описание правятся, имя мира — и в сеттинге для новых партий",
+          r.status_code == 200 and saved["title"] == "Круг земли"
+          and saved["setting"] == {"name": "Круг земли", "description": "Мир соли и ветра."}, f"{r.status_code} {r.text[:200]}")
+    check("мир: новое имя видно в лобби — в сводках кампаний и в списке партий",
+          storage.list_campaigns()[0]["title"] == "Круг земли" and {x["campaign"] for x in storage.list_games()} == {"Круг земли"}, "")
+    long = tc.patch(f"/api/campaigns/{cid}", json={"description": "д" * 3000})
+    later = tc.post(f"/api/campaigns/{cid}/games", json={}).json()
+    check("мир: пустое имя — 400, описание режется до 2000 и уходит новым партиям, пустое тело — 422",
+          tc.patch(f"/api/campaigns/{cid}", json={"title": "  "}).status_code == 400 and long.status_code == 200
+          and len(long.json()["setting"]["description"]) == 2000 and later["setting"] == {"name": "Круг земли", "description": "д" * 2000}
+          and tc.patch(f"/api/campaigns/{cid}", json={}).status_code == 422, f"{long.status_code} {str(later.get('setting'))[:120]}")
+    check("экран: настоящая модель не звана ни разу", LEAK["n"] == 0, str(LEAK))
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -909,6 +1039,7 @@ def main() -> int:
             t7_world_in_prompt(tc)
             t8_world_reaches_model(tc)
             t9_contribute(tc)
+            t10_screen_api(tc)
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
     print(f"\nКампания: {PASS} ok, {FAIL} FAIL")

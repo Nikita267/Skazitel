@@ -306,6 +306,7 @@ const ui = {
     const box = $("#game-list");
     this._syncGameTabs();
     this._showVersion();
+    if (this.gameFilter === "campaigns") return this.renderCampaignList();   // вкладка миров — не список партий
     let games;
     try { games = await api.req("GET", "/api/games"); }
     catch (e) { box.innerHTML = ""; this.toast(e.message, "err"); return; }
@@ -331,7 +332,7 @@ const ui = {
       el.setAttribute("aria-label", `Открыть партию: ${g.title}, ${g.setting}, ${g.character ? "герой " + g.character : "герой не создан"}`);
       el.innerHTML = `
         <div class="t">${this.esc(g.title)}${g.status === "finished" ? ` <span class="badge fin">завершена</span>` : ""}</div>
-        <div class="m">${ic(meta.icon, 14)}${this.esc(g.setting)} <span class="badge">${meta.name}</span></div>
+        <div class="m">${ic(meta.icon, 14)}${this.esc(g.setting)} <span class="badge">${meta.name}</span>${g.campaign ? ` <span class="badge">${this.esc(g.campaign)}</span>` : ""}</div>
         <div class="m">${g.character ? "Герой: " + this.esc(g.character) : "<em>герой не создан</em>"} · ${g.messages} ${fmt.plural(g.messages, "ход", "хода", "ходов")}</div>
         <div class="m">${ic("clock", 13)}${fmt.date(g.updated_at)}</div>
         <button type="button" class="fav" title="${g.favorite ? "Убрать из избранного" : "В избранное"}" aria-label="${g.favorite ? "Убрать из избранного" : "Добавить в избранное"}" aria-pressed="${g.favorite}">${ic("star", 14)}</button>
@@ -427,7 +428,8 @@ const ui = {
 
   async campaignStart() {
     const g = this.game;
-    if (!g || g.campaign_id) return;
+    if (!g) return;
+    if (g.campaign_id) return this.openCampaign(g.campaign_id);   // в кампании кнопка ведёт в книгу мира
     const ok = await this.dialog({
       title: "Начать кампанию?", ok: "Начать кампанию",
       text: "Мир запомнит эту партию и следующие в нём: знания и кодекс перейдут новым героям, а завершённые партии оставят в летописи мира итог и наследие героя.",
@@ -436,7 +438,7 @@ const ui = {
     try {
       const r = await api.req("POST", "/api/campaigns", { game_id: g.id });
       g.campaign_id = r.campaign.id;
-      $("#btn-campaign").hidden = true;
+      $("#btn-campaign").innerHTML = ic("book") + "Мир кампании";   // кнопка меняет смысл: ведёт в книгу мира
       this.toast(`Кампания «${r.campaign.title}» начата — мир запомнит эту партию`, "ok");
     } catch (e) { this.toast(e.message, "err"); }
   },
@@ -568,7 +570,8 @@ const ui = {
       $("#btn-mic").hidden = false;
       $("#btn-finish").hidden = false;
       // кампанию начинают с самостоятельной партии; начатая видна в лобби и на её экране
-      $("#btn-campaign").hidden = !!this.game.campaign_id;
+      $("#btn-campaign").hidden = false;
+      $("#btn-campaign").innerHTML = ic("book") + (this.game.campaign_id ? "Мир кампании" : "Начать кампанию");
       $("#btn-regen").hidden = false;
       $("#btn-cont").hidden = false;
       $("#btn-menu").hidden = false;
@@ -591,7 +594,8 @@ const ui = {
     $("#btn-mic").hidden = watching;
     if (watching) $("#action").placeholder = "Вы наблюдаете — действия пишут игроки";
     $("#btn-finish").hidden = !isHost;
-    $("#btn-campaign").hidden = !isHost || !!this.game.campaign_id;
+    $("#btn-campaign").hidden = !isHost;
+    $("#btn-campaign").innerHTML = ic("book") + (this.game.campaign_id ? "Мир кампании" : "Начать кампанию");
     $("#btn-regen").hidden = true;
     $("#btn-cont").hidden = true;
     $("#btn-menu").hidden = !!this._mpIsGuest();
@@ -4718,6 +4722,8 @@ const ui = {
     });
   },
 };
+// экран кампании — отдельный объект в campaign.js (загружен раньше): приобщаем к ui
+Object.assign(ui, campaignScreen);
 
 // ================= делегирование событий =================
 function argOf(el) {
@@ -4817,6 +4823,7 @@ document.addEventListener("keydown", (e) => {
   if (!$("#settings-modal").hidden) { ui.closeSettings(); return; }
   if (!$("#achv-modal").hidden) { ui.closeAchv(); return; }
   if (!$("#comp-modal").hidden) { ui.closeComp(); return; }
+  if (!$("#camp-modal").hidden) { ui.closeCampModal(); return; }
 });
 
 // клики по именам НПС в тексте — показать карточку знания (тот же путь, что и в «Героях истории»)

@@ -11,7 +11,10 @@
     наследие прошлых героев — читается с диска при каждом сборе промпта, поэтому свежий
     для всех партий кампании; вызывает turn._history;
   - вклад при завершении (contribute): партия отдаёт миру знания и кодекс, итог в летопись
-    мира и наследие героя; вызывает games.put_finish.
+    мира и наследие героя; вызывает games.put_finish;
+  - экран кампании (книга мира): канон, летопись, наследие и партии со статусами — чтение
+    и правка; правка канона достаётся только новым партиям (знания — копия при старте),
+    летопись и наследие — всем партиям уже на следующем ходу.
 Границы (архив, удаление) — пункт 7.
 
 Импорты из games и turn — только внутри функций: те модули сами зовут этот домен
@@ -54,6 +57,23 @@ class CampaignGameReq(BaseModel):
     mode: str = ""                 # пусто — режим кампании
     length: str = "normal"
     master: str = "ai"             # ai | human — кто ведёт
+
+
+class CampaignWorldReq(BaseModel):
+    title: str | None = None       # имя мира; None — не менять
+    description: str | None = None
+
+
+class CampaignLoreReq(BaseModel):
+    lore: list[Any]
+
+
+class CampaignCodexReq(BaseModel):
+    codex: list[Any]
+
+
+class ChronicleTextReq(BaseModel):
+    text: str
 
 
 def _now() -> str:
@@ -448,3 +468,132 @@ async def new_campaign_game(campaign_id: str, req: CampaignGameReq) -> dict[str,
     if not campaign:
         raise HTTPException(404, "кампания не найдена")
     return seed_party(campaign, req.title, req.mode, req.length, req.master)
+
+
+def _world_or_404(campaign_id: str) -> dict[str, Any]:
+    campaign = storage.load_campaign(campaign_id)
+    if not campaign:
+        raise HTTPException(404, "кампания не найдена")
+    return campaign
+
+
+def _row_or_404(campaign: dict[str, Any], key: str, game_id: str, what: str) -> dict[str, Any]:
+    row = next((r for r in campaign.get(key) or []
+                if isinstance(r, dict) and r.get("game_id") == game_id), None)
+    if row is None:
+        raise HTTPException(404, f"{what} не найден")
+    return row
+
+
+@router.get("/api/campaigns/{campaign_id}")
+async def get_campaign(campaign_id: str) -> dict[str, Any]:
+    """Книга мира для экрана кампании: сама кампания, живые партии и пропавшие члены.
+
+    Партии берутся из списка storage по полю campaign_id, а не по журналу кампании:
+    восстановленная из бэкапа партия — тоже часть мира. Член журнала без файла
+    партии — пропавший: его итог и наследие остаются в книге.
+    """
+    campaign = _world_or_404(campaign_id)
+    parties = [{"id": g["id"], "title": g.get("title", ""), "hero": g.get("character") or "",
+                "status": g.get("status", "active"), "messages": g.get("messages", 0),
+                "updated_at": g.get("updated_at", "")}
+               for g in storage.list_games() if g.get("campaign_id") == campaign_id]
+    known = {p["id"] for p in parties}
+    missing = [{"id": str(m.get("id") or ""), "title": str(m.get("title") or "")}
+               for m in campaign.get("games") or [] if isinstance(m, dict) and str(m.get("id") or "") not in known]
+    return {"campaign": campaign, "parties": parties, "missing": missing}
+
+
+@router.patch("/api/campaigns/{campaign_id}")
+async def patch_campaign(campaign_id: str, req: CampaignWorldReq) -> dict[str, Any]:
+    """Имя и описание мира. Имя — заодно имя сеттинга: его получают новые партии."""
+    campaign = _world_or_404(campaign_id)
+    if req.title is None and req.description is None:
+        raise HTTPException(422, "нужно имя или описание мира")
+    if req.title is not None:
+        title = req.title.strip()[:60]
+        if not title:
+            raise HTTPException(400, "нужно имя мира")
+        campaign["title"] = title
+        campaign["setting"]["name"] = title
+    if req.description is not None:
+        campaign["setting"]["description"] = req.description.strip()[:2000]
+    storage.save_campaign(campaign)
+    return campaign
+
+
+@router.put("/api/campaigns/{campaign_id}/lore")
+async def put_campaign_lore(campaign_id: str, req: CampaignLoreReq) -> dict[str, Any]:
+    """Канон знаний целиком — как знания партии: правка, выключение и закрепление на экране мира."""
+    campaign = _world_or_404(campaign_id)
+    campaign["lore"] = canon_lore(req.lore, CAMPAIGN_LORE)
+    storage.save_campaign(campaign)
+    return {"lore": campaign["lore"]}
+
+
+@router.put("/api/campaigns/{campaign_id}/codex")
+async def put_campaign_codex(campaign_id: str, req: CampaignCodexReq) -> dict[str, Any]:
+    campaign = _world_or_404(campaign_id)
+    campaign["codex"] = canon_codex(req.codex, CAMPAIGN_CODEX)
+    storage.save_campaign(campaign)
+    return {"codex": campaign["codex"]}
+
+
+@router.put("/api/campaigns/{campaign_id}/chronicle/{game_id}")
+async def put_chronicle_entry(campaign_id: str, game_id: str, req: ChronicleTextReq) -> dict[str, Any]:
+    """Поправить итог партии в летописи мира — прежде всего запасный итог; помечается ручным."""
+    campaign = _world_or_404(campaign_id)
+    entry = _row_or_404(campaign, "chronicle", game_id, "итог партии")
+    text = req.text.strip()
+    if not text:
+        raise HTTPException(400, "итог пуст")
+    entry["text"] = text[:LEGACY_MAX]
+    entry["source"] = "manual"
+    storage.save_campaign(campaign)
+    return {"chronicle": campaign["chronicle"]}
+
+
+@router.delete("/api/campaigns/{campaign_id}/chronicle/{game_id}")
+async def delete_chronicle_entry(campaign_id: str, game_id: str) -> dict[str, Any]:
+    campaign = _world_or_404(campaign_id)
+    _row_or_404(campaign, "chronicle", game_id, "итог партии")
+    campaign["chronicle"] = [e for e in campaign["chronicle"] if not (isinstance(e, dict) and e.get("game_id") == game_id)]
+    storage.save_campaign(campaign)
+    return {"chronicle": campaign["chronicle"]}
+
+
+@router.put("/api/campaigns/{campaign_id}/legacy/{game_id}")
+async def put_legacy_entry(campaign_id: str, game_id: str, req: dict[str, Any]) -> dict[str, Any]:
+    """Правка героя наследия — поле за полём: меняются только переданные.
+
+    Тело — словарь без схемы: поле class в модели Питона не назвать.
+    """
+    campaign = _world_or_404(campaign_id)
+    hero = _row_or_404(campaign, "legacy", game_id, "герой наследия")
+    if "name" in req:
+        name = str(req["name"] or "").strip()[:60]
+        if not name:
+            raise HTTPException(400, "нужно имя героя")
+        hero["name"] = name
+    if "race" in req:
+        hero["race"] = str(req["race"] or "").strip()[:40]
+    if "class" in req:
+        hero["class"] = str(req["class"] or "").strip()[:40]
+    if "level" in req:
+        try:
+            hero["level"] = max(1, min(99, int(req["level"])))
+        except (TypeError, ValueError):
+            pass   # не число — уровень не трогаем
+    if "fate" in req:
+        hero["fate"] = str(req["fate"] or "").strip()[:200]
+    storage.save_campaign(campaign)
+    return {"legacy": campaign["legacy"]}
+
+
+@router.delete("/api/campaigns/{campaign_id}/legacy/{game_id}")
+async def delete_legacy_entry(campaign_id: str, game_id: str) -> dict[str, Any]:
+    campaign = _world_or_404(campaign_id)
+    _row_or_404(campaign, "legacy", game_id, "герой наследия")
+    campaign["legacy"] = [h for h in campaign["legacy"] if not (isinstance(h, dict) and h.get("game_id") == game_id)]
+    storage.save_campaign(campaign)
+    return {"legacy": campaign["legacy"]}

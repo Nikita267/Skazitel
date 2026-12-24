@@ -8,6 +8,8 @@ const vm = require("vm");
 const dir = path.join(__dirname, "..", "app", "static");
 const html = fs.readFileSync(path.join(dir, "index.html"), "utf8");
 const js = fs.readFileSync(path.join(dir, "app.js"), "utf8");
+const camp = fs.readFileSync(path.join(dir, "campaign.js"), "utf8");
+const all = js + "\n" + camp;   // интерфейс живёт в двух файлах — сканируются одинаково
 const css = fs.readFileSync(path.join(dir, "style.css"), "utf8");
 const iconsSrc = fs.readFileSync(path.join(dir, "icons.js"), "utf8");
 
@@ -45,8 +47,8 @@ const ic = sandbox.window.ic;
 // (в) какие имена иконок реально запрашивает код — точечные, а не «любое слово в кавычках»
 const usedIcons = new Set();
 for (const m of html.matchAll(/data-ic="(\w+)"/g)) usedIcons.add(m[1]);
-for (const m of js.matchAll(/\bic\(\s*["'](\w+)["']/g)) usedIcons.add(m[1]);          // ic("name"…
-for (const m of js.matchAll(/\bic\([a-zA-Z_.?]+\s*\?\s*["'](\w+)["']\s*:\s*["'](\w+)["']/g)) { // ic(cond ? "a" : "b")
+for (const m of all.matchAll(/\bic\(\s*["'](\w+)["']/g)) usedIcons.add(m[1]);          // ic("name"…
+for (const m of all.matchAll(/\bic\([a-zA-Z_.?]+\s*\?\s*["'](\w+)["']\s*:\s*["'](\w+)["']/g)) { // ic(cond ? "a" : "b")
   usedIcons.add(m[1]); usedIcons.add(m[2]);
 }
 for (const m of js.matchAll(/^\s*(\w+):\s*\{\s*icon:\s*["'](\w+)["']/gm)) usedIcons.add(m[2]);      // MODE_META
@@ -56,16 +58,23 @@ report("все используемые иконки есть в наборе ("
 
 /* ---------- 2. эмодзи ---------- */
 {
-  const emoji = [...(html + js).matchAll(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{2190}-\u{21FF}\u{25A0}-\u{25FF}]/gu)];
+  const emoji = [...(html + all).matchAll(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{2190}-\u{21FF}\u{25A0}-\u{25FF}]/gu)];
   report("в разметке и коде не осталось эмодзи/псевдографики", emoji.map((m) => m[0] + " U+" + m[0].codePointAt(0).toString(16).toUpperCase()));
 }
 
 /* ---------- 3. обработчики -> методы ui ---------- */
-const uiSrc = js.slice(js.indexOf("const ui = {"), js.indexOf("// ================= делегирование событий"));
-const methods = new Set([...uiSrc.matchAll(/^\s{2}(?:async\s+)?(\w+)\(/gm)].map((m) => m[1]));
+const delegationAt = js.indexOf("// ================= делегирование событий");
+const uiSrc = js.slice(js.indexOf("const ui = {"), delegationAt);
+// экран кампании — отдельный объект в campaign.js; он обязан быть приобщён к ui сразу после объекта ui
+if (!/Object\.assign\(ui, campaignScreen\);/.test(js.slice(delegationAt - 120, delegationAt))) {
+  console.log(" FAIL экран кампании не приобщён к ui: нет Object.assign(ui, campaignScreen) после объекта ui\n");
+  fails++;
+}
+const campSrc = camp.slice(camp.indexOf("const campaignScreen = {"));
+const methods = new Set([...(uiSrc + "\n" + campSrc).matchAll(/^\s{2}(?:async\s+)?(\w+)\(/gm)].map((m) => m[1]));
 const handlers = new Set();
 for (const m of html.matchAll(/data-on(?:click|change)="(\w+)"/g)) handlers.add(m[1]);
-for (const m of js.matchAll(/data-on(?:click|change)=\\?"(\w+)/g)) handlers.add(m[1]);
+for (const m of all.matchAll(/data-on(?:click|change)=\\?"(\w+)/g)) handlers.add(m[1]);
 report("каждый обработчик указывает на существующий метод ui (" + handlers.size + ")", [...handlers].filter((h) => !methods.has(h)));
 
 /* ---------- 3b. кнопки без действия ----------
@@ -103,15 +112,15 @@ report("в разметке нет дублей id", (() => {
   // Обрывки шаблонов ("#diag-" + kind) не считаются: имя не может заканчиваться дефисом.
   const isFullId = (id) => /[a-z0-9]$/.test(id);
   const usedIds = new Set();
-  for (const m of js.matchAll(/\$\(\s*"#([\w-]+)"/g)) usedIds.add(m[1]);
-  for (const m of js.matchAll(/getElementById\(\s*"([\w-]+)"/g)) usedIds.add(m[1]);
-  for (const m of js.matchAll(/querySelector\(\s*"#([\w-]+)"/g)) usedIds.add(m[1]);
+  for (const m of all.matchAll(/\$\(\s*"#([\w-]+)"/g)) usedIds.add(m[1]);
+  for (const m of all.matchAll(/getElementById\(\s*"([\w-]+)"/g)) usedIds.add(m[1]);
+  for (const m of all.matchAll(/querySelector\(\s*"#([\w-]+)"/g)) usedIds.add(m[1]);
   const fragments = [...usedIds].filter((id) => !isFullId(id));
   report("id из кода существуют в разметке (" + usedIds.size + ")", [...usedIds].filter((id) => isFullId(id) && !htmlIds.has(id)));
   // а для шаблонных — проверяем, что при подстановке реальных значений id существует
   const diagBad = ["server", "llm", "sd"].filter((k) => !htmlIds.has("diag-" + k));
   report("id, собираемые из шаблона (#diag-…), существуют", diagBad.map((k) => "#diag-" + k));
-  const screenBad = ["menu", "setup", "char", "game", "join"].filter((s) => !htmlIds.has("screen-" + s));
+  const screenBad = ["menu", "setup", "char", "game", "join", "campaign"].filter((s) => !htmlIds.has("screen-" + s));
   report("id экранов (screen-…) существуют", screenBad.map((s) => "screen-" + s));
   report("фрагменты-префиксы учтены и не являются забытыми id (инфо)", fragments.filter((f) => !["diag-", "screen-"].includes(f)));
 }
@@ -128,16 +137,16 @@ const cssClasses = new Set();
 const usedClasses = new Set();
 for (const m of html.matchAll(/class="([^"]+)"/g)) m[1].split(/\s+/).forEach((c) => c && usedClasses.add(c));
 // className = "..." | class = "..."  (литерал без ${…})
-for (const m of js.matchAll(/\bclass(?:Name)?\s*=\s*(["'`])((?:(?!\$\{)[^"'\`])*)\1/g)) m[2].split(/\s+/).forEach((c) => c && usedClasses.add(c));
+for (const m of all.matchAll(/\bclass(?:Name)?\s*=\s*(["'`])((?:(?!\$\{)[^"'\`])*)\1/g)) m[2].split(/\s+/).forEach((c) => c && usedClasses.add(c));
 // class="…" внутри template-литералов: берём только те куски атрибута, где нет ${…}
-for (const m of js.matchAll(/class="([^"]*)"/g)) {
+for (const m of all.matchAll(/class="([^"]*)"/g)) {
   if (m[1].includes("${")) continue;
   m[1].split(/\s+/).forEach((c) => c && usedClasses.add(c));
 }
 // classList.add("x") / toggle("x", …) / remove("x") / contains("x"):
 // имя класса — ТОЛЬКО первый аргумент; у toggle второй аргумент — булево выражение,
 // из него имён классов брать нельзя (туда попадают обрывки вроде "screen-" + id)
-for (const m of js.matchAll(/classList\.(?:add|toggle|remove|contains)\(\s*(["'])([\w-]+)\1/g)) usedClasses.add(m[2]);
+for (const m of all.matchAll(/classList\.(?:add|toggle|remove|contains)\(\s*(["'])([\w-]+)\1/g)) usedClasses.add(m[2]);
 // классы-состояния, которые код ставит через интерполяцию в class="… ${…}"
 for (const c of ["fail", "low", "warn", "crit", "off", "done", "failed", "editing", "show", "ok", "err", "info",
   "empty", "last", "on", "danger", "primary", "active", "muted", "wide", "grow", "inline", "system", "user", "ai", "rollmsg",

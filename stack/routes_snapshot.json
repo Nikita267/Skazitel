@@ -97,5 +97,13 @@
  "MOUNT /",
  "GET /api/campaigns",
  "POST /api/campaigns",
- "POST /api/campaigns/{campaign_id}/games"
+ "POST /api/campaigns/{campaign_id}/games",
+ "GET /api/campaigns/{campaign_id}",
+ "PATCH /api/campaigns/{campaign_id}",
+ "PUT /api/campaigns/{campaign_id}/lore",
+ "PUT /api/campaigns/{campaign_id}/codex",
+ "PUT /api/campaigns/{campaign_id}/chronicle/{game_id}",
+ "DELETE /api/campaigns/{campaign_id}/chronicle/{game_id}",
+ "PUT /api/campaigns/{campaign_id}/legacy/{game_id}",
+ "DELETE /api/campaigns/{campaign_id}/legacy/{game_id}"
 ]
