@@ -106,5 +106,6 @@
  "DELETE /api/campaigns/{campaign_id}/chronicle/{game_id}",
  "PUT /api/campaigns/{campaign_id}/legacy/{game_id}",
  "DELETE /api/campaigns/{campaign_id}/legacy/{game_id}",
- "GET /api/campaigns/{campaign_id}/export/card"
+ "GET /api/campaigns/{campaign_id}/export/card",
+ "DELETE /api/campaigns/{campaign_id}"
 ]

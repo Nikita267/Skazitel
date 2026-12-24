@@ -1305,7 +1305,8 @@ const ui = {
       if (!r.ok) throw new Error(readableError(r.status, body.detail));
       const got = body.imported ? body.imported.images : 0;
       const lost = body.imported && body.imported.missing ? `, ещё ${body.imported.missing} не нашлось в архиве` : "";
-      this.toast(`Партия «${body.title}» импортирована: картинок ${got}${lost}`, "ok");
+      const home = body.campaign_detached ? "; кампания остаётся дома — партия самостоятельная" : "";   // кампания — другой файл, в архиве её нет
+      this.toast(`Партия «${body.title}» импортирована: картинок ${got}${lost}${home}`, "ok");
       await this.renderGameList();
     } catch (e) { this.toast("Импорт не прошёл: " + e.message, "err"); }
   },

@@ -165,7 +165,7 @@ async def export_archive(game_id: str) -> Response:
 
 @router.post("/api/import/archive")
 async def import_archive(request: Request) -> dict[str, Any]:
-    """Создать партию из загруженного архива: новый id, картинки на диске, без мультиплеера."""
+    """Создать партию из загруженного архива: новый id, картинки на диске, без мультиплеера и кампании."""
     game, images = read_archive(await request.body())
     version = game.get("schema_version")
     if isinstance(version, int) and version > storage.SCHEMA_VERSION:
@@ -185,6 +185,10 @@ async def import_archive(request: Request) -> dict[str, Any]:
     game["id"] = uuid.uuid4().hex[:12]
     game["title"] = game["title"][:60]
     game.setdefault("created_at", datetime.now().isoformat(timespec="seconds"))
+    # кампания остаётся дома: книга мира — другой файл, в архиве её нет. Партия из архива
+    # самостоятельная — со своей копией знаний и кодекса; id чужой машины не должен висеть
+    detached = bool(game.get("campaign_id"))
+    game["campaign_id"] = ""
     written = [f for f in _image_files(game) if f in images]
     if written:
         img_dir = config.saves_dir / game["id"] / "images"
@@ -192,4 +196,4 @@ async def import_archive(request: Request) -> dict[str, Any]:
         for f in written:
             (img_dir / f).write_bytes(images[f])
     storage.save(game)   # партия появляется в списке последней: картинки уже на месте
-    return {**game, "imported": {"images": len(written), "missing": len(lost)}}
+    return {**game, "imported": {"images": len(written), "missing": len(lost)}, "campaign_detached": detached}
