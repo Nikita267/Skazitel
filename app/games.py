@@ -454,7 +454,7 @@ async def _image_prompt(game: dict[str, Any], mode: str) -> str:
         anchor = await anchors.ensure_anchor(game, "hero")
         if anchor:
             tail = ", ".join(x for x in (hero.get("race"), hero.get("class"), setting) if x)
-            return f"character portrait of the recurring hero: {anchor}" + (f". {tail}" if tail else "")
+            return f"character portrait of the recurring hero: {anchors.sentence(anchor)}" + (f". {tail}" if tail else "")
     last_scene = ""
     if mode == "portrait" and hero:
         last_scene = (f"{hero.get('appearance', '')}, {hero.get('race')}, {hero.get('class')}, "

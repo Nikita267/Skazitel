@@ -893,7 +893,7 @@ async def _npc_portrait(game_id: str, npc_name: str) -> None:
         anchor = await anchors.ensure_anchor(game, "npc", npc_name)
         setting = game["setting"].get("name", "")
         if anchor:
-            prompt = f"fantasy portrait of a recurring character: {anchor}" + (f". {setting}" if setting else "")
+            prompt = f"fantasy portrait of a recurring character: {anchors.sentence(anchor)}" + (f". {setting}" if setting else "")
         else:
             prompt = "fantasy portrait of a character, " + await translate_scene(
                 f"character portrait, {npc_name}: {entry.get('content', '')}")

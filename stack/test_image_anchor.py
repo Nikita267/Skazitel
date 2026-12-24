@@ -138,6 +138,10 @@ def t_clean() -> None:
           (anchors.mentioned(SCENE, "Лариса"), anchors.mentioned(SCENE, "лис"), anchors.mentioned("Листва шелестит.", "Лис"),
            anchors.mentioned(SCENE, "Бром"), anchors.mentioned(SCENE, ""), anchors.mentioned("", "Лис"))
           == (True, True, False, False, False, False))
+    check("якорь с точкой на конце (так отвечает живой мастер): в промпте не получается «gloves..» и «gloves.;»",
+          anchors.with_cast("TRANSLATED", [A_HERO + ".", A_NPC + " !"]) == f"TRANSLATED {CAST_HEAD}{A_HERO}; {A_NPC}."
+          and anchors.cast_note([A_HERO + "."], SCENE) == f"{CAST_NOTE}{A_HERO}" + chr(10) * 2 + f"Сцена: {SCENE}",
+          repr((anchors.with_cast("TRANSLATED", [A_HERO + ".", A_NPC + " !"]), anchors.cast_note([A_HERO + "."], SCENE))))
 
 
 async def t_character() -> None:
@@ -169,6 +173,34 @@ async def t_character() -> None:
           msgs[0]["role"] == "system" and "АНГЛИЙСКОМ" in msgs[0]["content"]
           and msgs[1]["role"] == "user" and "Арина" in msgs[1]["content"] and "Рыжая" in msgs[1]["content"]
           and "Упрямая" in msgs[1]["content"] and "Тёмное фэнтези" in msgs[1]["content"], str(msgs))
+
+
+async def t_reasoning_off() -> None:
+    """Живой замер 24.12.2026: думающий мастер на карточке НПС израсходовал все 400 токенов
+    на рассуждения — якоря не было (502). Якорь и переводчик промпта — короткие ответы, где
+    рассуждения только жгут лимит: оба просят у локальной модели ответ без них."""
+    seen: list[dict] = []
+    real_stream = gm.llm.chat_stream
+
+    async def fake_stream(messages, **kw):
+        seen.append(dict(kw))
+        for t in (["<think>думаю</think>", "young woman, auburn braids"] if kw.get("role") == "anchor"
+                  else ["a campfire at night"]):
+            yield t
+
+    gm.llm.chat_stream = fake_stream
+    try:
+        made = await REAL[3]({"kind": "hero", "name": "Арина"})
+        translated = await REAL[1]("Арина у костра.")
+    finally:
+        gm.llm.chat_stream = real_stream
+    check("якорь и переводчик промпта: ответ без рассуждений (reasoning=False), роли подписаны",
+          made == "young woman, auburn braids" and translated == "a campfire at night"
+          and [(k.get("reasoning"), k.get("role")) for k in seen] == [(False, "anchor"), (False, "translator")],
+          str((made, translated, [(k.get("reasoning"), k.get("role")) for k in seen])))
+    check("якорю — запас ANCHOR_TOKENS, переводчику — TRANSLATE_TOKENS",
+          seen[0].get("max_tokens") == anchors.ANCHOR_TOKENS and seen[1].get("max_tokens") == gm.TRANSLATE_TOKENS,
+          str([k.get("max_tokens") for k in seen]))
 
 
 # ---------- сцена и портреты ----------
@@ -214,6 +246,13 @@ async def _scene_and_portraits() -> dict:
         reset()
         r = await ac.post(f"/api/games/{gid}/image", json={"mode": "portrait"})
         out["portrait"] = (r.status_code, r.json().get("prompt"), SEEN["translate"], list(SEEN["anchor"]))
+
+        # якорь с точкой на конце (мастер так и отвечает): портрет без «..»
+        fresh["character"]["anchor"] = A_HERO + "."
+        storage.save(fresh)
+        reset()
+        r = await ac.post(f"/api/games/{gid}/image", json={"mode": "portrait"})
+        out["portrait_dot"] = r.json().get("prompt")
 
         # герой без якоря, мастер молчит — портрет по-старому (через переводчика), ничего не сохранено
         g3 = _game(hero=_hero(anchor_needed=False))
@@ -265,6 +304,9 @@ async def t_scenes() -> None:
           out["portrait"][0:2] == (200, f"character portrait of the recurring hero: {A_HERO}. человек, следопыт, {out['setting']}"),
           str(out["portrait"][0:2]))
     check("портрет героя: мастер не зван, переводчик не зван", out["portrait"][2] == [] and out["portrait"][3] == [], str(out["portrait"][2:]))
+    check("портрет героя: якорь с точкой на конце не даёт «..»",
+          out["portrait_dot"] == f"character portrait of the recurring hero: {A_HERO}. человек, следопыт, {out['setting']}",
+          str(out["portrait_dot"]))
     check("портрет героя: мастер не смог описать — по-старому через переводчика, рисунок есть, пустой якорь не сохранён",
           out["fallback"][0] == 200 and out["fallback"][1] == "TRANSLATED" and out["fallback"][2:] == (1, 1, None),
           str(out["fallback"]))
@@ -382,6 +424,11 @@ async def _npc() -> dict:
     reset()
     await turn_mod._npc_portrait(g3["id"], "Никого")
     out["npc_unknown"] = SEEN["gen"]
+    g4 = _game(npcs=(("Ян", None, {}),))
+    reset()
+    ANSWER[("npc", "Ян")] = A_NPC + "."
+    await turn_mod._npc_portrait(g4["id"], "Ян")
+    out["npc_dot"] = SEEN["gen"]
     return out
 
 
@@ -399,6 +446,8 @@ async def t_npc() -> None:
     check("портрет НПС: мастер не смог — по-старому через переводчика, пустой якорь не сохранён",
           len(out["npc_fail"][0]) == 1 and len(out["npc_fail"][1]) == 1 and out["npc_fail"][2] is None, str(out["npc_fail"]))
     check("портрет НПС: неизвестный — ничего не рисует", out["npc_unknown"] == [], str(out["npc_unknown"]))
+    check("портрет НПС: якорь с точкой на конце не даёт «..»",
+          out["npc_dot"] == [("npc", f"fantasy portrait of a recurring character: {A_NPC}. {setting}")], str(out["npc_dot"]))
 
 
 def run(coro):
@@ -413,6 +462,7 @@ def main() -> int:
     try:
         t_clean()
         run(t_character())
+        run(t_reasoning_off())
         run(t_scenes())
         run(t_editing())
         run(t_npc())
