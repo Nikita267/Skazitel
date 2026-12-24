@@ -234,26 +234,33 @@ async def _engine_busy() -> bool:
     """Занят ли движок генерацией (текст посреди ответа / SD рисует картинку).
 
     Незанятость проверяем перед своей перезагрузкой: reload убивает идущий
-    запрос. Прогресс SD — /sdapi/v1/progress (A1111-совместимый), недописанный
-    текст — pending-вывод /api/extra/generate/check. Недоступность движка —
-    «не занят»: перезагрузка всё равно не дойдёт.
+    запрос. Занят текстом показывает /api/extra/perf: idle = 0, пока модель
+    отвечает, queue — ждущие запросы. /api/extra/generate/check для этого
+    не годится: он отдаёт текст и во время генерации, и после неё — последняя
+    генерация лежит там до следующей (KoboldCpp 1.125.1), и «непустой текст»
+    означал «занят» навсегда после первого же ответа. Прогресс SD —
+    /sdapi/v1/progress (A1111-совместимый). Недоступность движка или старый
+    движок без perf — «не занят»: перезагрузка всё равно не дойдёт (админ-API
+    моложе perf), а по художнику прогресс виден и так.
     """
     if images.queue.pending:
         return True   # в очереди картинок есть работа: перезагрузка отнимет у неё художника
     try:
         async with httpx.AsyncClient(timeout=5.0) as c:
             try:
+                r = await c.get(_engine_root() + "/api/extra/perf")
+                perf = r.json() if r.status_code == 200 else {}
+                if isinstance(perf, dict):
+                    idle, queue = perf.get("idle"), perf.get("queue")
+                    if idle == 0 or (isinstance(queue, (int, float)) and queue > 0):
+                        return True
+            except (httpx.HTTPError, ValueError):
+                pass
+            try:
                 r = await c.get(_engine_root() + "/sdapi/v1/progress")
                 prog = (r.json() or {}).get("progress")
                 if isinstance(prog, (int, float)) and prog > 0.01:
                     return True
-            except (httpx.HTTPError, ValueError):
-                pass
-            try:
-                r = await c.get(_engine_root() + "/api/extra/generate/check")
-                for res in (r.json() or {}).get("results") or []:
-                    if (res or {}).get("text"):
-                        return True
             except (httpx.HTTPError, ValueError):
                 pass
     except Exception:
