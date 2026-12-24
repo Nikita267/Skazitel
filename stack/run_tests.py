@@ -3,6 +3,12 @@
 
 Самопроверка мета-теста (test_static_selfcheck) портит и восстанавливает
 файлы статики — поэтому он всегда идёт последним.
+
+Настоящий config.json сторожится: в git его нет и резервной копии тоже, а набор,
+дошедший до save_config без перехвата, перезаписывает его значениями стенда
+(временный saves_dir, фейковый адрес внешней ветки). Сторож снимает файл до
+прогона и сверяет после каждого набора: виновник назван по имени, файл возвращён,
+прогон красный.
 """
 from __future__ import annotations
 
@@ -13,6 +19,30 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+CONFIG = ROOT / "config.json"
+
+
+def _config_state() -> bytes | None:
+    try:
+        return CONFIG.read_bytes()
+    except OSError:
+        return None
+
+
+def _config_guard(before: bytes | None) -> str:
+    """Вернуть config.json к состоянию до прогона; непустая строка — что случилось."""
+    now = _config_state()
+    if now == before:
+        return ""
+    what = "создал" if before is None else ("стер" if now is None else "перезаписал")
+    try:
+        if before is None:
+            CONFIG.unlink(missing_ok=True)
+        else:
+            CONFIG.write_bytes(before)
+    except OSError as exc:
+        return f"тест {what} настоящий config.json и вернуть его не вышло ({exc})"
+    return f"тест {what} настоящий config.json — файл возвращён к состоянию до прогона"
 
 COMMANDS = [
     ("целостность UI", ["node", "stack/test_static.js"]),
@@ -38,6 +68,7 @@ COMMANDS = [
     ("пометки сообщений", ["node", "stack/test_message_marks.js"]),
     ("снимок маршрутов (рефакторинг main.py)", [sys.executable, "stack/test_routes.py"]),
     ("фейковый движок для e2e", [sys.executable, "stack/test_e2e_server.py"]),
+    ("сторож config.json", [sys.executable, "stack/test_config_guard.py"]),
     ("самопроверка тестов (портит и чинит статику)", ["node", "stack/test_static_selfcheck.js"]),
 ]
 
@@ -50,6 +81,7 @@ def main() -> int:
     # фоновая сверка моделей движка в тестах не нужна: чужие наборы поднимают
     # app через with TestClient (lifespan!), не изолируя pick и адрес движка
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "SKAZITEL_RECONCILE": "0"}
+    config_before = _config_state()   # чей файл ни был бы config.json — после прогона он таким и останется
     results = []
     print("Сказитель — прогон всех тестов\n" + "=" * 46)
     for name, cmd in COMMANDS:
@@ -62,6 +94,10 @@ def main() -> int:
             ok, out = False, f"не найден исполняемый файл: {cmd[0]}"
         except subprocess.TimeoutExpired:
             ok, out = False, "превышено время (300 с)"
+        touched = _config_guard(config_before)
+        if touched:
+            ok = False   # набор прошёл, но пописал пользовательский файл — это провал набора
+            print(f"  СТОРОЖ КОНФИГА: «{name}» {touched}; в наборе не перехвачен save_config")
         dt = time.time() - t0
         results.append((name, ok, dt))
         print(f"  {'ok  ' if ok else 'FAIL'}  {name}  ·  {dt:.1f} с")
