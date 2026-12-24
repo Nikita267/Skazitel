@@ -664,6 +664,7 @@ h3 .qbtn { margin-left: 6px; }
   padding: 5px 14px; font-size: 12.3px; color: var(--muted); font-style: italic;
   border-top: 1px dashed var(--border);
 }
+.mpwait.turn { color: var(--gold); font-style: normal; font-weight: 500; }
 .msg.user.pending .body { opacity: .75; border-style: dashed; }
 
 /* ---------- готовые миры (шаблоны) ---------- */
@@ -893,6 +894,7 @@ h3 .qbtn { margin-left: 6px; }
 .ai-badge { display: inline-flex; align-items: center; gap: 3px; font-size: 10px;
   color: var(--blue); border: 1px solid var(--border); border-radius: 999px;
   padding: 1px 6px; vertical-align: middle; }
+.ai-badge.watch { color: var(--muted); }
 
 /* =====================================================================
    «Гравюра и киноварь»: сигнатурный слой
