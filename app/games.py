@@ -341,6 +341,8 @@ async def image(game_id: str, req: ImageReq) -> dict[str, Any]:
         raise HTTPException(400, "некорректный id задания")
     prompt_en = (await translate_scene(req.prompt)) if req.mode == "custom" \
         else await _image_prompt(game, req.mode)
+    # ход, для которого рисуем, берём на момент запроса: за время рисунка может прийти новый
+    turn = _scene_turn(game) if req.mode == "scene" else ""
     # портрет героя — с оглядкой на опорный, если он назначен (сцены опору не используют)
     ref_png, ref_skip = _ref_png(game) if req.mode == "portrait" else (None, "")
     try:
@@ -360,6 +362,8 @@ async def image(game_id: str, req: ImageReq) -> dict[str, Any]:
         return {**meta, "deleted": True}
     # «по опоре не вышло, нарисован обычный» — игроку уведомлением, в сейв не пишем
     note = " ".join(n for n in (ref_skip, meta.pop("note", "")) if n)
+    if turn:
+        meta["turn"] = turn   # сцена знает свой ход: по этой метке новелла берёт фон для каждого хода
     fresh.setdefault("images", []).append(meta)
     storage.save(fresh)
     out = {**meta, "achievements": _achv_public(await _check_achievements())}
@@ -371,6 +375,20 @@ async def image(game_id: str, req: ImageReq) -> dict[str, Any]:
         if notice:
             out["notice"] = ((out["notice"] + " ") if out.get("notice") else "") + notice
     return out
+
+
+def _scene_turn(game: dict[str, Any]) -> str:
+    """Ход, к которому привязывается сцена: время последней реплики мастера на момент запроса.
+
+    Реплик ещё нет — пусто, сцена остаётся без метки (такая картинка, как и нарисованные
+    до привязки, фоном служит любому ходу). Метка — время, а не номер: ходы перечитываются
+    и перегенерируются, а время реплики при этом устойчиво; реплики одной секунды (раунд
+    мультиплеера) на клиенте принадлежат последней из них.
+    """
+    for msg in reversed(game.get("messages", [])):
+        if msg.get("role") == "assistant" and msg.get("ts"):
+            return str(msg["ts"])
+    return ""
 
 
 def _ref_png(game: dict[str, Any]) -> tuple[bytes | None, str]:
