@@ -18,6 +18,7 @@ COMMANDS = [
     ("целостность UI", ["node", "stack/test_static.js"]),
     ("разметка мастера", ["node", "stack/test_rich.js"]),
     ("ключевые слова лора", [sys.executable, "stack/test_lore.py"]),
+    ("подбор знаний мира и кодекса", [sys.executable, "stack/test_lore_match.py"]),
     ("цепочка провайдеров", [sys.executable, "stack/test_providers.py"]),
     ("цепочка художника", [sys.executable, "stack/test_images_chain.py"]),
     ("очередь картинок", [sys.executable, "stack/test_image_queue.py"]),

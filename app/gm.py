@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from typing import Any
 
@@ -249,24 +250,89 @@ async def summarize_chunk(prev_chronicle: str, chunk: str, memory_hint: str = ""
         return ""
 
 
+# Окончания, которыми ключевое слово и слово текста могут отличаться от общей
+# основы (род, число, падеж; «ё» заранее приведено к «е»). Так «лариса» находится
+# в «Ларисой», а «кот» не выводится из «который»: остаток «орый» окончанием не бывает.
+# Ключ хранится в словарной форме, поэтому его остаток тоже окончание — иначе
+# «марк» срастался бы с «марго» (остаток «к»).
+# Общая основа может поглотить и начало окончания («гильдия» → «гильдиях»: остаток
+# всего «х»), поэтому окончанием считается и любой суффикс окончания.
+_INFLECTIONS = (
+    "а", "я", "о", "е", "ы", "и", "у", "ю", "ь", "й", "ия",
+    "ая", "яя", "ое", "ее", "ые", "ие", "ый", "ий", "ой", "ей", "ею", "юю", "ую",
+    "ем", "ом", "ам", "ям", "ах", "ях", "ми", "ов", "ев", "го", "му", "ым", "им", "ех",
+    "ого", "его", "ому", "ему", "ами", "ями", "ыми", "ими",
+)
+_ENDINGS = frozenset(tail for ending in _INFLECTIONS for tail in (ending[i:] for i in range(len(ending) + 1)))
+_WORD = re.compile(r"\w+")
+
+
+def _norm_word(word: str) -> str:
+    return word.lower().replace("ё", "е")
+
+
+def text_words(text: str) -> list[str]:
+    """Слова текста: нижний регистр, «е» вместо «ё» — так сравниваются формы."""
+    return [_norm_word(w) for w in _WORD.findall(text)]
+
+
+def word_hits(key: str, word: str) -> bool:
+    """Ключ и слово текста — формы одного слова.
+
+    Либо равны, либо основа общая не короче трёх букв, а остатки — окончания.
+    """
+    key, word = _norm_word(key), _norm_word(word)
+    if key == word:
+        return True
+    stem = 0
+    for a, b in zip(key, word):
+        if a != b:
+            break
+        stem += 1
+    return stem >= 3 and key[stem:] in _ENDINGS and word[stem:] in _ENDINGS
+
+
+class WordIndex:
+    """Слова текста, разложенные по первой букве: ключ проверяет только похожие."""
+
+    def __init__(self, text: str) -> None:
+        self.words = text_words(text)
+        self._starts: dict[str, list[int]] = {}
+        for i, w in enumerate(self.words):
+            self._starts.setdefault(w[0], []).append(i)
+
+    def has(self, phrase: str) -> bool:
+        """Фраза есть в тексте: её слова идут подряд, каждое — форма того же слова."""
+        tokens = text_words(phrase)
+        if not tokens:
+            return False
+        n = len(tokens)
+        for i in self._starts.get(tokens[0][0], ()):
+            if i + n > len(self.words):
+                break   # фраза не помещается до конца текста, а позиции дальше только растут
+            if all(word_hits(k, w) for k, w in zip(tokens, self.words[i:i + n])):
+                return True
+        return False
+
+
 def match_lore(lore: list[dict], recent_text: str, limit: int = 8) -> list[dict]:
     """Отобрать записи знаний мира для промпта мастера.
 
     Пришпиленные (pinned) записи попадают в контекст всегда — независимо от
     ключевых слов; лимит limit действует только на подобранные по ключам.
+    Ключ найден, когда его слова стоят в тексте подряд как формы тех же слов
+    (по границам слова, с окончаниями — `WordIndex`).
     """
-    low = recent_text.lower()
     entries = [e for e in lore or [] if e.get("enabled", True)]
     out = [e for e in entries if e.get("pinned")]
+    index = WordIndex(recent_text)
     matched = 0
     for e in entries:
         if matched >= limit or e.get("pinned"):
             continue
-        for kw in e.get("keywords", []):
-            if kw and kw.lower() in low:
-                out.append(e)
-                matched += 1
-                break
+        if any(index.has(kw) for kw in e.get("keywords", []) if kw):
+            out.append(e)
+            matched += 1
     return out
 
 
