@@ -24,6 +24,8 @@ sys.path.insert(0, str(ROOT))
 
 from app import config, storage  # noqa: E402
 import app.main as m  # noqa: E402 — приложение целиком: роутер кампании подключается к app
+import app.mp as mp_mod  # noqa: E402 — раунд мультиплеера держит свои ссылки на имена из gm
+import app.turn as t  # noqa: E402 — конвейер хода: сюда подставляются фейки
 from app.llm import LLMError  # noqa: E402
 from app.templates import TEMPLATES  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -42,23 +44,49 @@ def check(name: str, cond, extra: str = "") -> None:
 # изоляция до первого обращения к сейвами: набор пишет партии и кампании во временный каталог
 TMP = Path(tempfile.mkdtemp(prefix="sf_campaign_"))
 config.config.saves_dir = TMP
+config.config.auto_npc_portraits = False
 
+EMPTY = {"hp_change": 0, "gold_change": 0, "xp_award": 0, "inventory_add": [], "inventory_remove": [],
+         "quest_updates": [], "npc_updates": [], "scene_en": "", "locations": [], "items": []}
 LEAK = {"n": 0}   # настоящие вызовы модели (мимо фейков) — в наборе их быть не должно
+SEEN = []         # системные промпты, дошедшие до фейкового рассказчика
 
 
 @contextmanager
 def patched():
-    """Настоящая модель в наборе — провал: любой вызов за пределами фейков считает утечка."""
+    """Подменить вызовы модели в обоих доменах конвейера. Рассказчику — короткий рассказ,
+    системный промпт запоминается (SEEN); всё, что мимо фейков, — утечка и провал."""
+    async def stream(history, **kw):
+        SEEN.append(history[0]["content"])
+        for tok in ("Маяк ", "горит."):
+            yield tok
+
+    async def no_check(history, action):
+        return {"needs_check": False}
+
+    async def extract(narrative):
+        return dict(EMPTY)
+
+    async def companion(recent, companion_dict):
+        return ""
+
+    async def choices(*a, **kw):
+        return []
+
     async def leak(*a, **kw):
         LEAK["n"] += 1
         raise LLMError("настоящий вызов модели в тесте")
 
-    saved = (m.llm.chat_stream, m.llm.chat_json)
-    m.llm.chat_stream, m.llm.chat_json = leak, leak
+    saved = (m.llm.chat_stream, m.llm.chat_json, t.decide_check, t.extract_state,
+             t.companion_action, t.generate_choices, mp_mod.decide_check, mp_mod.extract_state)
+    m.llm.chat_stream, m.llm.chat_json, t.decide_check, t.extract_state = stream, leak, no_check, extract
+    t.companion_action, t.generate_choices = companion, choices
+    mp_mod.decide_check, mp_mod.extract_state = no_check, extract
     try:
         yield
     finally:
-        m.llm.chat_stream, m.llm.chat_json = saved
+        (m.llm.chat_stream, m.llm.chat_json, t.decide_check, t.extract_state,
+         t.companion_action, t.generate_choices, mp_mod.decide_check, mp_mod.extract_state) = saved
 
 CID = "abcdef012345"
 OLD = {  # партия, записанная до кампании: без campaign_id
@@ -449,6 +477,166 @@ def t6_wizard_flag(tc: TestClient) -> None:
     check("мастер: неизвестный шаблон — 400, кампания не создана",
           tc.post("/api/games", json={"template_id": "zzz", "campaign": True}).status_code == 400
           and len(storage.list_campaigns()) == 3)
+
+
+# ---------- пункт 3: мир в промпте — летопись мира и наследие прошлых героев ----------
+PAST = "aaaaaaaaaaaa"   # id прошлой партии кампании
+
+
+def _entry(gid: str, text: str, title: str = "Прошлая") -> dict:
+    return {"game_id": gid, "title": title, "ts": "2026-12-20T12:00:00", "text": text}
+
+
+def _legacy(gid: str, name: str, **extra) -> dict:
+    return {"game_id": gid, "name": name, "race": "эльф", "class": "лучник", "level": 3,
+            "fate": "ушёл за море", "companions": [], "ts": "2026-12-20T12:00:00", **extra}
+
+
+def _world(title: str = "Круг земли", chronicle: list | None = None, legacy: list | None = None) -> dict:
+    c = storage.new_campaign(title, {"name": title, "description": "Мир круга."}, "classic")
+    c["chronicle"] = copy.deepcopy(chronicle or [])
+    c["legacy"] = copy.deepcopy(legacy or [])
+    c["games"] = [{"id": PAST, "title": "Старая", "added_at": "2026-12-20T12:00:00"}]
+    storage.save_campaign(c)
+    return c
+
+
+def _join_world(g: dict, c: dict) -> dict:
+    cur = storage.load(g["id"])
+    cur["campaign_id"] = c["id"]
+    storage.save(cur)
+    return cur
+
+
+def _system(g: dict, action: str = "") -> str:
+    return m._history(storage.load(g["id"]), action)[0]["content"]
+
+
+def _block(text: str, start: str) -> str:
+    """Блок промпта от заголовка до следующего блока (пустая строка) или конца; нет заголовка — пусто."""
+    a = text.find(start)
+    return text[a:].split("\n\n", 1)[0] if a >= 0 else ""
+
+
+def t7_world_in_prompt(tc: TestClient) -> None:
+    _clean()
+    solo = _party("Одиночная")
+    sys0 = _system(solo)
+    check("промпт: самостоятельная партия — без летописи мира и наследия",
+          "ЛЕТОПИСЬ МИРА" not in sys0 and "НАСЛЕДИЕ ПРОШЛЫХ ГЕРОЕВ" not in sys0 and "СЕТТИНГ" in sys0, sys0[:160])
+    orphan = _party("Пропавшая")
+    cur = storage.load(orphan["id"])
+    cur["campaign_id"] = "000000000000"
+    storage.save(cur)
+    sys1 = _system(orphan)
+    check("промпт: кампания пропала (удалена, архив) — блока нет, промпт как у самостоятельной",
+          "ЛЕТОПИСЬ МИРА" not in sys1 and "НАСЛЕДИЕ" not in sys1 and "СЕТТИНГ" in sys1, sys1[:160])
+
+    mine = _party("Третий рассказ")
+    c = _world(chronicle=[_entry(PAST, "Маяк погас, гавань закрылась.", title="Вторая"),
+                          _entry(mine["id"], "Итог этой же партии — в промпт не попадает.", title="Своя")],
+               legacy=[_legacy(PAST, "Гер"), _legacy(mine["id"], "СамГерой")])
+    cur = _join_world(mine, c)
+    cur["chronicle"] = "Своя летопись партии."
+    cur["lore"] = [dict(LORE)]
+    storage.save(cur)
+    sysn = _system(mine, "иду к Ларисе")   # действие задевает запись знаний — блок «ЗНАНИЯ МИРА» на месте
+    marks = ("ЛЕТОПИСЬ (сжатая память", "ЛЕТОПИСЬ МИРА", "НАСЛЕДИЕ ПРОШЛЫХ ГЕРОЕВ", "ЗНАНИЯ МИРА")
+    pos = [sysn.find(x) for x in marks]
+    check("промпт: летопись мира и наследие — после летописи партии и до знаний мира",
+          all(p >= 0 for p in pos) and pos == sorted(pos), f"{dict(zip(marks, pos))}")
+    block = _block(sysn, "ЛЕТОПИСЬ МИРА")
+    check("промпт: итог прошлой партии назван по её заголовку; итог самой партии — не в блоке",
+          "Вторая" in block and "Маяк погас, гавань закрылась." in block and "Итог этой же партии" not in sysn, block)
+    heirs = _block(sysn, "НАСЛЕДИЕ ПРОШЛЫХ ГЕРОЕВ")
+    check("промпт: наследие — по строке на героя прошлых партий (имя, раса, класс, уровень, судьба); своё — не попадает",
+          "- Гер (эльф, лучник, 3 ур.) — ушёл за море" in heirs and "СамГерой" not in sysn, heirs)
+    check("промпт: блоки мира требуют относиться к ним как к фактам, а не пересказывать",
+          "установленные факты" in block and "не пересказывай" in block, block)
+
+    fresh = storage.load_campaign(c["id"])
+    fresh["chronicle"].append(_entry("bbbbbbbbbbbb", "Гавань снова открыта.", title="Третья"))
+    storage.save_campaign(fresh)
+    sysn2 = _system(mine)
+    check("промпт: новая запись летописи мира видна уже следующим ходом — кампания читается с диска",
+          "Гавань снова открыта." in _block(sysn2, "ЛЕТОПИСЬ МИРА") and "Третья" in _block(sysn2, "ЛЕТОПИСЬ МИРА"),
+          _block(sysn2, "ЛЕТОПИСЬ МИРА"))
+
+    big = storage.load_campaign(c["id"])
+    big["chronicle"] = [_entry(f"{i:012x}", f"Итог {i}: " + "д" * 800, title=f"Партия {i}") for i in range(8)]
+    storage.save_campaign(big)
+    block3 = _block(_system(mine), "ЛЕТОПИСЬ МИРА")
+    check("промпт: летопись мира — в бюджете, свежие итоги важнее старых",
+          "Итог 7" in block3 and "Итог 6" in block3 and "Итог 5" not in block3 and "Итог 0" not in block3
+          and len(block3) <= 2700, f"{len(block3)} знаков, итогов: {block3.count('Итог')}")
+
+    many = storage.load_campaign(c["id"])
+    many["chronicle"] = []
+    many["legacy"] = [_legacy(f"{i:012x}", f"Герой {i}") for i in range(15)]
+    storage.save_campaign(many)
+    sysn4 = _system(mine)
+    heirs4 = _block(sysn4, "НАСЛЕДИЕ ПРОШЛЫХ ГЕРОЕВ")
+    check("промпт: без летописи мира блока о ней нет; наследие — до 12 героев, последние важнее первых",
+          "ЛЕТОПИСЬ МИРА" not in sysn4 and heirs4.count("Герой ") == 12
+          and "Герой 14" in heirs4 and "Герой 3" in heirs4 and "Герой 2" not in heirs4, heirs4)
+
+    bare = storage.load_campaign(c["id"])
+    bare["legacy"] = [{"game_id": PAST, "name": "Лиш", "race": "", "class": "", "level": 1, "fate": "",
+                       "companions": [], "ts": "2026-12-20T12:00:00"}]
+    storage.save_campaign(bare)
+    heirs5 = _block(_system(mine), "НАСЛЕДИЕ ПРОШЛЫХ ГЕРОЕВ")
+    check("промпт: у наследия без расы, класса и судьбы — строка из того, что есть",
+          "- Лиш (1 ур.)" in heirs5 and "()" not in heirs5 and "—\n" not in heirs5, heirs5)
+    empty = storage.load_campaign(c["id"])
+    empty["legacy"] = []
+    storage.save_campaign(empty)
+    sysn6 = _system(mine)
+    check("промпт: пустая кампания (только канон) — ни одного блока мира",
+          "ЛЕТОПИСЬ МИРА" not in sysn6 and "НАСЛЕДИЕ ПРОШЛЫХ ГЕРОЕВ" not in sysn6 and "СЕТТИНГ" in sysn6, "")
+
+    full = _world(chronicle=[_entry(PAST, "Маяк погас."), "мусор", {"title": "Без текста"}],
+                  legacy=[_legacy(PAST, "Гер", companions=["Яса", "Ким"]), {"name": "Без id"}])
+    cur = _join_world(mine, full)
+    used_with = m._ctx_usage(cur)["used"]
+    cur["campaign_id"] = ""
+    used_without = m._ctx_usage(cur)["used"]
+    sysn7 = _system(_join_world(mine, full))
+    check("промпт: испорченные записи мира пропущены, спутники героя — в строке наследия",
+          "Маяк погас." in _block(sysn7, "ЛЕТОПИСЬ МИРА")
+          and "- Гер (эльф, лучник, 3 ур.) — ушёл за море · спутники: Яса, Ким" in _block(sysn7, "НАСЛЕДИЕ ПРОШЛЫХ ГЕРОЕВ")
+          and "Без id" not in sysn7, sysn7[sysn7.find("ЛЕТОПИСЬ МИРА"):][:500] if "ЛЕТОПИСЬ МИРА" in sysn7 else sysn7[-300:])
+    check("контекст: мир кампании считается в заполнении контекста",
+          used_with - used_without >= 20, f"{used_with} - {used_without}")
+
+
+def t8_world_reaches_model(tc: TestClient) -> None:
+    """Сквозной прогон: блок мира доходит до вызова рассказчика — в одиночном ходе и в раунде."""
+    _clean()
+    SEEN.clear()
+    c = _world(chronicle=[_entry(PAST, "Маяк погас, гавань закрылась.")], legacy=[_legacy(PAST, "Гер")])
+    solo = _party("Одиночный рассказ")
+    solo = _join_world(solo, c)
+    r = tc.post(f"/api/games/{solo['id']}/turn", json={"action": "иду к маяку"})
+    check("ход: один вызов рассказчика, и в его промпте — летопись мира и наследие",
+          r.status_code == 200 and len(SEEN) == 1 and "Маяк погас, гавань закрылась." in SEEN[0]
+          and "Гер (эльф" in SEEN[0], f"{r.status_code}, вызовов {len(SEEN)} {r.text[:200]}")
+    check("ход: рассказ записан в партию", any(x["role"] == "assistant" for x in storage.load(solo["id"])["messages"]))
+
+    _clean()
+    SEEN.clear()
+    c = _world(chronicle=[_entry(PAST, "Гавань открыта.")])
+    g = storage.new_game("Раунд", "dark_fantasy", "", "classic", "normal")
+    g["character"] = _hero("Вед")
+    g["campaign_id"] = c["id"]
+    g["messages"] = [{"role": "assistant", "content": "Пролог: таверна.", "ts": 1}]
+    storage.save(g)
+    token = tc.post(f"/api/games/{g['id']}/mp/enable").json()["player"]["secret"]
+    player = tc.post(f"/api/mp/join/{storage.load(g['id'])['mp']['invite_token']}", json={"name": "Лена"}).json()["player"]
+    tc.post(f"/api/games/{g['id']}/mp/character", json={"secret": player["secret"], "character": _hero("Яса")})
+    tc.post(f"/api/games/{g['id']}/mp/action", json={"secret": token, "action": "открываю дверь"})
+    r = tc.post(f"/api/games/{g['id']}/mp/action", json={"secret": player["secret"], "action": "следую за ведущим"})
+    check("раунд мультиплеера: тот же промпт с миром кампании — у рассказчика",
+          r.status_code == 200 and len(SEEN) == 1 and "Гавань открыта." in SEEN[0], f"{r.status_code}, вызовов {len(SEEN)} {r.text[:200]}")
     check("кампания: настоящая модель не звана ни разу", LEAK["n"] == 0, str(LEAK))
 
 
@@ -466,6 +654,8 @@ def main() -> int:
             t4_start_from_game(tc)
             t5_new_party(tc)
             t6_wizard_flag(tc)
+            t7_world_in_prompt(tc)
+            t8_world_reaches_model(tc)
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
     print(f"\nКампания: {PASS} ok, {FAIL} FAIL")
