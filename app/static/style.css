@@ -363,6 +363,8 @@ body[data-theme="night"] select {
 .msg.user .who { color: var(--blue); }
 .msg.ai .who { color: var(--gold); }
 .medit { font-size: 11px; font-style: italic; letter-spacing: 0; text-transform: none; color: var(--muted); }
+/* кто ответил: бейдж внешней модели в шапке ответа — тот же вид, что «API» у картинок */
+.pmark { font-size: 10px; line-height: 1; font-style: normal; letter-spacing: 0; text-transform: uppercase; margin-left: 6px; padding: 2px 5px; border-radius: 8px; background: var(--bg3); border: 1px solid var(--gold-dim); color: var(--gold); }
 .msgtools { display: flex; gap: 2px; margin-left: auto; opacity: 0; transition: opacity .15s; }
 .msg:hover .msgtools, .msg:focus-within .msgtools { opacity: 1; }
 .msgtools button {

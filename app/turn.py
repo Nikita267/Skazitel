@@ -283,6 +283,56 @@ def _cut_separator(text: str) -> str:
     return "\n\n" if not text or text[-1] in ".!?…»\"" else " "
 
 
+# ---------- кто ответил: пометка ветки на ответе мастера ----------
+def _provider_variants(msg: dict[str, Any]) -> list[str]:
+    """Кто написал каждый вариант ответа ("" — неизвестно), по порядку swipes.
+
+    Пометка живёт на варианте: provider — текущего (его читают клиент и
+    «Продолжить»), provider_swipes — всех; ответ без вариантов — один вариант.
+    """
+    swipes = msg.get("swipes") or [msg.get("content", "")]
+    marks = list(msg.get("provider_swipes") or [])
+    marks += [""] * (len(swipes) - len(marks))
+    cur = msg.get("swipe_id")
+    cur = (len(swipes) - 1 if swipes else 0) if cur is None else int(cur)
+    if 0 <= cur < len(swipes):
+        marks[cur] = msg.get("provider") or ""   # текущий вариант помечен полем provider
+    return marks[:len(swipes)]
+
+
+def _set_provider(msg: dict[str, Any], provider: str | None,
+                  inherited: list[str] | None = None) -> None:
+    """Пометить ТЕКУЩИЙ вариант ответа тем, кто его написал (local | external).
+
+    provider None — пометки нет: неизвестно кто написал или текст дописала
+    другая ветка. Перегенерация уносит прежние варианты в новое сообщение —
+    inherited задаёт их пометки по порядку (без нового, последнего варианта).
+    """
+    swipes = msg.get("swipes") or []
+    cur = msg.get("swipe_id")
+    cur = (len(swipes) - 1 if swipes else 0) if cur is None else int(cur)
+    marks = list(inherited) if inherited is not None else _provider_variants(msg)
+    marks += [""] * (len(swipes) - len(marks))
+    marks = marks[:len(swipes)]
+    if 0 <= cur < len(marks):
+        marks[cur] = provider if provider in ("local", "external") else ""
+    if provider in ("local", "external"):
+        msg["provider"] = provider
+    else:
+        msg.pop("provider", None)
+    if marks and any(marks):
+        msg["provider_swipes"] = marks
+    else:
+        msg.pop("provider_swipes", None)
+
+
+def _continue_provider(msg: dict[str, Any], provider: str | None) -> None:
+    """«Продолжить»: дописанное той же веткой пометку не меняет. Другая ветка —
+    пометка снимается: текст получился смешанным, честной пометки у него нет."""
+    if msg.get("provider") and msg.get("provider") != provider:
+        _set_provider(msg, None)
+
+
 @router.post("/api/games/{game_id}/turn")
 async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> StreamingResponse:
     game = storage.load(game_id)
@@ -304,6 +354,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
         old_swipes: list[str] | None = None
         new_msg: dict[str, Any] | None = None   # ответ мастера этого хода
         saved = False                           # ход уже в сейве целиком
+        report: dict[str, Any] = {}             # кто ответил (заполняет chat_stream)
 
         def merge_fresh() -> None:
             """Влить прямые правки игрока, сделанные во время генерации (квесты/
@@ -357,6 +408,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                 merge_fresh()   # правки, сделанные во время сбойного ответа, — как в успешном ходе
                 if new_msg is None:
                     new_msg = {"role": "assistant", "content": text, "ts": _now()}
+                    _set_provider(new_msg, report.get("provider"))   # видно, кто начал ответ
                     game["messages"].append(new_msg)
                 else:
                     # ответ дописан целиком, сбой случился уже в итогах хода:
@@ -385,6 +437,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                 _rollback_state(game, old)
                 old_swipes = old.get("swipes") or [old["content"]]
                 old_cuts = _cut_variants(old)
+                old_marks = _provider_variants(old)   # кто написал прежние варианты
                 # срез влива считаем ПОСЛЕ выталкивания: иначе свежий сейв вернёт
                 # заменённый ответ в историю, и дубликаты накопятся (по одному на свайп)
                 nonlocal base_len
@@ -445,7 +498,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             async for chunk in llm.chat_stream(
                     history, max_tokens=budget,
                     temperature=sampler.get("temperature"),
-                    top_p=sampler.get("top_p")):
+                    top_p=sampler.get("top_p"), report=report):
                 parts.append(chunk)
                 yield _sse("token", {"text": chunk})
 
@@ -460,8 +513,10 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                            "swipes": swipes, "swipe_id": len(swipes) - 1}
                 if old_cuts:
                     new_msg["interrupted_swipes"] = old_cuts   # обрывок остался вариантом
+                _set_provider(new_msg, report.get("provider"), inherited=old_marks)
             else:
                 new_msg = {"role": "assistant", "content": narrative, "ts": _now()}
+                _set_provider(new_msg, report.get("provider"))
             game["messages"].append(new_msg)
             # снапшот состояния ДО применения — для отката свайпами/перегенерацией
             new_msg["state_before"] = _state_snapshot(game)
@@ -892,6 +947,7 @@ async def swipe(game_id: str, n: int) -> dict[str, Any]:
         raise HTTPException(400, "нет вариантов — сначала перегенерируйте ответ")
     if not (0 <= n < len(swipes)):
         raise HTTPException(404, f"вариант {n} из {len(swipes)} не существует")
+    marks = _provider_variants(last)   # кто написал каждый вариант — до переключения
     last["content"] = swipes[n]
     last["swipe_id"] = n
     # обрывок — один из вариантов: вместе с ним возвращается и пометка
@@ -899,6 +955,7 @@ async def swipe(game_id: str, n: int) -> dict[str, Any]:
         last["interrupted"] = True
     else:
         last.pop("interrupted", None)
+    _set_provider(last, marks[n])      # и пометка того, кто написал этот вариант
     storage.save(game)
     return {"swipe_id": n, "total": len(swipes), "content": last["content"]}
 
@@ -918,6 +975,7 @@ async def continue_turn(game_id: str) -> StreamingResponse:
     async def stream() -> AsyncIterator[str]:
         parts: list[str] = []      # дописанное: при сбое оно остаётся в сейве
         kept = False               # дописанное уже записано в сейв
+        creport: dict[str, Any] = {}   # ветка, которая дописывала (заполняет chat_stream)
 
         def merge_fresh() -> None:
             """Влить правки игрока, сделанные за время стрима: продолжение
@@ -966,6 +1024,7 @@ async def continue_turn(game_id: str) -> StreamingResponse:
                 # оборванным сообщением.
                 cut = {"role": "assistant", "content": text, "ts": _now()}
                 _set_interrupted(cut, True)
+                _set_provider(cut, creport.get("provider"))
                 game["messages"].append(cut)
                 cut["state_before"] = _state_snapshot(game)
             storage.save(game)
@@ -978,7 +1037,7 @@ async def continue_turn(game_id: str) -> StreamingResponse:
                 await maybe_summarize(game)
                 history = _history(game)  # заканчивается сообщением мастера
                 budget = max(200, LENGTH_TOKENS.get(game.get("length", "normal"), 650) // 2)
-                async for chunk in llm.chat_stream(history, max_tokens=budget):
+                async for chunk in llm.chat_stream(history, max_tokens=budget, report=creport):
                     parts.append(chunk)
                     yield _sse("token", {"text": chunk})
             except (asyncio.CancelledError, GeneratorExit):
@@ -1012,6 +1071,7 @@ async def continue_turn(game_id: str) -> StreamingResponse:
                 last = game["messages"][-1]
                 last["content"] = last["content"].rstrip() + _cut_separator(last["content"]) + text
                 _set_interrupted(last, False)
+                _continue_provider(last, creport.get("provider"))   # другая ветка дописывала — снимет
                 # ничего из этого текста ещё не применено: снимок — состояние до его эффектов
                 last["state_before"] = _state_snapshot(game)
                 died, leveled_to = _apply_state_changes(game, state)
@@ -1038,6 +1098,7 @@ async def continue_turn(game_id: str) -> StreamingResponse:
             merge_fresh()
             last = game["messages"][-1]
             last["content"] = (last["content"].rstrip() + "\n\n" + text)
+            _continue_provider(last, creport.get("provider"))
             char = game["character"]
             if game.get("mode", "classic") != "novel":
                 char["hp"] = max(0, min(char["max_hp"], char["hp"] + _int(state.get("hp_change", 0))))

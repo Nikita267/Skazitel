@@ -1628,7 +1628,7 @@ const ui = {
         <button type="button" title="Удалить" aria-label="Удалить" data-onclick="delMsg" data-arg="${idx}">${ic("trash", 14)}</button>
         <button type="button" title="Откатить историю сюда — всё после будет удалено" aria-label="Откатить историю" data-onclick="rewindTo" data-arg="${idx}">${ic("rewind", 14)}</button>
       </div>`;
-    el.innerHTML = `<div class="who"><span>${this.esc(who)}</span>${this._editedMark(m)}${tools}</div><div class="body"></div>`;
+    el.innerHTML = `<div class="who"><span>${this.esc(who)}</span>${this._editedMark(m)}${this._providerMark(m)}${tools}</div><div class="body"></div>`;
     const body = $(".body", el);
     if (!isIntro && m.role === "assistant") {
       this.renderRich(body, m.content);
@@ -1657,6 +1657,14 @@ const ui = {
   // но в интерфейсе оно не показывалось
   _editedMark(m) {
     return m && m.edited ? `<span class="medit" title="Сообщение изменено вручную">изменено</span>` : "";
+  },
+
+  // Пометка «кто ответил»: как у картинок в галерее — бейдж только у внешней
+  // модели (локальные не помечаются, иначе бейдж висел бы на каждом ответе).
+  // Поле provider пишет ход; его нет — локальная модель или старый сейв.
+  _providerMark(m) {
+    return m && m.role === "assistant" && m.provider === "external"
+      ? `<span class="pmark" title="Ответил внешний API">API</span>` : "";
   },
 
   // Пометка у оборванного ответа. canContinue — только у последнего ответа:

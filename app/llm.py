@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from typing import Any, AsyncIterator
 
 import httpx
@@ -230,6 +231,7 @@ class LLMClient:
         temperature: float | None = None,
         max_tokens: int = 500,
         top_p: float | None = None,
+        report: dict[str, Any] | None = None,
     ) -> AsyncIterator[str]:
         """Стриминг текста по цепочке провайдеров.
 
@@ -242,7 +244,36 @@ class LLMClient:
         забывается (поглощающего «запрета» нет). Транспортные сбои (таймаут,
         5xx) параметром не лечатся — сразу фолбэк. Если поток оборвался
         посреди ответа — повторять нельзя (двойной текст), поднимаем ошибку.
+
+        report — необязательный словарь-отчёт о вызове; очищается в начале и
+        заполняется по ходу: provider и model — ветка, которая начала
+        отвечать, уже с первым токеном; fallback — ответила не первая ветка
+        цепочки; errors — сбои веток до первого токена; error — чем закончился
+        вызов, если ничем; seconds — длительность. last_provider для пометки
+        в сейве не годится: его сбрасывает любой параллельный вызов.
         """
+        marks = report if report is not None else {}
+        marks.clear()
+        marks.update(provider=None, model=None, fallback=False, errors=[], error="", seconds=0.0)
+        started = time.monotonic()
+        try:
+            async for text in self._chat_stream(messages, temperature=temperature, max_tokens=max_tokens,
+                                                top_p=top_p, report=marks):
+                yield text
+        finally:
+            marks["seconds"] = round(time.monotonic() - started, 3)
+
+    async def _chat_stream(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float | None,
+        max_tokens: int,
+        top_p: float | None,
+        report: dict[str, Any],
+    ) -> AsyncIterator[str]:
+        """Тело chat_stream: цепочка веток с повторами и подбором параметров
+        (условия фолбэка — в докстринге chat_stream)."""
         chain = provider_chain("text")
         last_error: Exception | None = None
         self.last_provider = None
@@ -293,6 +324,9 @@ class LLMClient:
                             if text:
                                 got_token = True
                                 self.last_provider = prov
+                                if report["provider"] is None:
+                                    # кто начал отвечать, известно с первого токена
+                                    report.update(provider=prov, model=model, fallback=prov != chain[0])
                                 yield text
                     if got_token:
                         if extra and prov == "external" and not got_reasoning:
@@ -311,17 +345,21 @@ class LLMClient:
                         f"{prov}: модель потратила лимит на рассуждения (thinking) — "
                         f"выберите модель без режима рассуждений или увеличьте лимит токенов"
                         if got_reasoning else f"{prov}: пустой ответ")
+                    report["errors"].append(f"{prov}: {'рассуждения вместо текста' if got_reasoning else 'пустой ответ'}")
                     break
                 except _InStreamError as exc:
                     if got_token:
                         # часть текста уже ушла в SSE игроку — повтор даст дубликат
-                        raise LLMError(f"ошибка потока {prov} посреди генерации: {exc}") from exc
+                        report["error"] = f"ошибка потока {prov} посреди генерации: {exc}"
+                        raise LLMError(report["error"]) from exc
                     last_error = exc
+                    report["errors"].append(f"{prov}: {_short_error(str(exc))}")
                     break  # ошибка до первого токена — сразу фолбэк на следующую ветку
                 except httpx.HTTPStatusError as exc:
                     if got_token:
-                        raise LLMError(f"обрыв ответа от {prov} посреди генерации: "
-                                       f"{_short_error(str(exc)) or type(exc).__name__}") from exc
+                        report["error"] = (f"обрыв ответа от {prov} посреди генерации: "
+                                           f"{_short_error(str(exc)) or type(exc).__name__}")
+                        raise LLMError(report["error"]) from exc
                     last_error = exc
                     # 4xx при отправленном параметре — сервер мог его отвергнуть:
                     # пробуем следующий; оба отвергнуты — забываем и начнём с чистого.
@@ -331,15 +369,19 @@ class LLMClient:
                             extra = nxt
                             continue
                         self._reasoning_off = None
+                    report["errors"].append(f"{prov}: {_short_error(str(exc)) or type(exc).__name__}")
                     break  # прочие статусы — фолбэк на следующую ветку цепочки
                 except (httpx.HTTPError, httpx.InvalidURL) as exc:
                     if got_token:
-                        raise LLMError(f"обрыв ответа от {prov} посреди генерации: "
-                                       f"{_short_error(str(exc)) or type(exc).__name__}") from exc
+                        report["error"] = (f"обрыв ответа от {prov} посреди генерации: "
+                                           f"{_short_error(str(exc)) or type(exc).__name__}")
+                        raise LLMError(report["error"]) from exc
                     last_error = exc
+                    report["errors"].append(f"{prov}: {_short_error(str(exc)) or type(exc).__name__}")
                     break  # транспорт (таймаут, обрыв связи, 5xx) — сразу фолбэк
-        raise LLMError(f"ни один провайдер не ответил ({', '.join(chain)}): "
-                       f"{_short_error(str(last_error)) if last_error else 'нет веток'}")
+        report["error"] = (f"ни один провайдер не ответил ({', '.join(chain)}): "
+                           f"{_short_error(str(last_error)) if last_error else 'нет веток'}")
+        raise LLMError(report["error"])
 
     async def chat_json(
         self,
