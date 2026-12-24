@@ -229,7 +229,7 @@ def chapter_title_messages(narrative: str) -> list[dict[str, str]]:
 async def chapter_title(narrative: str) -> str:
     """Название главы по её первому ходу. Сбой модели — пустая строка."""
     try:
-        res = await llm.chat_json(chapter_title_messages(narrative), max_tokens=40)
+        res = await llm.chat_json(chapter_title_messages(narrative), max_tokens=40, role="chapter_title")
         return str(res.get("title", "")).strip().strip('«»"„“')[:40]
     except Exception:
         return ""
@@ -242,7 +242,7 @@ async def summarize_chunk(prev_chronicle: str, chunk: str, memory_hint: str = ""
     try:
         parts = []
         async for tok in llm.chat_stream(chronicle_messages(prev_chronicle, chunk, memory_hint),
-                                         temperature=0.3, max_tokens=350):
+                                         temperature=0.3, max_tokens=350, role="chronicle"):
             parts.append(tok)
         text = "".join(parts).strip()
         return text or ""
@@ -346,7 +346,7 @@ def _mint(value: Any, default: int) -> int:
 
 async def generate_character(answers: str, setting: dict[str, str]) -> dict[str, Any]:
     char = await llm.chat_json(character_generation_messages(answers, setting),
-                               temperature=0.7, max_tokens=900)
+                               temperature=0.7, max_tokens=900, role="hero_gen")
     # нормализация и защита от фантазий: нечисловые поля модели не роняют запрос
     raw_stats = char.get("stats") if isinstance(char.get("stats"), dict) else {}
     stats = {k: min(18, max(6, _mint(raw_stats.get(k, 10), 10))) for k in STAT_KEYS}
@@ -379,7 +379,7 @@ async def generate_choices(narrative: str, mode: str = "classic", setting: str =
     try:
         context = f"Сеттинг: {setting}. " + {"novel": "Режим новеллы, упор на драму и выборы.",
                                              "hardcore": "Хардкор: выживание и риск."}.get(mode, "")
-        res = await llm.chat_json(choices_messages(narrative, context), max_tokens=200)
+        res = await llm.chat_json(choices_messages(narrative, context), max_tokens=200, role="choices")
         choices = res.get("choices")
         # строка вместо списка итерировалась бы по буквам — кнопки из одиночных знаков
         if not isinstance(choices, list):
@@ -391,7 +391,7 @@ async def generate_choices(narrative: str, mode: str = "classic", setting: str =
 
 async def decide_check(history: list[dict[str, str]], action: str) -> dict[str, Any]:
     try:
-        res = await llm.chat_json(check_decision_messages(history, action), max_tokens=150)
+        res = await llm.chat_json(check_decision_messages(history, action), max_tokens=150, role="judge")
         if not res.get("needs_check"):
             return {"needs_check": False}
         stat = res.get("stat", "dex")
@@ -433,7 +433,7 @@ async def ai_player_action(recent: str, hero: dict[str, Any]) -> str:
     """Что делает ИИ-игрок в раунде. Сбой модели — пустая строка (пропуск хода)."""
     try:
         res = await llm.chat_json(ai_player_messages(recent, hero),
-                                  temperature=0.8, max_tokens=150)
+                                  temperature=0.8, max_tokens=150, role="ai_player")
         return str(res.get("action", "")).strip()[:400]
     except Exception:
         return ""
@@ -464,7 +464,7 @@ async def pc_reply(hero: dict[str, Any], recent: str, note: str = "") -> str:
         recent = f"УКАЗАНИЕ ВЕДУЩЕГО: {note.strip()}\n\n{recent}"
     try:
         res = await llm.chat_json(pc_reply_messages(hero, recent),
-                                  temperature=0.85, max_tokens=250)
+                                  temperature=0.85, max_tokens=250, role="pc_reply")
         return str(res.get("action", "")).strip()[:600]
     except Exception:
         return ""
@@ -474,7 +474,7 @@ async def companion_action(recent: str, companion: dict[str, Any]) -> str:
     """Что делает спутник в ответ на происходящее. Сбой модели — просто пустая строка."""
     try:
         res = await llm.chat_json(companion_messages(recent, companion),
-                                  temperature=0.8, max_tokens=150)
+                                  temperature=0.8, max_tokens=150, role="companion")
         return str(res.get("action", "")).strip()[:400]
     except Exception:
         return ""
@@ -492,7 +492,7 @@ def loot_messages(setting: str, hint: str) -> list[dict[str, str]]:
 
 async def generate_loot(setting: str, hint: str = "") -> dict[str, Any]:
     """Набор находок-идей. Ошибки модели всплывают наружу (эндпоинт ответит 502)."""
-    res = await llm.chat_json(loot_messages(setting, hint), temperature=0.9, max_tokens=400)
+    res = await llm.chat_json(loot_messages(setting, hint), temperature=0.9, max_tokens=400, role="loot")
     rarities = ("обычный", "необычный", "редкий", "легендарный")
     items = []
     for i in res.get("items", []) or []:
@@ -536,7 +536,7 @@ async def _russify(items: list[str]) -> list[str]:
                                           "Ответ — ТОЛЬКО JSON: {\"items\": [\"перевод 1\", ...]}. Порядок сохраняй."},
             {"role": "user", "content": json.dumps(items, ensure_ascii=False)},
         ]
-        res = await llm.chat_json(msgs, max_tokens=250)
+        res = await llm.chat_json(msgs, max_tokens=250, role="russify")
         out = [str(x) for x in res.get("items", [])]
         return out if len(out) == len(items) else items
     except Exception:
@@ -548,7 +548,7 @@ async def extract_state(narrative: str) -> dict[str, Any]:
              "inventory_remove": [], "quest_updates": [], "npc_updates": [], "scene_en": "",
              "locations": [], "items": []}
     try:
-        res = await llm.chat_json(state_extraction_messages(narrative), max_tokens=300)
+        res = await llm.chat_json(state_extraction_messages(narrative), max_tokens=300, role="state")
         res.setdefault("scene_en", "")
         state = {**empty, **{k: res[k] for k in empty if k in res}}
         # локации/предметы кодекса: короткие русские строки, брак отсеиваем
@@ -587,7 +587,7 @@ async def translate_scene(scene: str) -> str:
         messages = translate_prompt_messages(scene)
         # маленький не-JSON вызов — переиспользуем chat_json не будем; сделаем прямой стрим-сбор
         chunks = []
-        async for chunk in llm.chat_stream(messages, temperature=0.3, max_tokens=80):
+        async for chunk in llm.chat_stream(messages, temperature=0.3, max_tokens=80, role="translator"):
             chunks.append(chunk)
         return "".join(chunks).strip().strip('"')
     except Exception:

@@ -509,7 +509,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             async for chunk in llm.chat_stream(
                     history, max_tokens=budget,
                     temperature=sampler.get("temperature"),
-                    top_p=sampler.get("top_p"), report=report):
+                    top_p=sampler.get("top_p"), report=report, role="narrator"):
                 parts.append(chunk)
                 yield _sse("token", {"text": chunk})
 
@@ -1051,7 +1051,7 @@ async def continue_turn(game_id: str) -> StreamingResponse:
                 await maybe_summarize(game)
                 history = _history(game)  # заканчивается сообщением мастера
                 budget = max(200, LENGTH_TOKENS.get(game.get("length", "normal"), 650) // 2)
-                async for chunk in llm.chat_stream(history, max_tokens=budget, report=creport):
+                async for chunk in llm.chat_stream(history, max_tokens=budget, report=creport, role="narrator"):
                     parts.append(chunk)
                     yield _sse("token", {"text": chunk})
             except (asyncio.CancelledError, GeneratorExit):

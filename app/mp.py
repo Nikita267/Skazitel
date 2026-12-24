@@ -512,7 +512,7 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
             report: dict[str, Any] = {}   # кто рассказал раунд (заполняет chat_stream)
             async for chunk in llm.chat_stream(history, max_tokens=budget,
                                                temperature=sampler.get("temperature"),
-                                               top_p=sampler.get("top_p"), report=report):
+                                               top_p=sampler.get("top_p"), report=report, role="narrator"):
                 parts.append(chunk)
                 _mp_publish(game_id, "token", {"text": chunk})
             narrative = "".join(parts).strip()

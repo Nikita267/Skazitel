@@ -3730,6 +3730,82 @@ const ui = {
     } catch (e) { this.toast(e.message, "err"); }
   },
 
+  // Журнал запросов к модели: последний промпт и ответ каждой роли (ведётся только при галочке)
+  _llmLogMeta(e) {
+    const ru = { local: "локальная", external: "внешняя" };
+    const time = new Date(e.ts * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const parts = [time, ru[e.provider] || "не ответила", `${String(e.seconds).replace(".", ",")} с`, e.ok ? "ответ получен" : "сбой"];
+    if (e.calls > 1) parts.push(`вызовов ${e.calls}, сбоев ${e.fail}`);
+    return parts.join(" · ");
+  },
+
+  _renderLlmLog(r) {
+    const box = $("#llmlog-list");
+    const out = $("#llmlog-out");
+    const view = $("#llmlog-view");
+    if (!box) return;
+    box.textContent = "";
+    if (view) { view.hidden = true; view.textContent = ""; }
+    const entries = (r && r.entries) || [];
+    if (out) {
+      out.textContent = !r || !r.on ? "журнал выключен — поставьте галочку и снова нажмите «Показать журнал»"
+        : (entries.length ? `ролей в журнале: ${entries.length} — выберите строку` : "записей ещё нет — сделайте ход");
+      out.className = "diag-out";
+    }
+    for (const e of entries) {
+      const row = document.createElement("button");
+      row.className = "llmlog-row";
+      row.dataset.onclick = "llmLogShow";
+      row.dataset.arg = String(e.id);
+      row.textContent = `${e.title} · ${this._llmLogMeta(e)}`;
+      box.append(row);
+    }
+  },
+
+  async llmLogRefresh() {
+    const box = $("#set-llm-log");
+    try {
+      // галочка применяется сразу — не нужно жать «Сохранить», чтобы увидеть журнал
+      const want = !!(box && box.checked);
+      if (box && this._settings && want !== !!this._settings.llm_log) {
+        await api.req("PUT", "/api/settings/flags", { llm_log: want });
+        this._settings.llm_log = want;
+      }
+      this._renderLlmLog(await api.req("GET", "/api/llm/log"));
+    } catch (e) {
+      const out = $("#llmlog-out");
+      if (out) { out.textContent = e.message; out.className = "diag-out err"; }
+    }
+  },
+
+  _llmLogText(e) {
+    const prompt = (e.messages || []).map((m) => `[${m.role}]\n${m.content}`).join("\n\n");
+    const note = e.truncated ? "\n(слишком длинный промпт или ответ обрезан)" : "";
+    const failed = e.ok ? "" : `сбой: ${e.error}\n`;
+    return `${e.title} · ${this._llmLogMeta(e)}\n${failed}\n——— промпт ———\n${prompt}${note}\n\n——— ответ ———\n${e.answer || "(пусто)"}`;
+  },
+
+  async llmLogShow(id) {
+    const view = $("#llmlog-view");
+    try {
+      const e = await api.req("GET", `/api/llm/log/${id}`);
+      if (!view) return;
+      view.textContent = this._llmLogText(e);
+      view.hidden = false;
+    } catch (err) {
+      this.toast(err.message, "err");
+      this.llmLogRefresh();   // запись вытеснена или журнал очищен — список устарел
+    }
+  },
+
+  async llmLogClear() {
+    try {
+      await api.req("DELETE", "/api/llm/log");
+      this._renderLlmLog({ on: !!(this._settings && this._settings.llm_log), entries: [] });
+      this.toast("Журнал запросов очищен", "ok");
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
   // ---------- настройки ----------
   async openSettings() {
     const m = $("#settings-modal");
@@ -3763,6 +3839,9 @@ const ui = {
     $("#set-daily-limit").value = s.external_daily_limit || "";
     this._renderUsage(s.usage);
     this._renderStats(s.stats);
+    $("#set-llm-log").checked = !!s.llm_log;
+    if (s.llm_log) this.llmLogRefresh();
+    else this._renderLlmLog({ on: false, entries: [] });
     // художник (режим)
     const imgProv = ["local", "external", "hybrid"].includes(s.image_provider) ? s.image_provider : "local";
     this._setRadio("imgprov", imgProv);
@@ -4030,7 +4109,7 @@ const ui = {
         external_daily_limit: this._num($("#set-daily-limit").value),
       });
       await api.req("PUT", "/api/settings/flags", { auto_npc_portraits: $("#set-npc").checked,
-        external_refusal_fallback: $("#set-refusal").checked });
+        external_refusal_fallback: $("#set-refusal").checked, llm_log: $("#set-llm-log").checked });
       this.autoScroll = $("#set-autoscroll").checked;
       LS.set("sf_autoscroll", this.autoScroll ? "1" : "0");
       this.toast(pending.length

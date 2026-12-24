@@ -41,7 +41,7 @@ REAL_CONFIG = rt.CONFIG          # сторож в стенде смотрит �
 REAL_STATE = rt._config_state()  # каким настоящий config.json был до стенда (в CI его нет)
 REAL_COMMANDS = rt.COMMANDS
 # наборы, дотягивающиеся до эндпоинтов, которые пишут конфиг: изоляция проверяется по исходникам
-EXPOSED_SETS = ("test_settings_api.py", "test_usage.py", "test_refusal.py", "test_stats.py")
+EXPOSED_SETS = ("test_settings_api.py", "test_usage.py", "test_refusal.py", "test_stats.py", "test_llm_log.py")
 CFG = TMP / "config.json"
 rt.CONFIG = CFG
 

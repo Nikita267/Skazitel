@@ -52,6 +52,9 @@ class Config:
     # Внешняя модель ответила «не могу помочь» с кодом 200 — узнать отказ по первым
     # словам (эвристика, app/llm.py: refusal_opener) и перепоручить запасной ветке
     external_refusal_fallback: bool = False
+    # Журнал запросов к модели (app/llmlog.py): последний промпт и ответ каждой роли —
+    # только в памяти процесса; выключен, пока игрок не включит галочку
+    llm_log: bool = False
 
     image_provider: str = "local"            # картинки («художник»)
     hybrid_image_primary: str = "external"   # кто первый в hybrid

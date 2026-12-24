@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from . import images
 from .config import APP_VERSION, config, save_config
+from .llmlog import llm_log
 from .engine import _sync_engine_load
 from .llm import (LLMError, attribution_headers, cap_cut, llm, provider_chain,
                   set_image_provider, set_text_provider)
@@ -51,6 +52,7 @@ async def get_settings() -> dict[str, Any]:
             "image_ext_price": config.image_ext_price,
             "external_daily_limit": config.external_daily_limit,
             "external_refusal_fallback": config.external_refusal_fallback,
+            "llm_log": config.llm_log,
             "usage": usage.snapshot(),
             # статистика веток: кто сколько раз ответил, сбои, отказы, среднее время, запасные
             "stats": usage.stats_view(),
@@ -86,6 +88,7 @@ async def put_settings(req: SettingsReq) -> dict[str, str]:
 class AppFlagReq(BaseModel):
     auto_npc_portraits: bool | None = None
     external_refusal_fallback: bool | None = None   # отказ внешней модели — запасной ветке
+    llm_log: bool | None = None                     # журнал запросов к модели
 
 
 @router.put("/api/settings/flags")
@@ -97,10 +100,36 @@ async def put_flags(req: AppFlagReq) -> dict[str, Any]:
     if req.external_refusal_fallback is not None:
         config.external_refusal_fallback = req.external_refusal_fallback
         changed = True
+    if req.llm_log is not None:
+        config.llm_log = req.llm_log
+        changed = True
+        if not req.llm_log:
+            llm_log.clear()   # журнал выключен — текст партии не остаётся в памяти
     if changed:   # пустой запрос ничего не меняет — конфиг не переписываем
         save_config(config)
     return {"auto_npc_portraits": config.auto_npc_portraits,
-            "external_refusal_fallback": config.external_refusal_fallback}
+            "external_refusal_fallback": config.external_refusal_fallback, "llm_log": config.llm_log}
+
+
+# ---------- журнал запросов к модели ----------
+@router.get("/api/llm/log")
+async def get_llm_log() -> dict[str, Any]:
+    """Последний вызов каждой роли — без текста; промпт и ответ забираются по id."""
+    return {"on": config.llm_log, "entries": llm_log.entries()}
+
+
+@router.get("/api/llm/log/{entry_id}")
+async def get_llm_log_entry(entry_id: int) -> dict[str, Any]:
+    entry = llm_log.get(entry_id)
+    if entry is None:
+        raise HTTPException(404, "запись уже вытеснена из журнала или журнал очищен — обновите список")
+    return entry
+
+
+@router.delete("/api/llm/log")
+async def clear_llm_log() -> dict[str, Any]:
+    llm_log.clear()
+    return {"ok": True}
 
 
 @router.post("/api/settings/stats/reset")
@@ -336,7 +365,7 @@ async def diag_llm() -> dict[str, Any]:
         parts: list[str] = []
         async for tok in llm.chat_stream(
                 [{"role": "user", "content": "Ответь одним словом: связь есть?"}],
-                temperature=0.1, max_tokens=48):
+                temperature=0.1, max_tokens=48, role="diag"):
             parts.append(tok)
             if sum(len(x) for x in parts) > 60:
                 break
