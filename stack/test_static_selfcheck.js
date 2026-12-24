@@ -9,7 +9,7 @@ const { execFileSync, spawnSync } = require("child_process");
 
 const root = path.join(__dirname, "..");
 const test = path.join(__dirname, "test_static.js");
-const files = ["index.html", "app.js", "style.css", "icons.js"];
+const files = ["index.html", "app.js", "campaign.js", "style.css", "icons.js"];
 const original = Object.fromEntries(files.map((f) => [f, fs.readFileSync(path.join(root, "app", "static", f), "utf8")]));
 
 // (имя, файл, что испортить, какое слово обязано появиться в выводе теста)
@@ -37,6 +37,11 @@ const MUTATIONS = [
   ["селект приоритета потерял option", "index.html", (s) => s.replace('<option value="local">Локальная, внешняя — запас</option>', '<option value="banana">x</option>'), "селекты приоритета"],
   ["кривой data-arg у кнопки применения", "index.html", (s) => s.replace('data-onclick="applyProvider" data-arg="text"', 'data-onclick="applyProvider" data-arg="tex"'), "допустимых множеств"],
   ["бейдж внешней картинки без стилей", "style.css", (s) => s.replace(".gext {", ".zzg {"), "имеют стили"],
+  // экран кампании живёт во втором файле — те же ловушки обязаны работать и там
+  ["иконка из campaign.js отсутствует в наборе", "campaign.js", (s) => s.replace('ic("plus", 14)', 'ic("nosuchicon", 14)'), "есть в наборе"],
+  ["обработчик в шаблоне campaign.js без метода", "campaign.js", (s) => s.replace('data-onclick="setCampTab"', 'data-onclick="setCampTabX"'), "существующий метод"],
+  ["id из campaign.js без разметки", "campaign.js", (s) => s.replace('$("#camp-legacy")', '$("#camp-legacy2")'), "существуют в разметке"],
+  ["класс без стилей (campaign.js)", "campaign.js", (s) => s.replace('class="camp-row"', 'class="camp-row zzz-unstyled"'), "имеют стили"],
 ];
 
 let caught = 0;

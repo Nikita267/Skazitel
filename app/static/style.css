@@ -946,3 +946,45 @@ body[data-theme="night"] .theme-toggle .ic { transform: rotate(180deg); }
 .wizard-steps b { font-variant: small-caps; letter-spacing: .06em; color: var(--muted); font-weight: 500; }
 .wizard-steps b.cur { color: var(--gold); }
 .wizard-steps i { color: var(--border-strong); font-style: normal; }
+
+/* экран кампании: книга мира */
+.camp-box { margin: auto; width: min(1120px, 94vw); padding: 26px 4px 30px; }
+.camp-actions { margin: 14px 0 6px; }
+.camp-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 28px; align-items: start; }
+.camp-col { min-width: 0; }
+@media (max-width: 860px) { .camp-grid { grid-template-columns: 1fr; } }
+.camp-list { display: flex; flex-direction: column; gap: 8px; }
+.camp-row {
+  display: grid; grid-template-columns: 1fr auto; gap: 6px 12px; align-items: start;
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 10px 12px; transition: border-color .12s ease, transform .12s ease;
+}
+.camp-row.has-glyph { grid-template-columns: auto 1fr auto; }
+.camp-row[role="button"] { cursor: pointer; }
+.camp-row[role="button"]:hover { border-color: var(--gold-dim); transform: translateY(-1px); }
+.camp-row[role="button"]:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+.camp-row.off .camp-main { opacity: .55; }
+.camp-main { grid-column: 1; min-width: 0; }
+.camp-row.has-glyph .camp-main { grid-column: 2; }
+.camp-row > .camp-glyph { grid-column: 1; grid-row: 1; }
+.camp-row > .badge { grid-column: 2; grid-row: 1; justify-self: end; white-space: nowrap; }
+.camp-row > .camp-btns { grid-column: 2; grid-row: 2; justify-self: end; }
+.camp-row.has-glyph > .badge, .camp-row.has-glyph > .camp-btns { grid-column: 3; }
+.camp-main b {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  color: var(--gold); font-family: var(--serif); font-size: 15.5px; line-height: 1.25;
+}
+.camp-sub { display: block; color: var(--muted); font-size: 12.5px; margin-top: 3px; }
+.camp-sub em { font-style: normal; }
+.camp-text { color: var(--text); font-size: 13.5px; margin-top: 5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.camp-btns { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.camp-glyph {
+  width: 38px; height: 38px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+  background: var(--gold-soft); color: var(--gold); font-family: var(--serif); font-size: 18px; flex: none;
+}
+.camp-empty {
+  color: var(--muted); font-style: italic; font-size: 13px; padding: 12px;
+  border: 1px dashed var(--border); border-radius: var(--radius);
+}
+.camp-fields { display: flex; flex-direction: column; gap: 12px; padding-top: 6px; }
+.camp-two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
