@@ -59,6 +59,8 @@ class CharacterReq(BaseModel):
 class ImageReq(BaseModel):
     mode: str = "scene"        # scene | portrait | custom
     prompt: str = ""
+    auto: bool = False         # авто-арт после хода: в очереди уступает ручным картинкам
+    job_id: str = ""           # свой id задания — чтобы клиент мог снять его из очереди
 
 
 class DiceReq(BaseModel):
@@ -317,11 +319,18 @@ async def dice(game_id: str, req: DiceReq) -> dict[str, Any]:
 
 
 # ---------- изображения ----------
+_IMAGE_LABELS = {"scene": "иллюстрация сцены", "portrait": "портрет героя", "custom": "свой промпт"}
+
+
 @router.post("/api/games/{game_id}/image")
 async def image(game_id: str, req: ImageReq) -> dict[str, Any]:
+    """Нарисовать картинку партии. Ждёт своей очереди (общая для всех рисунков):
+    ручная картинка идёт раньше авто-арта и фоновых портретов НПС."""
     game = storage.load(game_id)
     if not game:
         raise HTTPException(404, "партия не найдена")
+    if req.job_id and not re.fullmatch(r"[A-Za-z0-9_-]{6,64}", req.job_id):
+        raise HTTPException(400, "некорректный id задания")
     if req.mode == "custom":
         prompt_en = await translate_scene(req.prompt)
     else:
@@ -338,7 +347,12 @@ async def image(game_id: str, req: ImageReq) -> dict[str, Any]:
                     break
         prompt_en = await translate_scene(last_scene)
     try:
-        meta = await images.generate(game_id, prompt_en, req.mode)
+        meta = await images.generate(
+            game_id, prompt_en, req.mode, kind="auto" if req.auto else "manual",
+            label=("авто-арт: " if req.auto else "") + _IMAGE_LABELS.get(req.mode, "иллюстрация"),
+            job_id=req.job_id)
+    except images.ImageQueueCancelled:
+        raise HTTPException(409, "задание отменено — картинка снята из очереди")
     except images.ImageGenError as exc:
         raise HTTPException(502, str(exc))  # сводка «ни одна ветка не нарисовала — …»
     # рисунок готовился минуты: перечитываем сейв и дописываем ТОЛЬКО картинку —

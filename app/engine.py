@@ -238,6 +238,8 @@ async def _engine_busy() -> bool:
     текст — pending-вывод /api/extra/generate/check. Недоступность движка —
     «не занят»: перезагрузка всё равно не дойдёт.
     """
+    if images.queue.pending:
+        return True   # в очереди картинок есть работа: перезагрузка отнимет у неё художника
     try:
         async with httpx.AsyncClient(timeout=5.0) as c:
             try:
@@ -432,3 +434,24 @@ async def engine_models(req: EngineModelsReq) -> dict[str, Any]:
     return {"changed": True, "accepted": True, "text": new_pk["text"],
             "image": new_pk.get("image"), "style": new_pk.get("style"),
             "unloaded": state or None}
+
+
+# ---------- очередь картинок ----------
+@router.get("/api/images/queue")
+async def images_queue(job_id: str = "") -> dict[str, Any]:
+    """Что рисует художник и кто ждёт — индикатор «в очереди: N».
+
+    position — место задания job_id среди ждущих (0 — уже рисует, null — не в очереди).
+    """
+    return images.queue.snapshot(job_id)
+
+
+@router.delete("/api/images/queue/{job_id}")
+async def images_queue_cancel(job_id: str) -> dict[str, Any]:
+    """Снять ждущую картинку из очереди. Идущую движок не прерывает — поздно."""
+    state = images.queue.cancel(job_id)
+    if state == "missing":
+        raise HTTPException(404, "задание не найдено: картинка уже нарисовалась или снята")
+    if state == "running":
+        raise HTTPException(409, "эта картинка уже рисует — движок не умеет прерывать рисунок")
+    return {"ok": True, "id": job_id}

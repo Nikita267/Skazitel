@@ -9,13 +9,22 @@
 
 Режимы config.image_provider: local | external | hybrid (фолбэк при сбое
 приоритетной ветки: нет ответа, ошибка, отказ по политике — например, цензура).
+
+Все рисунки ходят через одну очередь (`queue`): движок рисует строго по одной
+картинке, второй запрос встречает пустой ответ — а в гибриде это молча уводило
+ручную картинку на платный внешний API.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
+import bisect
+import itertools
 import os
+import re
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -36,9 +45,146 @@ STYLES: dict[str, dict[str, Any]] = {
 # допустимые режимы картинок: значение попадает в имя файла на диске
 MODES = ("scene", "portrait", "custom", "npc")
 
+# ---------- очередь картинок ----------
+# Кто ставит картинки в очередь и кто кому уступает (меньше — раньше).
+KINDS: dict[str, int] = {"manual": 0, "health": 0, "auto": 1, "npc": 2}
+_JOB_ID = re.compile(r"[A-Za-z0-9_-]{6,64}")
+
 
 class ImageGenError(RuntimeError):
     """Все ветки цепочки не смогли. message — сводка по каждой ветке."""
+
+
+class ImageQueueCancelled(RuntimeError):
+    """Задание сняли из очереди, пока оно ждало."""
+
+
+class _Job:
+    __slots__ = ("id", "kind", "mode", "game_id", "label", "order", "work", "future",
+                 "started", "supersede")
+
+    def __init__(self, job_id: str, kind: str, mode: str, game_id: str, label: str,
+                 work: Callable[[], Awaitable[Any]], supersede: tuple[Any, ...] | None) -> None:
+        self.id, self.kind, self.mode, self.game_id, self.label = job_id, kind, mode, game_id, label
+        self.work, self.supersede = work, supersede
+        self.order = 0
+        self.started = 0.0
+
+    def public(self, now: float | None = None) -> dict[str, Any]:
+        """Сведения для индикатора: без промпта и без содержимого."""
+        info: dict[str, Any] = {"id": self.id, "kind": self.kind, "mode": self.mode,
+                                "game_id": self.game_id, "label": self.label}
+        if now is not None:
+            info["elapsed"] = int(now - self.started)
+        return info
+
+
+class ImageQueue:
+    """Общая очередь картинок: строго по одной, ждущие — по приоритету.
+
+    Идущую картинку движок не прерывает, поэтому приоритет (KINDS) упорядочивает
+    только ждущих; внутри уровня — по порядку постановки. Ждущее задание можно
+    снять (cancel) — ожидающего результата это будит ImageQueueCancelled.
+
+    Рабочая задача поднимается лениво петлёй, поставившей первое задание, и
+    завершается, когда очередь пуста. Расчёт на одну петлю событий (сервер
+    uvicorn): future ожидающего нельзя завершать из чужой петли.
+    """
+
+    def __init__(self) -> None:
+        self._waiting: list[_Job] = []   # всегда отсортирован: (приоритет, порядок)
+        self._active: _Job | None = None
+        self._order = itertools.count()
+        self._worker: asyncio.Task | None = None
+        self._worker_exiting = False
+
+    @property
+    def pending(self) -> bool:
+        """Есть работа — идёт или ждёт: движок занят художником."""
+        return self._active is not None or bool(self._waiting)
+
+    async def run(self, work: Callable[[], Awaitable[Any]], *, kind: str, mode: str = "",
+                  game_id: str = "", label: str = "", job_id: str = "",
+                  supersede: tuple[Any, ...] | None = None) -> Any:
+        """Дождаться своей очереди и выполнить work. Возвращает его результат;
+        ошибка work (или снятие задания) уходит ожидающему исключением.
+
+        supersede — ключ, по которому новое задание заменяет ЖДУЩЕЕ старое
+        (авто-арт быстрой серии ходов: нужна картинка последней сцены, а не все).
+        """
+        if not job_id or not _JOB_ID.fullmatch(job_id):
+            job_id = uuid.uuid4().hex[:12]
+        kind = kind if kind in KINDS else "manual"
+        job = _Job(job_id, kind, mode, game_id, label, work, supersede)
+        job.order = next(self._order)
+        job.future = asyncio.get_running_loop().create_future()
+        if supersede is not None:
+            for old in [j for j in self._waiting if j.supersede == supersede]:
+                self._drop(old, "заменено более новой картинкой")
+        bisect.insort(self._waiting, job, key=lambda j: (KINDS[j.kind], j.order))
+        self._start_worker()
+        return await job.future
+
+    def cancel(self, job_id: str) -> str:
+        """Снять ждущее задание: 'cancelled' | 'running' (уже рисует — поздно) | 'missing'."""
+        job = next((j for j in self._waiting if j.id == job_id), None)
+        if job is None:
+            return "running" if self._active is not None and self._active.id == job_id else "missing"
+        self._drop(job, "задание отменено")
+        return "cancelled"
+
+    def snapshot(self, job_id: str = "") -> dict[str, Any]:
+        """Что рисует и кто ждёт; position — место задания job_id (0 — уже рисует)."""
+        now = time.time()
+        position = None
+        if self._active is not None and self._active.id == job_id:
+            position = 0
+        else:
+            position = next((i + 1 for i, j in enumerate(self._waiting) if j.id == job_id), None)
+        return {"active": self._active.public(now) if self._active else None,
+                "waiting": [j.public() for j in self._waiting],
+                "position": position}
+
+    def _drop(self, job: _Job, why: str) -> None:
+        self._waiting.remove(job)
+        if not job.future.done():
+            job.future.set_exception(ImageQueueCancelled(why))
+
+    def _start_worker(self) -> None:
+        # Рабочий выходит, когда очередь пуста. Флаг выхода ставится в тот же
+        # синхронный шаг, что и последняя проверка очереди, а постановка смотрит
+        # на него до создания нового рабочего — задание не останется сиротой
+        # между его проверкой и завершением.
+        if self._worker is not None and not self._worker_exiting and not self._worker.done():
+            return
+        self._worker_exiting = False
+        self._worker = asyncio.get_running_loop().create_task(self._work())
+
+    async def _work(self) -> None:
+        while True:
+            if not self._waiting:
+                self._worker_exiting = True
+                return
+            job = self._waiting.pop(0)
+            self._active = job
+            job.started = time.time()
+            try:
+                result = await job.work()
+            except asyncio.CancelledError as exc:
+                if not job.future.done():
+                    job.future.set_exception(exc)
+                raise                     # петля закрывается — рабочего это касается
+            except Exception as exc:  # noqa: BLE001 — сбой одной картинки не стопорит очередь
+                if not job.future.done():
+                    job.future.set_exception(exc)
+            else:
+                if not job.future.done():
+                    job.future.set_result(result)
+            finally:
+                self._active = None
+
+
+queue = ImageQueue()
 
 
 def _save_png(game_id: str, mode: str, raw: bytes, origin: str) -> dict[str, Any]:
@@ -164,14 +310,26 @@ async def _gen_external(game_id: str, prompt_en: str, mode: str) -> dict[str, An
     return meta
 
 
-async def generate(game_id: str, prompt_en: str, mode: str = "scene") -> dict[str, Any]:
-    """Нарисовать картинку по цепочке провайдеров.
+async def generate(game_id: str, prompt_en: str, mode: str = "scene", *, kind: str = "manual",
+                   label: str = "", job_id: str = "") -> dict[str, Any]:
+    """Нарисовать картинку по цепочке провайдеров — через общую очередь.
 
-    Цепочка из provider_chain('image'): сначала приоритетная ветка, при сбое —
-    следующая (например, внешняя отклонила промпт по цензуре → рисует локальная).
+    Очередь (см. ImageQueue) держит картинки строго по одной; kind задаёт место
+    среди ждущих: manual (руками, сразу) | auto (авто-арт после хода) | npc
+    (фоновый портрет). Авто-арт одной партии заменяет ждущий авто-арт той же
+    партии. label — подпись для индикатора, job_id — свой id задания, чтобы
+    клиент мог снять его из очереди.
     """
     if mode not in MODES:
         mode = "scene"
+    return await queue.run(lambda: _draw(game_id, prompt_en, mode), kind=kind, mode=mode,
+                           game_id=game_id, label=label, job_id=job_id,
+                           supersede=("auto", game_id) if kind == "auto" else None)
+
+
+async def _draw(game_id: str, prompt_en: str, mode: str) -> dict[str, Any]:
+    """Цепочка из provider_chain('image'): сначала приоритетная ветка, при сбое —
+    следующая (например, внешняя отклонила промпт по цензуре → рисует локальная)."""
     failures: list[str] = []
     for prov in provider_chain("image"):
         try:
@@ -183,10 +341,28 @@ async def generate(game_id: str, prompt_en: str, mode: str = "scene") -> dict[st
     raise ImageGenError("ни одна ветка не нарисовала — " + " | ".join(failures))
 
 
+async def _probe_local() -> dict[str, Any]:
+    """Пробный фонарь 384x384 локальной ветки (бесплатно, ~1 с) с превью."""
+    st = STYLES.get(config.image_style, STYLES["zimage"])
+    body = {"prompt": "a small glowing lantern on a table, dark fantasy",
+            "negative_prompt": st["neg"], "steps": 4, "cfg_scale": st["cfg"],
+            "width": 384, "height": 384, "sampler_name": st["sampler"]}
+    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as http:
+        resp = await http.post(f"{config.sd_base_url}/sdapi/v1/txt2img", json=body)
+        resp.raise_for_status()
+        data = resp.json()
+    if not data.get("images"):
+        raise RuntimeError("пустой ответ SD")
+    return {"ok": True, "provider": "local", "model": f"local:{config.image_style}",
+            "note": "пробная картинка нарисована",
+            "preview": "data:image/png;base64," + data["images"][0][:2_000_000]}
+
+
 async def health_image(prov: str) -> dict[str, Any]:
     """Проверить ветку художника без лишних затрат.
 
     local    — рисует крошечный фонарь 384x384 (бесплатно, ~1 с) и возвращает превью;
+               ждёт своей очереди наравне с ручной картинкой;
     external — только доступность и ключ: GET /models (генерация стоит денег).
     """
     try:
@@ -199,19 +375,7 @@ async def health_image(prov: str) -> dict[str, Any]:
                 resp.raise_for_status()
             return {"ok": True, "provider": prov, "model": config.image_ext_model,
                     "note": "доступность проверена, генерация не запускалась (платно)"}
-        st = STYLES.get(config.image_style, STYLES["zimage"])
-        body = {"prompt": "a small glowing lantern on a table, dark fantasy",
-                "negative_prompt": st["neg"], "steps": 4, "cfg_scale": st["cfg"],
-                "width": 384, "height": 384, "sampler_name": st["sampler"]}
-        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as http:
-            resp = await http.post(f"{config.sd_base_url}/sdapi/v1/txt2img", json=body)
-            resp.raise_for_status()
-            data = resp.json()
-        if not data.get("images"):
-            raise RuntimeError("пустой ответ SD")
-        return {"ok": True, "provider": prov, "model": f"local:{config.image_style}",
-                "note": "пробная картинка нарисована",
-                "preview": "data:image/png;base64," + data["images"][0][:2_000_000]}
+        return await queue.run(_probe_local, kind="health", label="проверка художника")
     except Exception as exc:
         return {"ok": False, "provider": prov, "error": _short(str(exc))}
 

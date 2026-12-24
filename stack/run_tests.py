@@ -20,6 +20,7 @@ COMMANDS = [
     ("ключевые слова лора", [sys.executable, "stack/test_lore.py"]),
     ("цепочка провайдеров", [sys.executable, "stack/test_providers.py"]),
     ("цепочка художника", [sys.executable, "stack/test_images_chain.py"]),
+    ("очередь картинок", [sys.executable, "stack/test_image_queue.py"]),
     ("эндпоинты настроек", [sys.executable, "stack/test_settings_api.py"]),
     ("редактор промптов", [sys.executable, "stack/test_prompts.py"]),
     ("главы и тома памяти", [sys.executable, "stack/test_chapters.py"]),
@@ -31,6 +32,7 @@ COMMANDS = [
     ("человек-мастер", [sys.executable, "stack/test_master_mode.py"]),
     ("сбой хода ничего не теряет", [sys.executable, "stack/test_interrupted.py"]),
     ("сбойный ход на клиенте", ["node", "stack/test_interrupted.js"]),
+    ("очередь картинок на клиенте", ["node", "stack/test_image_queue.js"]),
     ("снимок маршрутов (рефакторинг main.py)", [sys.executable, "stack/test_routes.py"]),
     ("самопроверка тестов (портит и чинит статику)", ["node", "stack/test_static_selfcheck.js"]),
 ]

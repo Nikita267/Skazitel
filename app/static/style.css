@@ -516,6 +516,11 @@ h3 .qbtn { margin-left: 6px; }
 .gallery .last { grid-column: 1 / -1; aspect-ratio: auto; }
 .gallery button { position: relative; }
 .gext { position: absolute; top: 4px; right: 4px; z-index: 1; font-size: 10px; line-height: 1; padding: 2px 5px; border-radius: 8px; background: var(--bg3); border: 1px solid var(--gold-dim); color: var(--gold); }
+/* очередь картинок: что рисует художник и кто ждёт (сама очередь — на сервере) */
+.imgq { margin-top: 10px; padding: 7px 10px; border: 1px dashed var(--border); border-radius: var(--radius-sm); font-size: 12.3px; color: var(--muted); }
+.imgq-line { display: flex; align-items: center; gap: 6px; line-height: 1.7; }
+.imgq-wait { padding-left: 12px; }
+.imgq-wait .qbtn { margin-left: auto; width: auto; padding: 0 4px; }
 .dice-tools { display: flex; flex-wrap: wrap; gap: 6px; }
 .dice-tools button { min-width: 46px; padding: 5px 10px; font-size: 12.8px; font-variant-numeric: tabular-nums; }
 .dicelog { margin-top: 8px; font-size: 12.5px; color: var(--muted); max-height: 108px; overflow-y: auto; font-variant-numeric: tabular-nums; }

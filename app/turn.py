@@ -821,7 +821,7 @@ async def _npc_portrait(game_id: str, npc_name: str) -> None:
         prompt = await translate_scene(
             f"character portrait, {npc_name}: {entry.get('content', '')}")
         meta = await images.generate(game_id, f"fantasy portrait of a character, {prompt}",
-                                     mode="npc")
+                                     mode="npc", kind="npc", label=f"портрет НПС: {npc_name}")
         # генерация шла долго: сейв мог измениться параллельным ходом —
         # перечитываем и вписываем ТОЛЬКО портрет, не затирая чужие изменения
         fresh = storage.load(game_id)

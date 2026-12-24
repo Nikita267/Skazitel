@@ -342,7 +342,7 @@ try:
     async def fake_translate(text):
         return "en"
 
-    async def broken_generate(g, p, m):
+    async def broken_generate(g, p, m, **queue_kw):   # kind/label/job_id — параметры очереди картинок
         raise images.ImageGenError("ни одна ветка не нарисовала — external: HTTP 400 | local: занят")
 
     # эндпоинт /image живёт в app/games.py — патчим его биндинг переводчика
@@ -495,7 +495,7 @@ try:
             storage.save(fresh)
             return "en"
 
-        async def fake_gen(g, p, mode="scene"):
+        async def fake_gen(g, p, mode="scene", **queue_kw):   # kind/label — очередь портрета НПС
             return {"file": "npc_000000_x.png", "prompt": p, "mode": mode, "origin": "local", "ts": ""}
 
         saved_tr, saved_gen = turn_mod.translate_scene, images.generate
