@@ -6,8 +6,11 @@
   - старт: из готовой партии (её мир становится каноном) или флажком в мастере новой;
   - новая партия в кампании получает копию канона — знания мира (с портретами и якорями)
     и кодекс. Знания — копией при старте, а не чтением из кампании на каждом ходе:
-    список знаний партии остаётся тем, что игрок видит и правит.
-Вклад при завершении и границы — пункты 4 и 7; мир в промпте читает turn._history (пункт 3).
+    список знаний партии остаётся тем, что игрок видит и правит;
+  - мир в промпте (world_block): после летописи партии мастер видит летопись мира и
+    наследие прошлых героев — читается с диска при каждом сборе промпта, поэтому свежий
+    для всех партий кампании; вызывает turn._history.
+Вклад при завершении и границы — пункты 4 и 7.
 
 Импорты из games и turn — только внутри функций: те модули сами зовут этот домен
 (create_game, _history), цикл на уровне модулей запрещён.
@@ -23,12 +26,14 @@ from pydantic import BaseModel
 
 from . import anchors, storage
 from .config import config
-from .gm import SETTINGS, MODES
+from .gm import MODES, SETTINGS
 
 router = APIRouter()
 
 CANON_LORE = 50    # предел знаний в партии — как у PUT /lore и импорта карточки
 CANON_CODEX = 60   # предел кодекса партии
+WORLD_CHRONICLE_CHARS = 2400   # бюджет летописи мира в промпте: свежие итоги важнее старых
+LEGACY_ROWS = 12               # сколько героев наследия мастер видит в промпте — последние
 
 
 class StartCampaignReq(BaseModel):
@@ -167,6 +172,75 @@ def seed_party(campaign: dict[str, Any], title: str = "", mode: str = "", length
     add_member(campaign, game)
     storage.save_campaign(campaign)
     return game
+
+
+def _world_chronicle(campaign: dict[str, Any], mine: Any) -> list[str]:
+    """Итоги прошлых партий — строками промпта, по хронологии, в бюджете.
+
+    Берём сfreshих: когда бюджет кончается, более старые итоги остаются за пределами
+    промпта (в кампании они целы). Первый итог длиннее бюджета — режем его одного.
+    """
+    picked: list[str] = []
+    used = 0
+    for row in reversed(campaign.get("chronicle") or []):
+        # запись без id партии — испорченная: её не обновить и не убрать, в промпт не берём
+        if not isinstance(row, dict) or not row.get("game_id") or row.get("game_id") == mine:
+            continue
+        text = str(row.get("text") or "").strip()
+        if not text:
+            continue
+        title = str(row.get("title") or "").strip()[:60]
+        line = f"- {title + ': ' if title else ''}{text}"
+        if used + len(line) > WORLD_CHRONICLE_CHARS:
+            if not picked:
+                picked.append(line[:WORLD_CHRONICLE_CHARS].rstrip())
+            break
+        picked.append(line)
+        used += len(line)
+    picked.reverse()
+    return picked
+
+
+def _legacy_row(hero: dict[str, Any]) -> str:
+    """Строка наследия: «- Имя (раса, класс, N ур.) — судьба · спутники: …» — из того, что есть."""
+    name = str(hero.get("name") or "").strip()[:60]
+    bits = [str(hero.get(k) or "").strip()[:40] for k in ("race", "class")]
+    bits = [b for b in bits if b]
+    level = hero.get("level")
+    if isinstance(level, int) and not isinstance(level, bool) and level > 0:
+        bits.append(f"{min(level, 99)} ур.")
+    head = name + (f" ({', '.join(bits)})" if bits else "")
+    fate = str(hero.get("fate") or "").strip()[:200]
+    mates = hero.get("companions") if isinstance(hero.get("companions"), list) else []
+    mates = [str(x).strip()[:40] for x in mates if str(x).strip()][:6]
+    tail = f" — {fate}" if fate else ""
+    if mates:
+        tail += f" · спутники: {', '.join(mates)}"
+    return f"- {head}{tail}"
+
+
+def world_block(game: dict[str, Any]) -> str:
+    """Мир кампании в промпте мастера: летопись мира и наследие прошлых героев.
+
+    Читается с диска при каждом сборе промпта — свежий для всех партий кампании. Итог и
+    наследие самой партии не показываем: для неё это не прошлое мира, а её собственный
+    путь. Нет файла кампании — пустая строка: партия работает как самостоятельная.
+    """
+    campaign = storage.load_campaign(game.get("campaign_id") or "")
+    if not campaign:
+        return ""
+    blocks: list[str] = []
+    entries = _world_chronicle(campaign, game.get("id"))
+    if entries:
+        blocks.append("ЛЕТОПИСЬ МИРА (итоги прошлых партий этого мира — установленные факты, "
+                      "случившиеся до героя; не пересказывай заново):\n" + "\n".join(entries))
+    heroes = [h for h in campaign.get("legacy") or []
+              if isinstance(h, dict) and h.get("game_id") and h.get("game_id") != game.get("id")
+              and str(h.get("name") or "").strip()]
+    if heroes:
+        blocks.append("НАСЛЕДИЕ ПРОШЛЫХ ГЕРОЕВ (их дела и имена в мире известны; вспоминай, "
+                      "когда это уместно):\n" + "\n".join(_legacy_row(h) for h in heroes[-LEGACY_ROWS:]))
+    return "\n\n".join(blocks)
 
 
 @router.get("/api/campaigns")

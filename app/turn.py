@@ -24,7 +24,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from . import anchors, images, storage
+from . import anchors, campaign, images, storage
 from .achievements import evaluate as evaluate_achievements
 from .config import config
 from .gm import (DICE_MODES, STAT_RU, WordIndex, build_system_prompt, chapter_title as gm_chapter_title,
@@ -183,7 +183,7 @@ async def maybe_summarize(game: dict[str, Any]) -> None:
 
 
 def _history(game: dict[str, Any], action: str = "") -> list[dict[str, str]]:
-    """История для LLM: система + летопись + знания мира + заметка + свежие сообщения.
+    """История для LLM: система + летопись + мир кампании + знания мира + заметка + свежие сообщения.
 
     action — текущий ход игрока (если есть), тоже участвует в матчинге знаний мира.
     """
@@ -191,6 +191,11 @@ def _history(game: dict[str, Any], action: str = "") -> list[dict[str, str]]:
     system = build_system_prompt(game)
     if game.get("chronicle"):
         system += f"\n\nЛЕТОПИСЬ (сжатая память прошлых событий):\n{game['chronicle']}"
+    # мир кампании (летопись мира и наследие прошлых героев) читается с диска на каждом ходе —
+    # у самостоятельной партии и без файла кампании блок пустой
+    world = campaign.world_block(game)
+    if world:
+        system += f"\n\n{world}"
     # знания мира: ключевые слова ищем в последних сообщениях + текущем действии.
     # Окно — с конца: действие игрока стоит последним и не отрезается на длинных репликах
     recent = (" ".join(m["content"] for m in fresh[-6:]) + " " + action)[-4000:]
