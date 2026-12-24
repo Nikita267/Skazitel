@@ -408,6 +408,10 @@ body[data-theme="night"] select {
 
 .swipebar { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-size: 12.3px; color: var(--muted); }
 .swipebar button { width: 26px; height: 22px; padding: 0; }
+/* оборванный ответ мастера: кромка рассказа краснеет, под ним пометка и «Продолжить» */
+.msg.cut .body { border-color: var(--red); }
+.cutbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 6px; font-size: 12.3px; color: var(--red); }
+.cutbar button { margin-left: auto; padding: 3px 10px; font-size: 12.3px; }
 .dice-widget { max-width: 780px; margin: 0 auto 14px; text-align: center; animation: rise .25s ease; }
 .dice-widget .cube {
   display: inline-block; padding: 7px 20px; font-family: var(--serif); font-size: 19px;
@@ -670,6 +674,7 @@ h3 .qbtn { margin-left: 6px; }
 .vn-text em { font-style: italic; }
 .vn-text strong { font-weight: 700; }
 .vn-text blockquote { margin: 0 0 .8em; padding: 4px 12px; font-style: italic; border-left: 2px solid var(--gold-dim); }
+.vn-text .vncut { font-family: var(--sans); font-size: 13.5px; font-style: italic; color: var(--red); margin-top: .9em; }
 .vn-choices { position: relative; z-index: 2; display: flex; flex-direction: column; gap: 8px; width: min(560px, 90vw); margin-bottom: 10px; }
 .vn-choices:empty { display: none; }
 .vn-choices button { justify-content: flex-start; text-align: left; padding: 10px 16px; background: rgba(38, 31, 24, .92); font-size: 14.5px; }

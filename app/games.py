@@ -29,8 +29,8 @@ from .turn import (CHRONICLE_KEEP, _achv_public, _check_achievements, _ensure_ch
                      _ch_id, _ctx_usage, _equip_bonus, _equip_slots, _history,
                      _inventory_cap, _level_for_xp, _lore_keywords, _merge_messages,
                      _norm_hero_sheet, _now, _now_ts, _public_state, _rollback_state,
-                     _roll_d20, _state_snapshot, _split_npc_title, maybe_summarize,
-                     summarize_chunk)
+                     _roll_d20, _set_interrupted, _state_snapshot, _split_npc_title,
+                     maybe_summarize, summarize_chunk)
 router = APIRouter()
 
 
@@ -416,6 +416,8 @@ async def export_story(game_id: str) -> StreamingResponse:
             lines += [f"**▶ {author}:** {m['content']}", ""]
         elif m["role"] == "assistant":
             author = m.get("who") or "Мастер"   # в режиме «вы ведёте» — имя героя
+            if m.get("interrupted"):
+                author += " (оборван)"   # ответ не был дописан — пометка и в экспорте
             lines += [f"**📖 {author}:**", "", m["content"], ""]
         elif m["role"] == "companion":
             lines += [f"**✦ {m.get('name', 'Спутник')}:** {m['content']}", ""]
@@ -508,7 +510,8 @@ async def export_story_html(game_id: str, theme: str = "light") -> Response:
         elif role == "assistant":
             author = m.get("who") or ""   # режим «вы ведёте»: имя героя над репликой
             head = f"<p><b>{html_esc.escape(author)}:</b></p>" if author else ""
-            parts.append(f"<div class='gm'>{head}{_story_markup_to_html(content)}</div>")
+            cut = "<p class='meta'>(оборван)</p>" if m.get("interrupted") else ""
+            parts.append(f"<div class='gm'>{head}{cut}{_story_markup_to_html(content)}</div>")
         elif role == "companion":
             parts.append(f"<p><i>{html_esc.escape(m.get('name', 'Спутник'))}:</i> "
                          f"{html_esc.escape(content)}</p>")
@@ -610,6 +613,13 @@ async def edit_message(game_id: str, idx: int, req: MsgPatchReq) -> dict[str, An
     if new_content != m["content"]:
         m["content"] = new_content
         m["edited"] = True
+        # ручная правка оборванного ответа снимает пометку: игрок закончил его сам
+        _set_interrupted(m, False)
+        # правка — правка показанного варианта: иначе, переключив варианты туда-обратно,
+        # игрок увидел бы прежний текст (а у обрывка — снова пометку)
+        swipes, cur = m.get("swipes") or [], m.get("swipe_id")
+        if swipes and isinstance(cur, int) and 0 <= cur < len(swipes):
+            swipes[cur] = new_content
         storage.save(game)
     return m
 

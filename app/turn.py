@@ -4,7 +4,13 @@
 Вся swipe/merge-семантика живёт здесь: base_len считается после pop()
 заменённого ответа, в swipe-режиме состояние с диска не вливается,
 второй влив правок делается после settle. Изменять аккуратно —
-инварианты неочевидны снаружи (см. тесты T13/T33)."""
+инварианты неочевидны снаружи (см. тесты T13/T33).
+
+Сбой хода ничего не теряет: что мастер успел написать до обрыва, попадает
+в сейв сообщением с пометкой «оборван» (interrupted) — эффекты из такого
+текста ещё не извлекались, «Продолжить» рассчитывает его целиком. Без
+единого токена ход не записывается вовсе. Инвариант: пометка стоит только
+у текста, ни одно изменение состояния из которого не применено."""
 from __future__ import annotations
 
 import asyncio
@@ -235,6 +241,47 @@ def _merge_messages(fresh: dict[str, Any] | None, base_len: int,
     return fm + game_msgs[base_len:]
 
 
+def _set_interrupted(msg: dict[str, Any], on: bool) -> None:
+    """Поставить/снять пометку «оборван» у ТЕКУЩЕГО варианта ответа мастера.
+
+    Пометка живёт на варианте, а не на сообщении: после перегенерации обрывок
+    остаётся одним из вариантов, и при возврате к нему стрелками она (вместе
+    с «Продолжить», рассчитывающим весь текст) должна вернуться.
+    interrupted — пометка текущего варианта (её читают клиент и экспорт),
+    interrupted_swipes — номера оборванных вариантов.
+    """
+    swipes = msg.get("swipes") or []
+    cur = msg.get("swipe_id")
+    cur = (len(swipes) - 1 if swipes else 0) if cur is None else int(cur)
+    cuts = [i for i in msg.get("interrupted_swipes") or []
+            if 0 <= i < max(1, len(swipes)) and i != cur]
+    if on:
+        cuts.append(cur)
+    if cuts:
+        msg["interrupted_swipes"] = sorted(cuts)
+        if cur in cuts:
+            msg["interrupted"] = True
+        else:
+            msg.pop("interrupted", None)
+    else:
+        msg.pop("interrupted_swipes", None)
+        msg.pop("interrupted", None)
+
+
+def _cut_variants(old: dict[str, Any]) -> list[int]:
+    """Номера оборванных вариантов, которые перегенерация уносит в новое
+    сообщение: прежние варианты сохраняются — их пометки тоже."""
+    if old.get("interrupted"):
+        _set_interrupted(old, True)   # пометка могла достаться от сейва без списка вариантов
+    return list(old.get("interrupted_swipes") or [])
+
+
+def _cut_separator(text: str) -> str:
+    """Чем приклеить дописанное к оборванному тексту: обрыв посреди фразы
+    склеиваем пробелом (иначе разрыв слова станет новым абзацем)."""
+    return "\n\n" if not text or text[-1] in ".!?…»\"" else " "
+
+
 @router.post("/api/games/{game_id}/turn")
 async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> StreamingResponse:
     game = storage.load(game_id)
@@ -252,12 +299,83 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
     base_len = len(game["messages"])  # для влива правок, сделанных во время генерации
 
     async def stream() -> AsyncIterator[str]:
+        parts: list[str] = []                   # что мастер успел написать до сбоя
+        old_swipes: list[str] | None = None
+        new_msg: dict[str, Any] | None = None   # ответ мастера этого хода
+        saved = False                           # ход уже в сейве целиком
+
+        def merge_fresh() -> None:
+            """Влить прямые правки игрока, сделанные во время генерации (квесты/
+            инвентарь/очки/заметка/спутник/откат), — ход их не затирает."""
+            fresh = storage.load(game_id)
+            if not fresh:
+                return
+            fchar = fresh.get("character") or {}
+            # в swipe-режиме состояние с диска НЕ вливаем вовсе: его уже
+            # откатил _rollback_state — иначе варианты фармили бы уровень/
+            # инвентарь/лут/квесты отвергнутого ответа
+            merge_keys: tuple[str, ...] = ()
+            if old_swipes is None:
+                merge_keys = ("inventory", "stat_points", "level", "max_hp",
+                              "equipment", "pending_loot")
+            for key in merge_keys:
+                if key in fchar:
+                    game["character"][key] = fchar[key]
+            if old_swipes is None:
+                game["quests"] = fresh.get("quests") or game["quests"]
+            if fresh.get("authors_note") is not None:
+                game["authors_note"] = fresh["authors_note"]
+            for key in ("companion", "favorite", "status"):
+                if key in fresh:
+                    game[key] = fresh[key]
+            # правки стоп-тем/памяти, сделанные во время генерации, не затираем
+            for key in ("taboos", "memory_prompt", "chapter_size"):
+                if key in fresh:
+                    game[key] = fresh[key]
+            # правки знаний мира, сделанные во время генерации, не затираем
+            if isinstance(fresh.get("lore"), list):
+                known = {str(e.get("title", "")).lower() for e in fresh["lore"] if isinstance(e, dict)}
+                game["lore"] = list(fresh["lore"]) + [e for e in game.get("lore", [])
+                                                     if str(e.get("title", "")).lower() not in known]
+            game["messages"] = _merge_messages(fresh, base_len, game["messages"], old_swipes)
+
+        def save_cut() -> bool:
+            """Сбой посреди ответа: сохранить действие игрока и обрывок.
+
+            Обрывок — обычное сообщение мастера с пометкой «оборван»: эффекты
+            из него не извлекались, «Продолжить» рассчитает весь текст целиком,
+            а state_before хранит состояние на момент записи. В swipe-режиме
+            ничего не пишем — прежний ответ остаётся целым. Без единого токена
+            ход не записывается вовсе (клиент вернёт действие в поле ввода).
+            """
+            nonlocal new_msg, saved
+            text = "".join(parts).strip()
+            if saved or old_swipes is not None or not text:
+                return False
+            try:
+                merge_fresh()   # правки, сделанные во время сбойного ответа, — как в успешном ходе
+                if new_msg is None:
+                    new_msg = {"role": "assistant", "content": text, "ts": _now()}
+                    game["messages"].append(new_msg)
+                else:
+                    # ответ дописан целиком, сбой случился уже в итогах хода:
+                    # применённую часть состояния отматываем — эффекты применит
+                    # «Продолжить», иначе они насчитались бы дважды
+                    _rollback_state(game, new_msg)
+                _set_interrupted(new_msg, True)
+                new_msg["state_before"] = _state_snapshot(game)
+                storage.save(game)
+            except Exception:  # noqa: BLE001 — сейв не записался: клиент покажет причину сбоя
+                return False
+            saved = True
+            return True
+
         try:
             mode = game.get("mode", "classic")
-            old_swipes: list[str] | None = None
             yield _sse("phase", {"phase": "memory"})
             await maybe_summarize(game)
 
+            old_cuts: list[int] = []   # оборванные варианты заменяемого ответа
             if _swipe_mode:
                 # свайп: убираем старый ответ из вида модели, его варианты сохраняем;
                 # изменения состояния старого варианта откатываем — иначе опыт/урон
@@ -265,6 +383,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                 old = game["messages"].pop()
                 _rollback_state(game, old)
                 old_swipes = old.get("swipes") or [old["content"]]
+                old_cuts = _cut_variants(old)
                 # срез влива считаем ПОСЛЕ выталкивания: иначе свежий сейв вернёт
                 # заменённый ответ в историю, и дубликаты накопятся (по одному на свайп)
                 nonlocal base_len
@@ -320,57 +439,28 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                                     "content": f"[Спутник {companion['name']}]: {act}"})
 
             yield _sse("phase", {"phase": "narrate"})
-            narrative_parts: list[str] = []
             budget = LENGTH_TOKENS.get(game.get("length", "normal"), 650)
             sampler = game.get("sampler") or {}
             async for chunk in llm.chat_stream(
                     history, max_tokens=budget,
                     temperature=sampler.get("temperature"),
                     top_p=sampler.get("top_p")):
-                narrative_parts.append(chunk)
+                parts.append(chunk)
                 yield _sse("token", {"text": chunk})
 
-            narrative = "".join(narrative_parts).strip()
+            narrative = "".join(parts).strip()
+            # генерация шла долго: влить прямые правки игрока (квесты/инвентарь/
+            # очки/заметка/спутник/откат), сделанные во время стрима — ход их не затирает
+            merge_fresh()
             if old_swipes is not None:
                 # вернуть сообщение с расширенным списком вариантов
                 swipes = old_swipes + [narrative]
                 new_msg = {"role": "assistant", "content": narrative, "ts": _now(),
                            "swipes": swipes, "swipe_id": len(swipes) - 1}
+                if old_cuts:
+                    new_msg["interrupted_swipes"] = old_cuts   # обрывок остался вариантом
             else:
                 new_msg = {"role": "assistant", "content": narrative, "ts": _now()}
-
-            # генерация шла долго: влить прямые правки игрока (квесты/инвентарь/
-            # очки/заметка/спутник/откат), сделанные во время стрима — ход их не затирает
-            fresh = storage.load(game_id)
-            if fresh:
-                fchar = fresh.get("character") or {}
-                # в swipe-режиме состояние с диска НЕ вливаем вовсе: его уже
-                # откатил _rollback_state — иначе варианты фармили бы уровень/
-                # инвентарь/лут/квесты отвергнутого ответа
-                merge_keys: tuple[str, ...] = ()
-                if old_swipes is None:
-                    merge_keys = ("inventory", "stat_points", "level", "max_hp",
-                                  "equipment", "pending_loot")
-                for key in merge_keys:
-                    if key in fchar:
-                        game["character"][key] = fchar[key]
-                if old_swipes is None:
-                    game["quests"] = fresh.get("quests") or game["quests"]
-                if fresh.get("authors_note") is not None:
-                    game["authors_note"] = fresh["authors_note"]
-                for key in ("companion", "favorite", "status"):
-                    if key in fresh:
-                        game[key] = fresh[key]
-                # правки стоп-тем/памяти, сделанные во время генерации, не затираем
-                for key in ("taboos", "memory_prompt", "chapter_size"):
-                    if key in fresh:
-                        game[key] = fresh[key]
-                # правки знаний мира, сделанные во время генерации, не затираем
-                if isinstance(fresh.get("lore"), list):
-                    known = {str(e.get("title", "")).lower() for e in fresh["lore"] if isinstance(e, dict)}
-                    game["lore"] = list(fresh["lore"]) + [e for e in game.get("lore", [])
-                                                         if str(e.get("title", "")).lower() not in known]
-                game["messages"] = _merge_messages(fresh, base_len, game["messages"], old_swipes)
             game["messages"].append(new_msg)
             # снапшот состояния ДО применения — для отката свайпами/перегенерацией
             new_msg["state_before"] = _state_snapshot(game)
@@ -405,6 +495,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                     game["lore"] = list(fresh2["lore"]) + [e for e in game.get("lore", [])
                                                          if str(e.get("title", "")).lower() not in known]
             storage.save(game)
+            saved = True
             # авто-портрет нового НПС (в фоне, без блокировки ответа)
             if new_npc_titles and config.auto_npc_portraits:
                 _bg(_npc_portrait(game["id"], new_npc_titles[0]))
@@ -419,10 +510,26 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             for d in await _check_achievements():
                 yield _sse("achievement", {"id": d["id"], "title": d["title"], "desc": d["desc"]})
             yield _sse("done", {"messages": len(game["messages"])})
-        except LLMError as exc:
-            yield _sse("error", {"detail": str(exc)})
-        except Exception as exc:  # noqa: BLE001
-            yield _sse("error", {"detail": f"непредвиденная ошибка: {exc}"})
+        except (asyncio.CancelledError, GeneratorExit):
+            # клиент ушёл посреди стрима (закрыл вкладку, уснул ноутбук): ответ
+            # слать уже некому, но написанное до обрыва обязано попасть в сейв
+            save_cut()
+            raise
+        except Exception as exc:  # noqa: BLE001 — LLMError и непредвиденное: после начала
+            # стрима ошибку отдаём только событием, а написанное до сбоя — в сейв
+            detail = str(exc) if isinstance(exc, LLMError) else f"непредвиденная ошибка: {exc}"
+            if save_cut():
+                # обрывок стал ходом в сейве — достижения пересчитываются по сейвам;
+                # их сбой не должен глотать причину оборванного ответа
+                try:
+                    fresh = await _check_achievements()
+                except Exception:  # noqa: BLE001
+                    fresh = []
+                for d in fresh:
+                    yield _sse("achievement", {"id": d["id"], "title": d["title"], "desc": d["desc"]})
+                yield _sse("error", {"detail": detail, "interrupted": True})
+            else:
+                yield _sse("error", {"detail": detail})
 
     return StreamingResponse(stream(), media_type="text/event-stream")
 
@@ -786,6 +893,11 @@ async def swipe(game_id: str, n: int) -> dict[str, Any]:
         raise HTTPException(404, f"вариант {n} из {len(swipes)} не существует")
     last["content"] = swipes[n]
     last["swipe_id"] = n
+    # обрывок — один из вариантов: вместе с ним возвращается и пометка
+    if n in (last.get("interrupted_swipes") or []):
+        last["interrupted"] = True
+    else:
+        last.pop("interrupted", None)
     storage.save(game)
     return {"swipe_id": n, "total": len(swipes), "content": last["content"]}
 
@@ -803,85 +915,172 @@ async def continue_turn(game_id: str) -> StreamingResponse:
         raise HTTPException(400, "продолжать можно только ответ мастера")
 
     async def stream() -> AsyncIterator[str]:
-        try:
-            base_len = len(game["messages"])  # для влива правок, сделанных во время продолжения
-            await maybe_summarize(game)
-            history = _history(game)  # заканчивается сообщением мастера
-            parts: list[str] = []
-            budget = max(200, LENGTH_TOKENS.get(game.get("length", "normal"), 650) // 2)
-            async for chunk in llm.chat_stream(history, max_tokens=budget):
-                parts.append(chunk)
-                yield _sse("token", {"text": chunk})
-            continuation = "".join(parts).strip()
-            if continuation:
-                # ПЕРЕД мутациями вливаем правки игрока, сделанные за время стрима:
-                # продолжение дописывается в СВЕЖУЮ версию последней реплики (срез
-                # сообщений из /turn здесь неприменим — новое сообщение не создаётся,
-                # а срез по base_len затирал бы только что дописанный текст)
-                fresh = storage.load(game_id)
-                if fresh:
-                    fchar = fresh.get("character") or {}
-                    for key in ("inventory", "stat_points", "level", "max_hp", "equipment", "pending_loot"):
-                        if key in fchar:
-                            game["character"][key] = fchar[key]
-                    game["quests"] = fresh.get("quests") or game["quests"]
-                    if fresh.get("authors_note") is not None:
-                        game["authors_note"] = fresh["authors_note"]
-                    for key in ("companion", "favorite", "status", "taboos", "memory_prompt", "chapter_size"):
-                        if key in fresh:
-                            game[key] = fresh[key]
-                    if isinstance(fresh.get("lore"), list):
-                        known = {str(e.get("title", "")).lower() for e in fresh["lore"] if isinstance(e, dict)}
-                        game["lore"] = list(fresh["lore"]) + [e for e in game.get("lore", [])
-                                                             if str(e.get("title", "")).lower() not in known]
-                    fmsgs = fresh.get("messages") or []
-                    if fmsgs and fmsgs[-1].get("role") == "assistant":
-                        # правки игрока выше + его же правка последней реплики — к ней и допишем
-                        game["messages"] = fmsgs
-                    # последнюю реплику удалили/заменили за время стрима: остаёмся на своей
-                last = game["messages"][-1]
-                last["content"] = (last["content"].rstrip() + "\n\n" + continuation)
-                state = await extract_state(continuation)
-                char = game["character"]
-                if game.get("mode", "classic") != "novel":
-                    char["hp"] = max(0, min(char["max_hp"], char["hp"] + _int(state.get("hp_change", 0))))
-                char["gold"] = max(0, char["gold"] + _int(state.get("gold_change", 0)))
-                # находки продолжения — туда же, куда обычного хода: в pending
-                pending = char.setdefault("pending_loot", [])
-                for item in state.get("inventory_add", []):
-                    s = str(item).strip()[:60]
-                    if s and s not in char.get("inventory", []) and s not in pending \
-                            and len(pending) < 10:
-                        pending.append(s)
-                died = False
-                if game.get("mode", "classic") != "novel":
-                    # продолжение тоже приносит опыт и может поднять уровень
-                    game["xp"] = game.get("xp", 0) + _int(state.get("xp_award", 0))
-                    new_level = _level_for_xp(game["xp"])
-                    old_level = int(char.get("level") or 1)
-                    died = char["hp"] <= 0     # смерть фиксируем ДО хила уровня
-                    if new_level > old_level:
-                        gained = new_level - old_level
-                        char["level"] = new_level
-                        char["max_hp"] = min(60, int(char["max_hp"]) + 3 * gained)
-                        if not died:            # мёртвого хил уровня не поднимает (как в ходе)
-                            char["hp"] = min(char["max_hp"], int(char["hp"]) + 3 * gained)
-                        char["stat_points"] = int(char.get("stat_points") or 0) + gained
-                        yield _sse("levelup", {"level": new_level})
-                storage.save(game)
-                yield _sse("state", _public_state(game))
-                if died:
-                    yield _sse("death", {"name": char.get("name", "Герой")})
+        parts: list[str] = []      # дописанное: при сбое оно остаётся в сейве
+        kept = False               # дописанное уже записано в сейв
+
+        def merge_fresh() -> None:
+            """Влить правки игрока, сделанные за время стрима: продолжение
+            дописывается в СВЕЖУЮ версию последней реплики (срез сообщений из
+            /turn здесь неприменим — новое сообщение не создаётся, а срез по
+            базе затирал бы только что дописанный текст)."""
+            fresh = storage.load(game_id)
+            if not fresh:
+                return
+            fchar = fresh.get("character") or {}
+            for key in ("inventory", "stat_points", "level", "max_hp", "equipment", "pending_loot"):
+                if key in fchar:
+                    game["character"][key] = fchar[key]
+            game["quests"] = fresh.get("quests") or game["quests"]
+            if fresh.get("authors_note") is not None:
+                game["authors_note"] = fresh["authors_note"]
+            for key in ("companion", "favorite", "status", "taboos", "memory_prompt", "chapter_size"):
+                if key in fresh:
+                    game[key] = fresh[key]
+            if isinstance(fresh.get("lore"), list):
+                known = {str(e.get("title", "")).lower() for e in fresh["lore"] if isinstance(e, dict)}
+                game["lore"] = list(fresh["lore"]) + [e for e in game.get("lore", [])
+                                                     if str(e.get("title", "")).lower() not in known]
+            fmsgs = fresh.get("messages") or []
+            if fmsgs and fmsgs[-1].get("role") == "assistant":
+                # правки игрока выше + его же правка последней реплики — к ней и допишем
+                game["messages"] = fmsgs
+            # последнюю реплику удалили/заменили за время стрима: остаёмся на своей
+
+        def save_cut() -> bool:
+            """Сбой посреди дописывания: написанное остаётся в сейве с пометкой «оборван»."""
+            nonlocal kept
+            text = "".join(parts).strip()
+            if kept or not text:
+                return False
+            merge_fresh()
+            last = game["messages"][-1]
+            if last.get("interrupted"):
+                # оборванное сообщение так и осталось оборванным: эффекты всего
+                # текста по-прежнему не извлечены — их рассчитает следующий «Продолжить»
+                last["content"] = last["content"].rstrip() + _cut_separator(last["content"]) + text
             else:
+                # обычный ответ уже учтён в состоянии (урон и опыт начислены ходом):
+                # пометить дописанное на нём нельзя — «Продолжить» применил бы
+                # эффекты ответа второй раз. Дописанное становится отдельным
+                # оборванным сообщением.
+                cut = {"role": "assistant", "content": text, "ts": _now()}
+                _set_interrupted(cut, True)
+                game["messages"].append(cut)
+                cut["state_before"] = _state_snapshot(game)
+            storage.save(game)
+            kept = True
+            return True
+
+        try:
+            fail: str | None = None   # сбой стрима; написанное до него — в сейве
+            try:
+                await maybe_summarize(game)
+                history = _history(game)  # заканчивается сообщением мастера
+                budget = max(200, LENGTH_TOKENS.get(game.get("length", "normal"), 650) // 2)
+                async for chunk in llm.chat_stream(history, max_tokens=budget):
+                    parts.append(chunk)
+                    yield _sse("token", {"text": chunk})
+            except (asyncio.CancelledError, GeneratorExit):
+                save_cut()   # клиент ушёл посреди стрима — дописанное не теряется
+                raise
+            except Exception as exc:  # noqa: BLE001 — после заголовков HTTP ошибку отдаём только событием
+                fail = str(exc) if isinstance(exc, LLMError) else f"сбой продолжения: {exc}"
+
+            text = "".join(parts).strip()
+            if fail:
+                if save_cut():
+                    yield _sse("error", {"detail": fail, "interrupted": True})
+                else:
+                    yield _sse("error", {"detail": fail})   # мастер не ответил вовсе: ничего не меняется
+                return
+            if not text:
                 storage.save(game)
                 yield _sse("state", _public_state(game))
+                yield _sse("done", {"continued": True})
+                return
+
+            merge_fresh()
+            base = game["messages"][-1]
+            if base.get("interrupted"):
+                # оборванный ответ дописан: пометка снимается, а состояние (урон,
+                # опыт, находки, квесты) извлекается из ВСЕГО текста — обрывок
+                # вместе с дописанным: из обрывка до сих пор ничего не применено
+                full = base["content"].rstrip() + _cut_separator(base["content"]) + text
+                state = await extract_state(full)
+                merge_fresh()   # извлечение шло долго: правки игрока за это окно не затираем
+                last = game["messages"][-1]
+                last["content"] = last["content"].rstrip() + _cut_separator(last["content"]) + text
+                _set_interrupted(last, False)
+                # ничего из этого текста ещё не применено: снимок — состояние до его эффектов
+                last["state_before"] = _state_snapshot(game)
+                died, leveled_to = _apply_state_changes(game, state)
+                new_npc_titles = _apply_npc_lore(game, state)
+                _apply_codex(game, state)
+                _maybe_new_chapter(game, last["content"])
+                storage.save(game)
+                kept = True
+                if new_npc_titles and config.auto_npc_portraits:
+                    _bg(_npc_portrait(game_id, new_npc_titles[0]))
+                yield _sse("state", _public_state(game, scene_en=state.get("scene_en", ""),
+                                                  ctx=_ctx_usage(game), new_lore=new_npc_titles))
+                if leveled_to:
+                    yield _sse("levelup", {"level": leveled_to})
+                if died:
+                    yield _sse("death", {"name": game["character"].get("name", "Герой")})
+                yield _sse("done", {"continued": True})
+                return
+
+            # обычный ответ: дописанное учитывается само по себе (ответ уже применён ходом).
+            # Извлечение — до влива правок и правки текста: до записи сейва не остаётся
+            # окна, в котором отмены клиента могли бы застать полудописанную реплику
+            state = await extract_state(text)
+            merge_fresh()
+            last = game["messages"][-1]
+            last["content"] = (last["content"].rstrip() + "\n\n" + text)
+            char = game["character"]
+            if game.get("mode", "classic") != "novel":
+                char["hp"] = max(0, min(char["max_hp"], char["hp"] + _int(state.get("hp_change", 0))))
+            char["gold"] = max(0, char["gold"] + _int(state.get("gold_change", 0)))
+            # находки продолжения — туда же, куда обычного хода: в pending
+            pending = char.setdefault("pending_loot", [])
+            for item in state.get("inventory_add", []):
+                s = str(item).strip()[:60]
+                if s and s not in char.get("inventory", []) and s not in pending \
+                        and len(pending) < 10:
+                    pending.append(s)
+            died = False
+            leveled_to = 0
+            if game.get("mode", "classic") != "novel":
+                # продолжение тоже приносит опыт и может поднять уровень
+                game["xp"] = game.get("xp", 0) + _int(state.get("xp_award", 0))
+                new_level = _level_for_xp(game["xp"])
+                old_level = int(char.get("level") or 1)
+                died = char["hp"] <= 0     # смерть фиксируем ДО хила уровня
+                if new_level > old_level:
+                    gained = new_level - old_level
+                    char["level"] = new_level
+                    char["max_hp"] = min(60, int(char["max_hp"]) + 3 * gained)
+                    if not died:            # мёртвого хил уровня не поднимает (как в ходе)
+                        char["hp"] = min(char["max_hp"], int(char["hp"]) + 3 * gained)
+                    char["stat_points"] = int(char.get("stat_points") or 0) + gained
+                    leveled_to = new_level
+            storage.save(game)
+            kept = True
+            if leveled_to:
+                yield _sse("levelup", {"level": leveled_to})
+            yield _sse("state", _public_state(game))
+            if died:
+                yield _sse("death", {"name": char.get("name", "Герой")})
             yield _sse("done", {"continued": True})
-        except LLMError as exc:
-            yield _sse("error", {"detail": str(exc)})
+        except (asyncio.CancelledError, GeneratorExit):
+            save_cut()   # клиент ушёл во время расчёта итогов — дописанное не теряется
+            raise
         except Exception as exc:   # после заголовков HTTP ошибку отдаём только событием
-            yield _sse("error", {"detail": f"сбой продолжения: {exc}"})
-        except Exception as exc:   # после заголовков HTTP ошибку отдаём только событием
-            yield _sse("error", {"detail": f"сбой продолжения: {exc}"})
+            # сбой в итогах продолжения: дописанное всё равно остаётся в сейве
+            if save_cut():
+                yield _sse("error", {"detail": f"сбой продолжения: {exc}", "interrupted": True})
+            else:
+                yield _sse("error", {"detail": f"сбой продолжения: {exc}"})
 
     return StreamingResponse(stream(), media_type="text/event-stream")
 
@@ -909,6 +1108,7 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
         raise HTTPException(400, "сначала создайте героя — им будет играть ИИ")
     scene = req.scene.strip()
     old_swipes: list[str] | None = None
+    old_cuts: list[int] = []   # оборванные варианты заменяемой реплики
     if _swipe_mode:
         if not game["messages"] or game["messages"][-1].get("role") != "assistant":
             raise HTTPException(400, "нечего перегенерировать")
@@ -919,6 +1119,7 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
         old = game["messages"].pop()
         _rollback_state(game, old)
         old_swipes = old.get("swipes") or [old["content"]]
+        old_cuts = _cut_variants(old)
     elif not scene:
         raise HTTPException(400, "пустая сцена")
     base_len = len(game["messages"])  # для влива правок, сделанных во время генерации
@@ -952,6 +1153,27 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
         g["messages"] = _merge_messages(fresh, base_len, g["messages"], old_swipes)
 
     async def stream() -> AsyncIterator[str]:
+        hero_msg: dict[str, Any] | None = None   # реплика ИИ-героя этого хода
+        saved = False                            # ход уже в сейве целиком
+
+        def save_cut() -> bool:
+            """Сбой после реплики героя: сцена и реплика остаются в сейве, реплика —
+            с пометкой «оборван» (её итоги не подведены). В swipe-режиме ничего не
+            пишем — прежняя реплика остаётся целой. Без реплики ход не записывается."""
+            nonlocal saved
+            if saved or _swipe_mode or hero_msg is None:
+                return False
+            try:
+                _rollback_state(game, hero_msg)   # итоги могли подвестись частично — отматываем
+                _merge_fresh(game)
+                _set_interrupted(hero_msg, True)
+                hero_msg["state_before"] = _state_snapshot(game)
+                storage.save(game)
+            except Exception:  # noqa: BLE001 — сейв не записался: клиент покажет причину сбоя
+                return False
+            saved = True
+            return True
+
         try:
             if not _swipe_mode:
                 yield _sse("phase", {"phase": "master"})
@@ -975,12 +1197,14 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
             hero_name = game["character"].get("name", "Герой")
             if old_swipes is not None:
                 swipes = old_swipes + [action]
-                new_msg = {"role": "assistant", "content": action, "ts": _now(),
-                           "who": hero_name, "swipes": swipes, "swipe_id": len(swipes) - 1}
+                hero_msg = {"role": "assistant", "content": action, "ts": _now(),
+                            "who": hero_name, "swipes": swipes, "swipe_id": len(swipes) - 1}
+                if old_cuts:
+                    hero_msg["interrupted_swipes"] = old_cuts   # обрывок остался вариантом
             else:
-                new_msg = {"role": "assistant", "content": action, "ts": _now(),
-                           "who": hero_name}
-            game["messages"].append(new_msg)
+                hero_msg = {"role": "assistant", "content": action, "ts": _now(),
+                            "who": hero_name}
+            game["messages"].append(hero_msg)
             yield _sse("hero", {"name": hero_name, "action": action})
 
             # спутник героя отыгрывает свой ход (если есть) — как в обычном ходу
@@ -1003,13 +1227,14 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
                                    if x.get("role") == "user" and x.get("who") == "Мастер"), "")
             state = await extract_state(scene_text + "\n" + action)
             _merge_fresh(game)
-            new_msg["state_before"] = _state_snapshot(game)
+            hero_msg["state_before"] = _state_snapshot(game)
             died, leveled_to = _apply_state_changes(game, state)
             new_npc_titles = _apply_npc_lore(game, state)
             _apply_codex(game, state)
             ctx = _ctx_usage(game)
             _maybe_new_chapter(game, action)
             storage.save(game)
+            saved = True
             if new_npc_titles and config.auto_npc_portraits:
                 _bg(_npc_portrait(game_id, new_npc_titles[0]))
             yield _sse("state", _public_state(game, scene_en=state.get("scene_en", ""),
@@ -1021,9 +1246,15 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
             for d in await _check_achievements():
                 yield _sse("achievement", {"id": d["id"], "title": d["title"], "desc": d["desc"]})
             yield _sse("done", {"messages": len(game["messages"])})
-        except LLMError as exc:
-            yield _sse("error", {"detail": str(exc)})
-        except Exception as exc:  # noqa: BLE001
-            yield _sse("error", {"detail": f"непредвиденная ошибка: {exc}"})
+        except (asyncio.CancelledError, GeneratorExit):
+            # клиент ушёл посреди хода: ответ слать некому, сцена и реплика — в сейв
+            save_cut()
+            raise
+        except Exception as exc:  # noqa: BLE001 — LLMError и непредвиденное
+            detail = str(exc) if isinstance(exc, LLMError) else f"непредвиденная ошибка: {exc}"
+            if save_cut():
+                yield _sse("error", {"detail": detail, "interrupted": True})
+            else:
+                yield _sse("error", {"detail": detail})
 
     return StreamingResponse(stream(), media_type="text/event-stream")
