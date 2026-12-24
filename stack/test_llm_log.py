@@ -207,6 +207,14 @@ def t_record():
     check("JSON-вызов записан: роль судьи, ответ — тем JSON, что вернул вызов",
           res == {"ok": 1} and e.get("role") == "judge" and e.get("title") and llm_log.get(e.get("id"))["answer"] == '{"ok": 1}',
           f"{e}")
+    check("JSON-вызов: кто ответил и какой моделью — как у стрима (в живом журнале модель была пуста)",
+          e.get("provider") == "external" and e.get("model") == "gpt-test", f"{e}")
+    with json_legs(BAD, GOOD):        # внешняя вернула не JSON — ответила локальная
+        res, _ = js("judge", messages=[{"role": "user", "content": "судья"}])
+    e = llm_log.entries()[1] if len(llm_log.entries()) > 1 else {}
+    check("JSON-вызов: ответила запасная — в журнале локальная ветка и имя её модели",
+          res == {"ok": 1} and e.get("provider") == "local"
+          and isinstance(e.get("model"), str) and bool(e.get("model")), f"{e}")
     check("порядок — по каталогу ролей: рассказчик раньше судьи", roles() == ["narrator", "judge"], str(roles()))
 
 

@@ -177,9 +177,12 @@ def _collect(report, **kw):
 
 
 def t_llm_report():
+    from app import models_detect as md
     snap = (config.config.llm_provider, config.config.hybrid_text_primary,
             config.config.external_base_url, config.config.external_model, config.config.llm_model,
             llm._local_session, llm._external_session, llm._reasoning_off, llm.last_provider)
+    real_pick = md.PICK_PATH
+    md.PICK_PATH = TMP / "models_pick.json"   # без pick — имя локальной модели из конфига, как в CI
     try:
         config.config.llm_provider, config.config.hybrid_text_primary = "hybrid", "external"
         config.config.external_base_url, config.config.external_model = "https://api.example.com/v1", "gpt-test"
@@ -215,6 +218,19 @@ def t_llm_report():
         check("отчёт: сбой первой ветки записан", len(rep.get("errors") or []) == 1
               and rep["errors"][0].startswith("external:"), str(rep.get("errors")))
 
+        # имя локальной модели — та, что загрузил лаунчер или горячая смена (pick),
+        # а не устаревшее поле config.llm_model: его при смене модели никто не обновляет
+        md.PICK_PATH.write_text(json.dumps({"text": "loaded-by-launcher.gguf"}), encoding="utf-8")
+        rep = {}
+        out = _collect(rep)
+        check("отчёт: локальная модель — загруженная движком (pick лаунчера), а не поле конфига",
+              (out, rep.get("provider"), rep.get("model")) == ("локальный ответ", "local", "loaded-by-launcher.gguf"),
+              str(rep))
+        md.PICK_PATH.unlink()
+        rep = {}
+        _collect(rep)
+        check("отчёт: pick нет — имя локальной модели из config.llm_model", rep.get("model") == "local-model", str(rep))
+
         llm._local_session = lambda: _fake(local_500)
         rep = {}
         raised = ""
@@ -248,6 +264,7 @@ def t_llm_report():
         (config.config.llm_provider, config.config.hybrid_text_primary,
          config.config.external_base_url, config.config.external_model, config.config.llm_model,
          llm._local_session, llm._external_session, llm._reasoning_off, llm.last_provider) = snap
+        md.PICK_PATH = real_pick
 
 
 # ---------- ход: пометка в сейве ----------
