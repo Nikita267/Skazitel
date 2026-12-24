@@ -9,9 +9,14 @@
 (временный saves_dir, фейковый адрес внешней ветки). Сторож снимает файл до
 прогона и сверяет после каждого набора: виновник назван по имени, файл возвращён,
 прогон красный.
+
+С ним сторожится saves/usage.json — расход за день и статистика веток: со сцены 2
+каждый вызов модели пишет их на диск, и набор, не уведший saves_dir во временный
+каталог, оставляет в пользовательской статистике тестовые цифры.
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -22,27 +27,58 @@ ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config.json"
 
 
-def _config_state() -> bytes | None:
+def _read(path: Path) -> bytes | None:
     try:
-        return CONFIG.read_bytes()
+        return path.read_bytes()
     except OSError:
         return None
 
 
-def _config_guard(before: bytes | None) -> str:
-    """Вернуть config.json к состоянию до прогона; непустая строка — что случилось."""
-    now = _config_state()
+def _usage_path(config_bytes: bytes | None) -> Path:
+    """Настоящий usage.json лежит в saves_dir конфига — как его читает приложение:
+    относительный путь считается от корня проекта (оттуда запускаются наборы),
+    отсутствующий или битый конфиг даёт каталог по умолчанию."""
+    try:
+        root = Path(json.loads(config_bytes or b"{}").get("saves_dir") or "saves")
+    except (ValueError, TypeError, AttributeError):
+        root = Path("saves")
+    return (root if root.is_absolute() else ROOT / root) / "usage.json"
+
+
+USAGE = _usage_path(_read(CONFIG))
+
+
+def _restore(path: Path, before: bytes | None, what: str) -> str:
+    """Вернуть файл к состоянию до прогона; непустая строка — что случилось."""
+    now = _read(path)
     if now == before:
         return ""
-    what = "создал" if before is None else ("стер" if now is None else "перезаписал")
+    did = "создал" if before is None else ("стер" if now is None else "перезаписал")
     try:
         if before is None:
-            CONFIG.unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
         else:
-            CONFIG.write_bytes(before)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(before)
     except OSError as exc:
-        return f"тест {what} настоящий config.json и вернуть его не вышло ({exc})"
-    return f"тест {what} настоящий config.json — файл возвращён к состоянию до прогона"
+        return f"тест {did} {what} и вернуть его не вышло ({exc})"
+    return f"тест {did} {what} — файл возвращён к состоянию до прогона"
+
+
+def _config_state() -> bytes | None:
+    return _read(CONFIG)
+
+
+def _config_guard(before: bytes | None) -> str:
+    return _restore(CONFIG, before, "настоящий config.json")
+
+
+def _usage_state() -> bytes | None:
+    return _read(USAGE)
+
+
+def _usage_guard(before: bytes | None) -> str:
+    return _restore(USAGE, before, "настоящий usage.json (расход за день и статистика веток)")
 
 COMMANDS = [
     ("целостность UI", ["node", "stack/test_static.js"]),
@@ -76,7 +112,7 @@ COMMANDS = [
     ("журнал запросов на клиенте", ["node", "stack/test_llm_log.js"]),
     ("снимок маршрутов (рефакторинг main.py)", [sys.executable, "stack/test_routes.py"]),
     ("фейковый движок для e2e", [sys.executable, "stack/test_e2e_server.py"]),
-    ("сторож config.json", [sys.executable, "stack/test_config_guard.py"]),
+    ("сторож config.json и usage.json", [sys.executable, "stack/test_config_guard.py"]),
     ("самопроверка тестов (портит и чинит статику)", ["node", "stack/test_static_selfcheck.js"]),
 ]
 
@@ -90,6 +126,7 @@ def main() -> int:
     # app через with TestClient (lifespan!), не изолируя pick и адрес движка
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "SKAZITEL_RECONCILE": "0"}
     config_before = _config_state()   # чей файл ни был бы config.json — после прогона он таким и останется
+    usage_before = _usage_state()     # то же для расхода и статистики: их пишет каждый вызов модели
     results = []
     print("Сказитель — прогон всех тестов\n" + "=" * 46)
     for name, cmd in COMMANDS:
@@ -106,6 +143,10 @@ def main() -> int:
         if touched:
             ok = False   # набор прошёл, но пописал пользовательский файл — это провал набора
             print(f"  СТОРОЖ КОНФИГА: «{name}» {touched}; в наборе не перехвачен save_config")
+        touched = _usage_guard(usage_before)
+        if touched:
+            ok = False
+            print(f"  СТОРОЖ РАСХОДА: «{name}» {touched}; в наборе не изолирован saves_dir")
         dt = time.time() - t0
         results.append((name, ok, dt))
         print(f"  {'ok  ' if ok else 'FAIL'}  {name}  ·  {dt:.1f} с")
