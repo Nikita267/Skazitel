@@ -81,6 +81,7 @@ class HeroReq(BaseModel):
 
 class CardReq(BaseModel):
     card: dict[str, Any]           # импортируемая карточка мира (JSON)
+    campaign: bool = False         # начать с этой партии кампанию: канон карточки станет книгой мира
 
 
 class SpendStatReq(BaseModel):
@@ -160,9 +161,19 @@ def _clean_card_lore(lore: Any) -> list[dict[str, Any]]:
     return clean
 
 
+def _card_codex(card: dict[str, Any]) -> list[dict[str, Any]]:
+    """Кодекс из необязательного поля карточки (его пишут карточки кампании): не список — пусто."""
+    from .campaign import canon_codex
+    return canon_codex(card.get("codex") if isinstance(card.get("codex"), list) else [])
+
+
 @router.post("/api/import/card")
 async def import_card(req: CardReq) -> dict[str, Any]:
-    """Создать партию из карточки мира (JSON: title, description, mode?, lore?)."""
+    """Создать партию из карточки мира (JSON: title, description, mode?, lore?, codex?).
+
+    С флажком campaign мир карточки становится книгой мира, а партия — первым рассказом
+    (домен кампании сам зависит от games — импорт внутри ветки).
+    """
     card = req.card
     title = str(card.get("title") or "").strip()[:60]
     desc = str(card.get("description") or "").strip()[:2000]
@@ -178,8 +189,26 @@ async def import_card(req: CardReq) -> dict[str, Any]:
     game["setting"]["name"] = title  # имя мира — из заголовка карточки, а не «Свой мир»
     game["lore"] = _clean_card_lore(card.get("lore"))
     game["taboos"] = _clean_taboos(card.get("taboos"))
+    game["codex"] = _card_codex(card)
+    if req.campaign:
+        from . import campaign
+        world = campaign.start_from_card(game, card)
+        return {**game, "campaign_title": world["title"]}
     storage.save(game)
     return game
+
+
+def _card_response(card: dict[str, Any]) -> Response:
+    """Карточка мира файлом: имя файла — из заголовка мира, кириллица — в filename*."""
+    from fastapi.responses import JSONResponse
+    fname = _safe_filename(str(card.get("title") or ""))
+    try:
+        fname.encode("latin-1")  # HTTP-заголовки — только latin-1
+        cd = f'attachment; filename="card-{fname}.json"'
+    except UnicodeEncodeError:
+        from urllib.parse import quote
+        cd = f"attachment; filename=card.json; filename*=UTF-8\'\'card-{quote(fname)}.json"
+    return JSONResponse(card, headers={"Content-Disposition": cd})
 
 
 @router.get("/api/games/{game_id}/export/card")
@@ -196,15 +225,7 @@ async def export_card(game_id: str) -> Response:
         "lore": _clean_card_lore(game.get("lore")),
         "taboos": _clean_taboos(game.get("taboos")),
     }
-    from fastapi.responses import JSONResponse
-    fname = _safe_filename(card["title"])
-    try:
-        fname.encode("latin-1")  # HTTP-заголовки — только latin-1
-        cd = f'attachment; filename="card-{fname}.json"'
-    except UnicodeEncodeError:
-        from urllib.parse import quote
-        cd = f"attachment; filename=card.json; filename*=UTF-8''card-{quote(fname)}.json"
-    return JSONResponse(card, headers={"Content-Disposition": cd})
+    return _card_response(card)
 
 
 def _safe_filename(name: str) -> str:

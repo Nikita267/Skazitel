@@ -55,8 +55,9 @@ const realEditComp = ui.editComp;
 ui.renderLore = () => rerenders.push("lore");
 ui.openCharScreen = (game) => opened.push(game);
 let dialogAnswer = false;
+let checkAnswer = { checked: false };   // диалог с галочкой («Начать кампанию») — как настоящий, возвращает объект
 const dialogs = [];
-ui.dialog = async (opt) => { dialogs.push(opt); return dialogAnswer; };
+ui.dialog = async (opt) => { dialogs.push(opt); return opt.check ? checkAnswer : dialogAnswer; };
 const file = (name, bytesOrText) => {
   if (typeof bytesOrText === "string") return { name, text: async () => bytesOrText };
   const bytes = Uint8Array.from(bytesOrText);
@@ -68,7 +69,7 @@ const OK = (extra = {}) => ({ who: "npc", name: "Лариса", portrait: "card_
 const URL_ = "/api/games/game11111111/import/character";
 const reset = (f, who = "npc") => {
   clicks.length = 0; calls.length = 0; toasts.length = 0; rerenders.length = 0; ls.length = 0; opened.length = 0;
-  dialogs.length = 0; dialogAnswer = false; answer = null;
+  dialogs.length = 0; dialogAnswer = false; checkAnswer = { checked: false }; answer = null;
   for (const k of Object.keys(nodes)) delete nodes[k];
   ui.game = { id: "game11111111", lore: [{ title: "Бор" }] };
   ui._cardWho = who;
@@ -176,9 +177,17 @@ const reset = (f, who = "npc") => {
   reset(file("world.json", JSON.stringify(world)));
   answer = () => ({ id: "abc123def456", ...world });
   await ui.importCardFile();
-  check("карточка мира из файла: уходит на сервер как есть, партия открывается как при вставке текстом",
-    calls.length === 1 && calls[0][1] === "/api/import/card" && JSON.stringify(calls[0][2]) === JSON.stringify({ card: world }) &&
-    ls.join() === "sf_last_game,abc123def456" && ui.pendingGameId === "abc123def456" && ui.pendingGameIsNew === true && opened.length === 1, [calls, ls, ui.pendingGameId]);
+  check("карточка мира из файла: уходит на сервер как есть (галочка «Начать кампанию» выключена), партия открывается как при вставке текстом",
+    calls.length === 1 && calls[0][1] === "/api/import/card" && JSON.stringify(calls[0][2]) === JSON.stringify({ card: world, campaign: false }) &&
+    dialogs.length === 1 && dialogs[0].check?.label === "Начать кампанию" && dialogs[0].check?.value === false &&
+    ls.join() === "sf_last_game,abc123def456" && ui.pendingGameId === "abc123def456" && ui.pendingGameIsNew === true && opened.length === 1, [calls, dialogs, ui.pendingGameId]);
+  reset(file("world.json", JSON.stringify(world)));
+  checkAnswer = { checked: true };
+  answer = () => ({ id: "abc123def457", campaign_title: "Тихая гавань" });
+  await ui.importCardFile();
+  check("галочка «Начать кампанию»: уходит campaign:true, о начале кампании сказано, партия открыта",
+    calls.length === 1 && JSON.stringify(calls[0][2]) === JSON.stringify({ card: world, campaign: true }) && toasts.length === 1
+    && toasts[0][1] === "ok" && /Кампания «Тихая гавань» начата/.test(toasts[0][0]) && ui.pendingGameId === "abc123def457" && opened.length === 1, [calls, toasts, ui.pendingGameId]);
   reset(file("hero.png.json", JSON.stringify({ spec: "chara_card_v3", data: { name: "Кай", description: "Маг." } })));
   await ui.importCardFile();
   check("карточка персонажа в лобби: объяснено, что её импортируют внутри партии — партии не создано",
@@ -191,14 +200,14 @@ const reset = (f, who = "npc") => {
   answer = () => ({ id: "abc123def456" });
   await ui.importCardFile();
   check("мировые данные SillyTavern: партия из лорбука — имя из файла, черновое описание, сам лорбук — в знания",
-    JSON.stringify(calls[0][2]) === JSON.stringify({ card: { title: "Мир котов", description: "Мир собран из лорбука «Мир котов.json»: 2 записей знаний", lore: wi } }),
+    JSON.stringify(calls[0][2]) === JSON.stringify({ card: { title: "Мир котов", description: "Мир собран из лорбука «Мир котов.json»: 2 записей знаний", lore: wi }, campaign: false }),
     calls[0][2]);
   check("про черновое описание сказано", toasts.some((t) => t[1] === "info" && /черновое/.test(t[0])), toasts);
   const book = { spec: "lorebook_v3", data: { name: "Старый лес", description: "Лес держит своих.", entries: [{ keys: ["лес"], content: "Лес." }] } };
   reset(file("book.json", JSON.stringify(book)));
   await ui.importCardFile();
   check("лорбук V3 с именем и описанием: они и берутся",
-    JSON.stringify(calls[0][2]) === JSON.stringify({ card: { title: "Старый лес", description: "Лес держит своих.", lore: book.data } }), calls[0][2]);
+    JSON.stringify(calls[0][2]) === JSON.stringify({ card: { title: "Старый лес", description: "Лес держит своих.", lore: book.data }, campaign: false }), calls[0][2]);
   reset(file("broken.json", "{ не json"));
   await ui.importCardFile();
   check("файл не JSON — уведомление, запроса нет", calls.length === 0 && toasts.length === 1 && toasts[0][1] === "err" && /не JSON/.test(toasts[0][0]), toasts);

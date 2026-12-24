@@ -70,6 +70,13 @@ const campaignScreen = {
     this.openGame(id);
   },
 
+  // карточка мира кампании: тот же формат, что у партии, + кодекс; без летописи и наследия —
+  // между машинами переносится мир, а не его история
+  exportCampaignCard() {
+    const id = this.camp && this.camp.campaign && this.camp.campaign.id;
+    if (id) window.open(`/api/campaigns/${id}/export/card`, "_blank");
+  },
+
   // ---------- разметка экрана ----------
   renderCampaign() {
     const data = this.camp;

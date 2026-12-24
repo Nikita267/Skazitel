@@ -8,6 +8,7 @@ const path = require("path");
 const vm = require("vm");
 
 const root = path.join(__dirname, "..");
+const V = 73;   // текущий кэш-бастер статики (index.html)
 const src = fs.readFileSync(path.join(root, "app", "static", "app.js"), "utf8");
 const campSrc = fs.readFileSync(path.join(root, "app", "static", "campaign.js"), "utf8");
 const html = fs.readFileSync(path.join(root, "app", "static", "index.html"), "utf8");
@@ -46,7 +47,9 @@ let answer = null;       // (method, url, body) => ответ; бросает {m
 const api = { req: async (method, url, body) => { calls.push([method, url, body]); return answer(method, url, body); } };
 const toasts = [];
 const opened = [];
+const windows = [];      // что открыто в новом окне (window.open) — выгрузки
 const screens = [];      // какие экраны показаны (ui.show)
+const dialogsSeen = [];  // все показанные диалоги по порядку (вместе с заглушками в самих проверках)
 const left = [];         // что остановлено при уходе из партии
 const lsSet = [], lsDel = [];
 let dialogAnswer = true, dialogShown = null, dialogChecked = true;
@@ -55,7 +58,7 @@ const sandbox = {
   $, api, MODE_META: MODES,
   LS: { set: (k, v) => lsSet.push(`${k}=${v}`), del: (k) => lsDel.push(k) },
   document: { querySelector: () => ({ value: "ai" }), onkeydown: null, activeElement: null },
-  location: { href: "" }, nextFrame: (fn) => fn(), ic: (name) => `<i data-ic="${name}"></i>`,
+  location: { href: "" }, nextFrame: (fn) => fn(), ic: (name) => `<i data-ic="${name}"></i>`, open: (url) => windows.push(url),
   fmt: { plural: (n, one, few, many) => (n % 10 === 1 && n % 100 !== 11 ? one : (n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? few : many)),
     date: (s) => "дата:" + s },
   __toast: (text, kind) => toasts.push([text, kind]),
@@ -64,7 +67,7 @@ sandbox.window = sandbox;
 
 const methods = ["  async createGame() {", "  async showSetup() {", "  async campaignStart() {", "  _mpSetup() {",
   "  dialog({ title,", "  async toggleFinish() {", "  async _finishInCampaign() {", "  _campaignFinishText(c) {",
-  "  async renderGameList() {"];
+  "  async renderGameList() {", "  async _createFromCard(card) {", "  async importCard() {"];
 const ui = vm.runInContext("({" + methods.map(cut).join(",\n") + ",\n  toast(text, kind) { __toast(text, kind); }})", vm.createContext(sandbox));
 ui.show = (id) => screens.push(id);
 ui.esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");   // как настоящий: текст и атрибуты
@@ -89,15 +92,16 @@ Object.assign(ui, campaignScreen);
 const realRenderCampaignList = ui.renderCampaignList, realRenderGameList = ui.renderGameList;
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
+const recordDialog = (opt) => { dialogShown = opt; dialogsSeen.push(opt); };
 const reset = () => {
   for (const k of Object.keys(nodes)) delete nodes[k];
   calls.length = 0; toasts.length = 0; opened.length = 0; dialogShown = null; dialogAnswer = true;
-  screens.length = 0; left.length = 0; lsSet.length = 0; lsDel.length = 0;
+  screens.length = 0; left.length = 0; lsSet.length = 0; lsDel.length = 0; windows.length = 0; dialogsSeen.length = 0;
   answer = () => ({});
   ui.game = null; ui.mp = null; ui.pendingGameId = ""; ui.pendingGameIsNew = false;
   ui.camp = null; ui._campTab = "lore"; ui._campModal = null; ui.gameFilter = "all";
   ui.renderCampaignList = realRenderCampaignList; ui.renderGameList = realRenderGameList;
-  ui.dialog = async (opt) => { dialogShown = opt; return dialogAnswer === false ? false : (opt.check ? { checked: dialogChecked } : true); };   // как настоящий: с галочкой согласие — объект
+  ui.dialog = async (opt) => { recordDialog(opt); return dialogAnswer === false ? false : (opt.check ? { checked: dialogChecked } : true); };   // как настоящий: с галочкой согласие — объект
   busy.length = 0; synced.n = 0; achv.length = 0; dialogChecked = true;
 };
 const solo = (extra = {}) => ({ id: "game11111111", title: "Таверна", status: "active", campaign_id: "", character: { name: "Вея", race: "эльф" }, messages: [], mp: undefined, ...extra });
@@ -113,7 +117,7 @@ const CONTRIBUTION = { id: "c1", title: "Тихая гавань", lore_added: 1
     html.indexOf('id="master-pick"') < html.indexOf('id="campaign-on"') && /<h3 class="section-title">Кампания<\/h3>/.test(html), null);
   check("в меню партии, в группе «Мир», есть кнопка «Начать кампанию»",
     /<button id="btn-campaign" data-onclick="campaignStart"><span data-ic="book"><\/span>Начать кампанию<\/button>/.test(html), null);
-  check("кэш-бастер статики поднят во всех четырёх местах", !/\?v=(69|70|71)\b/.test(html) && (html.match(/\?v=72\b/g) || []).length === 4, null);
+  check("кэш-бастер статики поднят во всех четырёх местах", !/\?v=(69|70|71|72)\b/.test(html) && (html.match(new RegExp(`\\?v=${V}\\b`, "g")) || []).length === 4, null);
 
   // ---------- мастер: флажок уходит в запрос ----------
   reset();
@@ -394,8 +398,8 @@ const CONTRIBUTION = { id: "c1", title: "Тихая гавань", lore_added: 1
       .every((id) => new RegExp(`id="${id}"`).test(html))
     && /data-onclick="saveCampModal">Сохранить<\/button>/.test(html) && /data-onclick="closeCampModal"/.test(html), null);
   check("разметка: в лобби — вкладка «Кампании»", /<button data-arg="campaigns" data-onclick="setGameFilter">Кампании<\/button>/.test(html), null);
-  check("campaign.js подключён до app.js", /<script src="\/campaign\.js\?v=72"><\/script>/.test(html)
-    && html.indexOf("/campaign.js?v=72") < html.indexOf("/app.js?v=72"), null);
+  check("campaign.js подключён до app.js", html.includes(`<script src="/campaign.js?v=${V}"></script>`)
+    && html.indexOf(`/campaign.js?v=${V}`) < html.indexOf(`/app.js?v=${V}`), null);
   check("app.js приобщает экран к ui сразу после объекта ui",
     src.indexOf("Object.assign(ui, campaignScreen);") > src.indexOf("const ui = {") && src.indexOf("Object.assign(ui, campaignScreen);") < src.indexOf("// ================= делегирование событий"), null);
   check("Esc закрывает модалку кампании, когда открыт именно она", /if \(!\$\("#camp-modal"\)\.hidden\) \{ ui\.closeCampModal\(\); return; \}/.test(src), null);
@@ -637,6 +641,61 @@ const CONTRIBUTION = { id: "c1", title: "Тихая гавань", lore_added: 1
   ui.dialog = async () => "Любой текст";
   await ui.editCampChronicle("g11");
   check("сервер отказал правку итога — уведомление с его текстом, экран не тронут", toasts.length === 1 && toasts[0][0] === "итог пуст" && ui.camp.campaign.chronicle[0].text === "Старый итог.", toasts);
+
+  // ---------- пункт 6: карточка мира кампании ----------
+  check("разметка: на экране мира — кнопка «Карточка мира»",
+    /data-onclick="exportCampaignCard"><span data-ic="fileDown"><\/span>Карточка мира<\/button>/.test(html), null);
+  withBook();
+  await ui.exportCampaignCard();
+  check("«Карточка мира»: выгружает карточку этой кампании в новом окне — как карточка партии",
+    windows.join() === "/api/campaigns/c1/export/card", windows);
+  reset();
+  await ui.exportCampaignCard();
+  check("без открытой книги мира выгрузки нет", windows.length === 0, windows);
+
+  reset(); dialogChecked = false;
+  answer = (method, url, body) => ({ id: "g20", title: "Тихая гавань", campaign_id: "" });
+  await ui._createFromCard({ title: "Тихая гавань", description: "Портовый город." });
+  check("импорт карточки: перед запросом — вопрос с галочкой «Начать кампанию» (выключена); без неё — самостоятельная партия, как раньше",
+    !!dialogShown && dialogShown.ok === "Импортировать" && dialogShown.check?.label === "Начать кампанию" && dialogShown.check?.value === false
+    && /знания и кодекс перейдут новым героям/.test(dialogShown.text) && dialogShown.input === undefined
+    && calls.length === 1 && calls[0][0] === "POST" && calls[0][1] === "/api/import/card"
+    && JSON.stringify(calls[0][2]) === JSON.stringify({ card: { title: "Тихая гавань", description: "Портовый город." }, campaign: false })
+    && ui.pendingGameId === "g20" && ui.pendingGameIsNew === true && opened.length === 1 && opened[0][0] === "char"
+    && lsSet.join("|") === "sf_last_game=g20" && toasts.length === 0, [dialogShown, calls, opened, toasts]);
+  reset(); dialogChecked = true;
+  answer = (method, url, body) => ({ id: "g21", campaign_id: "c9", campaign_title: "Тихая гавань" });
+  await ui._createFromCard({ title: "Тихая гавань", description: "Портовый город." });
+  check("импорт с галочкой: уходит campaign:true; ответ называет мир — уведомление о начале кампании, дальше — создание героя",
+    calls.length === 1 && calls[0][2].campaign === true && calls[0][2].card.title === "Тихая гавань"
+    && lsSet.join("|") === "sf_last_game=g21" && ui.pendingGameIsNew === true && opened.length === 1 && opened[0][0] === "char"
+    && toasts.length === 1 && toasts[0][1] === "ok" && /Кампания «Тихая гавань» начата/.test(toasts[0][0]), [calls, toasts, opened]);
+  reset(); dialogAnswer = false;
+  await ui._createFromCard({ title: "Тихая гавань", description: "Портовый город." });
+  check("отказ в вопросе — запроса нет, герой не открывается", calls.length === 0 && opened.length === 0 && lsSet.length === 0, [calls, opened]);
+  reset();
+  answer = () => { throw err(400, "карточке нужны title и описание мира"); };
+  await ui._createFromCard({ title: "x", description: "мало" });
+  check("отказ сервера — уведомление с его текстом, герой не открывается, об отказе спрашивают повторно",
+    toasts.length === 1 && toasts[0][1] === "err" && toasts[0][0] === "карточке нужны title и описание мира" && opened.length === 0, [toasts, opened]);
+
+  reset();
+  ui.dialog = async (opt) => { recordDialog(opt); return '{"title":"Тихая гавань","description":"Портовый город."}'; };
+  answer = () => ({ id: "g22" });
+  await ui.importCard();
+  const firstDialog = dialogsSeen[0];
+  check("вставка JSON: поле для текста (карточка — из партии или кампании), разбор и тот же вопрос с галочкой",
+    !!firstDialog?.input && firstDialog.input.placeholder.includes("title") && /партии или кампании/.test(firstDialog.text) && calls.length === 1
+    && calls[0][1] === "/api/import/card" && calls[0][2].card.title === "Тихая гавань" && calls[0][2].campaign === false
+    && dialogsSeen.length === 2 && dialogsSeen[1].check?.label === "Начать кампанию", [dialogsSeen, calls]);
+  reset();
+  ui.dialog = async (opt) => { recordDialog(opt); return "{ не json"; };
+  await ui.importCard();
+  check("вставлен не JSON — уведомление, без вопроса и запроса", toasts.length === 1 && toasts[0][1] === "err" && /не JSON/.test(toasts[0][0]) && calls.length === 0 && dialogsSeen.length === 1, [toasts, calls, dialogsSeen.length]);
+  reset();
+  ui.dialog = async (opt) => { recordDialog(opt); return "   "; };
+  await ui.importCard();
+  check("пустая вставка или отмена — ничего не происходит", calls.length === 0 && dialogsSeen.length === 1 && toasts.length === 0, [calls, toasts]);
 
   await tick();
 

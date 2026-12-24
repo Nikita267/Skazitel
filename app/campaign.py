@@ -14,7 +14,11 @@
     мира и наследие героя; вызывает games.put_finish;
   - экран кампании (книга мира): канон, летопись, наследие и партии со статусами — чтение
     и правка; правка канона достаётся только новым партиям (знания — копия при старте),
-    летопись и наследие — всем партиям уже на следующем ходу.
+    летопись и наследие — всем партиям уже на следующем ходу;
+  - карточка мира кампании (campaign_card): тот же формат skazitel-card-1, что у партии,
+    с необязательным кодексом; между машинами переносится мир, а не его история. Импорт
+    карточки с флажком «начать кампанию» строит книгу мира из канона карточки
+    (start_from_card); вызывает games.import_card.
 Границы (архив, удаление) — пункт 7.
 
 Импорты из games и turn — только внутри функций: те модули сами зовут этот домен
@@ -27,7 +31,7 @@ import shutil
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel
 
 from . import anchors, gm, storage
@@ -165,6 +169,36 @@ def start_from_game(game: dict[str, Any], title: str = "") -> dict[str, Any]:
     storage.save(game)
     storage.save_campaign(campaign)
     return campaign
+
+
+def _card_entries(lore: Any) -> list[Any]:
+    """Записи знаний из карточки: список либо лорбук внешнего формата {"entries": […] | {…}}}."""
+    if isinstance(lore, dict) and isinstance(lore.get("entries"), (list, dict)):
+        entries = lore["entries"]
+        return list(entries.values()) if isinstance(entries, dict) else entries
+    return lore if isinstance(lore, list) else []
+
+
+def start_from_card(game: dict[str, Any], card: dict[str, Any]) -> dict[str, Any]:
+    """Кампания из импортированной карточки мира; партия — первый рассказ.
+
+    Канон берётся из карточки целиком — до пределов канона, а не до предела партии:
+    карточка кампании знает больше, чем вмещает одна партия. Знания партии — снова копия
+    канона, тем же порядком, что и у «Новой партии в этом мире» (закреплённые первыми).
+    Вызывает games.import_card.
+    """
+    setting = game["setting"]
+    world = storage.new_campaign(str(setting.get("name") or game.get("title") or ""), setting,
+                                 game.get("mode") if game.get("mode") in MODES else "classic")
+    world["lore"] = canon_lore(_card_entries(card.get("lore")), CAMPAIGN_LORE)
+    world["codex"] = canon_codex(card.get("codex") if isinstance(card.get("codex"), list) else [], CAMPAIGN_CODEX)
+    game["campaign_id"] = world["id"]
+    game["lore"] = canon_lore(world["lore"], CANON_LORE)
+    game["codex"] = canon_codex(world["codex"], CANON_CODEX)
+    add_member(world, game)
+    storage.save(game)
+    storage.save_campaign(world)
+    return world
 
 
 def seed_party(campaign: dict[str, Any], title: str = "", mode: str = "", length: str = "normal",
@@ -597,3 +631,38 @@ async def delete_legacy_entry(campaign_id: str, game_id: str) -> dict[str, Any]:
     campaign["legacy"] = [h for h in campaign["legacy"] if not (isinstance(h, dict) and h.get("game_id") == game_id)]
     storage.save_campaign(campaign)
     return {"legacy": campaign["legacy"]}
+
+
+def card_lore(entries: Any) -> list[dict[str, Any]]:
+    """Знания канона — в переносимой форме карточки: без портрета и якоря.
+
+    Портрет — имя файла в папке партии на своей машине; в чужой его нет.
+    """
+    return [{k: v for k, v in e.items() if k not in ("portrait", "anchor")} for e in canon_lore(entries)]
+
+
+def campaign_card(campaign: dict[str, Any]) -> dict[str, Any]:
+    """Карточка мира кампании — тот же формат skazitel-card-1, что у партии.
+
+    Уходит мир (имя, описание, режим, канон знаний), а не его история: летопись, наследие
+    и список партий остаются дома. Кодекс — необязательное поле: его нет, когда канон
+    кодекса пуст. Читает его games.import_card — и с флажком «начать кампанию» строит
+    из карточки книгу мира (start_from_card).
+    """
+    card = {"format": "skazitel-card-1",
+            "title": campaign["title"],
+            "description": campaign["setting"].get("description", ""),
+            "mode": campaign.get("mode", "classic"),
+            "lore": card_lore(campaign.get("lore"))}
+    codex = [{"kind": e["kind"], "title": e["title"], "text": e["text"]} for e in canon_codex(campaign.get("codex"))]
+    if codex:
+        card["codex"] = codex
+    return card
+
+
+@router.get("/api/campaigns/{campaign_id}/export/card")
+async def export_campaign_card(campaign_id: str) -> Response:
+    """Карточка мира кампании файлом — как карточка партии."""
+    campaign = _world_or_404(campaign_id)
+    from .games import _card_response
+    return _card_response(campaign_card(campaign))
