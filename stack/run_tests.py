@@ -36,6 +36,7 @@ COMMANDS = [
     ("очередь картинок на клиенте", ["node", "stack/test_image_queue.js"]),
     ("пометки сообщений", ["node", "stack/test_message_marks.js"]),
     ("снимок маршрутов (рефакторинг main.py)", [sys.executable, "stack/test_routes.py"]),
+    ("фейковый движок для e2e", [sys.executable, "stack/test_e2e_server.py"]),
     ("самопроверка тестов (портит и чинит статику)", ["node", "stack/test_static_selfcheck.js"]),
 ]
 

@@ -24,3 +24,33 @@ jobs:
         run: pip install -r requirements.txt
       - name: Тесты (движок не нужен)
         run: python stack/run_tests.py
+
+  # Поведение интерфейса в настоящем браузере: новая партия, ход со сбоем посреди
+  # ответа, «Продолжить», другой вариант, откат. Движок фейковый (stack/e2e/server.py).
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Зависимости
+        run: pip install -r requirements.txt
+      - name: Playwright
+        working-directory: stack/e2e
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: E2E в браузере
+        run: python stack/e2e/run.py
+      - name: Снимок экрана при неудаче
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-failure
+          path: stack/e2e/artifacts/
+          if-no-files-found: ignore

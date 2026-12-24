@@ -1,0 +1,11 @@
+{
+  "name": "skazitel-e2e",
+  "private": true,
+  "description": "E2E-сценарий «Сказителя» в настоящем браузере (Playwright). Зависимости нужны только для прогона e2e — на лету ставятся в CI.",
+  "scripts": {
+    "e2e": "python run.py"
+  },
+  "devDependencies": {
+    "playwright": "^1.49.0"
+  }
+}
