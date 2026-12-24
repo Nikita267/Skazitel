@@ -181,6 +181,9 @@ _save_calls = {"n": 0}
 # патчим save_config во всех доменах, вызывающих его: иначе движок/настройки
 # пишут РЕАЛЬНЫЙ config.json во время тестов
 import app.engine as _eng_mod  # noqa: E402
+# koboldcpp.exe --help исполняется около 15 с (успевает прощупать видеокарты): чтобы первый
+# опрос статуса не запускал настоящую проверку в фоне, состояние кэша в наборе задаём явно
+_eng_mod._EXE_ADMIN.update(done=True, ok=True)
 _real_save_config = settings_mod.save_config
 def _fake_save_config(c):  # noqa: E301
     _save_calls.update(n=_save_calls["n"] + 1)
@@ -1477,10 +1480,18 @@ try:
         ENG["admin"] = True
 
         # ---------- возможности движка: версия, img2img, озвучка, админ-API ----------
-        # (проверка при старте партии; exe в CI нет — поддержку админ-API задаём явной)
+        # (проверка при старте партии). Умеет ли koboldcpp.exe админ-API, статус узнаёт
+        # из кэша _EXE_ADMIN: сам --help исполняется ~15 с (успевает прощупать видеокарты)
+        # и в запросе не ждётся — проверка идёт в фоне; в тестах состояние задаём явно
+        import inspect
+
+        def exe_admin(supports):
+            _eng_mod._EXE_ADMIN.update(done=True, ok=supports, task=None)
+
         real_supports = md_glob.engine_supports_admin
         try:
-            md_glob.engine_supports_admin = lambda: True
+            md_glob.engine_supports_admin = lambda: True   # настоящий exe в тесте не запускаем
+            exe_admin(True)
             ENG.update(version="1.125.1", admin=True)
             st = client.get("/api/engine/models/status").json()
             check("возможности: версия и img2img из /api/extra/version; всё на месте — без подсказки",
@@ -1505,11 +1516,39 @@ try:
             check("возможности: админ-API выключен у движка, который его умеет — подсказка как включить",
                   st.get("admin") is False and "админ-API" in (st.get("hint") or "")
                   and "koboldcpp.exe" not in st["hint"], str(st))
-            md_glob.engine_supports_admin = lambda: False
+            exe_admin(False)
             st = client.get("/api/engine/models/status").json()
             check("возможности: в самом koboldcpp.exe нет админ-API — подсказка обновить koboldcpp.exe",
                   st.get("admin") is False and "koboldcpp.exe" in (st.get("hint") or ""), str(st))
+            exe_admin(True)
+
+            # проверка exe — не в запросе: статус отвечает сразу, а --help идёт в фоне
+            status_src = inspect.getsource(_eng_mod.engine_models_status)
+            check("статус не зовёт engine_supports_admin сам — только через фоновую проверку",
+                  "engine_supports_admin" not in status_src and "to_thread" not in status_src
+                  and "engine_hint(out, _supports_admin())" in status_src, status_src[-500:])
+            _eng_mod._EXE_ADMIN.update(done=False, ok=True, task=None)
+
+            async def _spawn():
+                before = _eng_mod._supports_admin()   # ответа exe ещё нет: считаем, что умеет
+                task = _eng_mod._EXE_ADMIN["task"]
+                if task is not None:
+                    await task
+                return before, _eng_mod._EXE_ADMIN["done"]
+
+            spawned = _aio.run(_spawn())
+            check("проверка exe: до ответа считается «умеет», задача запускается один раз и заполняет кэш",
+                  spawned == (True, True) and _eng_mod._EXE_ADMIN["task"] is None, str(spawned))
+            md_glob.engine_supports_admin = lambda: False
+            _eng_mod._EXE_ADMIN.update(done=False, ok=True, task=None)
+            _aio.run(_eng_mod._probe_exe_admin())
+            check("проверка exe: ответ «не умеет» попадает в кэш — следующая проверка статуса даст подсказку",
+                  _eng_mod._EXE_ADMIN["ok"] is False and _eng_mod._EXE_ADMIN["done"] is True
+                  and _eng_mod.engine_hint({"up": True, "admin": False, "version": "1.125.1", "img2img": True},
+                                           _eng_mod._supports_admin()).endswith("koboldcpp.exe"),
+                  str(_eng_mod._EXE_ADMIN))
             md_glob.engine_supports_admin = lambda: True
+            exe_admin(True)
             ENG.update(admin=False, admin_key=False)   # старый движок без поля admin: запасной путь по list_options
             st = client.get("/api/engine/models/status").json()
             check("возможности: движок без поля admin в version — админ-API не заявляем (list_options пуст)",
@@ -1532,6 +1571,7 @@ try:
                    _eng_mod.parse_version("1.62.1") >= _eng_mod.IMG2IMG_SINCE) == (True, False))
         finally:
             md_glob.engine_supports_admin = real_supports
+            exe_admin(True)   # дальше набору настоящий --help не нужен: он стоил бы 15 с
             ENG.update(admin=True, admin_key=True, version="1.125.1", tts=False, stt=False)
 
         # тот же выбор -> движок не дёргается
