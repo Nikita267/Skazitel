@@ -2141,6 +2141,15 @@ try:
     _wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     check("workflow: релиз по тегам v* с прогоном тестов",
           'tags: ["v*"]' in _wf and "run_tests.py" in _wf, "")
+    # тесты на каждый пуш/PR — tests.yml; второй workflow с тем же именем гнал бы их дважды
+    _all_wf = {p.name: p.read_text(encoding="utf-8") for p in (ROOT / ".github" / "workflows").glob("*.yml")}
+    _wf_names = [m.group(1).strip() for t in _all_wf.values()
+                 for m in [re.search(r"^name:\s*(.+)$", t, re.M)] if m]
+    check("workflow: у каждого есть имя, имена уникальны (дубль гнал бы тесты дважды)",
+          len(_wf_names) == len(_all_wf) == len(set(_wf_names)), str(sorted(_all_wf)))
+    _tw = _all_wf.get("tests.yml", "")
+    check("workflow: тесты на каждый пуш в main и каждый pull request",
+          "branches: [main]" in _tw and "pull_request:" in _tw and "run_tests.py" in _tw, "")
 
     print(f"\nИтог: ok={passed} FAIL={failed}")
 finally:
