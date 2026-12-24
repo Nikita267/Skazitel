@@ -94,5 +94,8 @@
  "POST /api/import/archive",
  "POST /api/games/{game_id}/import/character",
  "GET /join/{invite_token}",
- "MOUNT /"
+ "MOUNT /",
+ "GET /api/campaigns",
+ "POST /api/campaigns",
+ "POST /api/campaigns/{campaign_id}/games"
 ]

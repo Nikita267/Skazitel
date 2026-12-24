@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<link rel="stylesheet" href="/style.css?v=69">
+<link rel="stylesheet" href="/style.css?v=70">
 </head>
 <body>
 
@@ -84,6 +84,12 @@
         <span>Нейросеть — мастер рассказывает, вы играете героем</span></label>
       <label class="field inline"><input type="radio" name="master" value="human">
         <span>Я сам — ИИ отыгрывает героя, вы описываете мир</span></label>
+    </div>
+
+    <h3 class="section-title">Кампания</h3>
+    <div class="master-pick">
+      <label class="field inline"><input type="checkbox" id="campaign-on">
+        <span>Это кампания — мир запомнит завершённые партии: знания, итоги и герои перейдут новым героям</span></label>
     </div>
 
     <div class="setup-footer">
@@ -288,6 +294,7 @@
           <button data-onclick="openCodex"><span data-ic="book"></span>Кодекс мира</button>
           <button data-onclick="openTaboos"><span data-ic="shieldOff"></span>Стоп-темы</button>
           <button data-onclick="openMemory"><span data-ic="scroll"></span>Летопись и тома</button>
+          <button id="btn-campaign" data-onclick="campaignStart"><span data-ic="book"></span>Начать кампанию</button>
         </div>
         <h3 class="side-sub">Рассказ</h3>
         <div class="sidebtns">
@@ -711,7 +718,7 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="/icons.js?v=69"></script>
-<script src="/app.js?v=69"></script>
+<script src="/icons.js?v=70"></script>
+<script src="/app.js?v=70"></script>
 </body>
 </html>

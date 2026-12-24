@@ -3,7 +3,8 @@
 Маршруты по доменам: engine (модели движка/выгрузка/голос), turn (конвейер
 хода), mp (мультиплеер), settings (провайдеры/диагностика), prompts_routes
 (редактор промптов), games (партии/правки/экспорты), archive (архив партии в
-одном файле), stcard (карточки персонажей SillyTavern). Правило #1: новый
+одном файле), stcard (карточки персонажей SillyTavern), campaign (кампания —
+мир из нескольких партий). Правило #1: новый
 маршрут объявляется в доменном роутере, а не здесь; StaticFiles-монтаж
 всегда последний (см. stack/test_routes.py)."""
 from __future__ import annotations
@@ -59,8 +60,10 @@ app.include_router(prompts_routes.router)
 app.include_router(games_domain.router)
 
 from . import archive as archive_domain  # noqa: E402
+from . import campaign as campaign_domain  # noqa: E402
 from . import stcard as stcard_domain  # noqa: E402
 app.include_router(archive_domain.router)
+app.include_router(campaign_domain.router)
 app.include_router(stcard_domain.router)
 
 # ссылка-приглашение отдаёт тот же SPA — он сам покажет экран входа;
