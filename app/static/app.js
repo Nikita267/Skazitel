@@ -1628,7 +1628,7 @@ const ui = {
         <button type="button" title="Удалить" aria-label="Удалить" data-onclick="delMsg" data-arg="${idx}">${ic("trash", 14)}</button>
         <button type="button" title="Откатить историю сюда — всё после будет удалено" aria-label="Откатить историю" data-onclick="rewindTo" data-arg="${idx}">${ic("rewind", 14)}</button>
       </div>`;
-    el.innerHTML = `<div class="who"><span>${this.esc(who)}</span>${tools}</div><div class="body"></div>`;
+    el.innerHTML = `<div class="who"><span>${this.esc(who)}</span>${this._editedMark(m)}${tools}</div><div class="body"></div>`;
     const body = $(".body", el);
     if (!isIntro && m.role === "assistant") {
       this.renderRich(body, m.content);
@@ -1651,6 +1651,12 @@ const ui = {
     el.classList.toggle("cut", cut);
     chat.appendChild(el);
     return body;
+  },
+
+  // Пометка у правленого сообщения: поле edited сервер пишет с давних пор,
+  // но в интерфейсе оно не показывалось
+  _editedMark(m) {
+    return m && m.edited ? `<span class="medit" title="Сообщение изменено вручную">изменено</span>` : "";
   },
 
   // Пометка у оборванного ответа. canContinue — только у последнего ответа:

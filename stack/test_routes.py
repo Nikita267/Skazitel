@@ -7,6 +7,7 @@
 import json
 import re
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -86,6 +87,19 @@ _css = tc.get("/style.css?v=1")
 check("join: реальный актив доступен по корневому пути",
       (_css.status_code, "text/css" in _css.headers.get("content-type", "")),
       (200, True))
+
+# --- фавикон: объявлен в head абсолютным путём и отдаётся приложением
+# (гостю по ссылке /join — тоже: у него та же страница)
+_fav = tc.get("/favicon.svg")
+_fav_is_svg = False
+try:
+    _fav_is_svg = ET.fromstring(_fav.content).tag.endswith("svg")
+except ET.ParseError:
+    pass
+check("фавикон: объявлен в head, отдаётся как SVG и разбирается как XML",
+      ('<link rel="icon"' in html_text, 'href="/favicon.svg"' in html_text, _fav.status_code,
+       "image/svg+xml" in _fav.headers.get("content-type", ""), _fav_is_svg),
+      (True, True, 200, True, True))
 
 print(f"\nИтог: ok={passed} FAIL={failed}")
 sys.exit(1 if failed else 0)

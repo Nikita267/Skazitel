@@ -34,6 +34,7 @@ COMMANDS = [
     ("сбой хода ничего не теряет", [sys.executable, "stack/test_interrupted.py"]),
     ("сбойный ход на клиенте", ["node", "stack/test_interrupted.js"]),
     ("очередь картинок на клиенте", ["node", "stack/test_image_queue.js"]),
+    ("пометки сообщений", ["node", "stack/test_message_marks.js"]),
     ("снимок маршрутов (рефакторинг main.py)", [sys.executable, "stack/test_routes.py"]),
     ("самопроверка тестов (портит и чинит статику)", ["node", "stack/test_static_selfcheck.js"]),
 ]
