@@ -1022,6 +1022,109 @@ def t10_screen_api(tc: TestClient) -> None:
     check("экран: настоящая модель не звана ни разу", LEAK["n"] == 0, str(LEAK))
 
 
+# ---------- пункт 6: карточка мира кампании ----------
+def t11_card(tc: TestClient) -> None:
+    from urllib.parse import quote
+    from app import campaign as camp
+    _clean()
+    c = _world_for(_story_party("Рассказ первый", hero="Вея"))
+    cid = c["id"]
+    c["title"] = "Тихая гавань"
+    c["setting"] = {"name": "Тихая гавань", "description": "Мир гавани: соль, ветер и маяк."}
+    c["mode"] = "novel"
+    c["lore"] = camp.canon_lore([
+        {"title": "Лариса", "keywords": ["лариса"], "content": "Следит за насосами.", "portrait": "card_ab12cd34.png", "anchor": "braid, green cloak"},
+        {"title": "Маяк", "keywords": ["маяк"], "content": "Гаснет по ночам.", "enabled": False, "pinned": True},
+        {"title": "Тим", "keywords": ["тим"], "content": "Кроткий вор."}])
+    c["codex"] = camp.canon_codex([{"id": "k1", "kind": "location", "title": "Маяк", "text": "На скале."},
+                                   {"kind": "item", "title": "Медный ключ", "text": "От люка."}])
+    c["chronicle"] = [_entry(c["games"][0]["id"], "Итог первого рассказа.")]
+    c["legacy"] = [_legacy(c["games"][0]["id"], "Вея")]
+    storage.save_campaign(c)
+    r = tc.get(f"/api/campaigns/{cid}/export/card")
+    card = r.json() if r.status_code == 200 else {}
+    lore = card.get("lore") if isinstance(card.get("lore"), list) else []
+    check("карточка мира: формат skazitel-card-1 — имя, описание, режим и весь канон знаний",
+          r.status_code == 200 and card.get("format") == "skazitel-card-1" and card.get("title") == "Тихая гавань"
+          and card.get("description") == "Мир гавани: соль, ветер и маяк." and card.get("mode") == "novel"
+          and len(lore) == 3, f"{r.status_code} {str(card)[:300]}")
+    check("карточка мира: знания — переносимой формы (заголовок, ключи, текст, флаги), закреплённые первыми; портрет и якорь не уходят — файлы остаются на своей машине",
+          len(lore) == 3 and lore[0] == {"title": "Маяк", "keywords": ["маяк"], "content": "Гаснет по ночам.", "enabled": False, "pinned": True}
+          and set(lore[1]) == {"title", "keywords", "content", "enabled", "pinned"}
+          and lore[1]["title"] == "Лариса" and lore[1]["enabled"] is True and lore[1]["pinned"] is False, str(lore)[:300])
+    check("карточка мира: кодекс — род, название и описание; без глав партии и пометок источника",
+          card.get("codex") == [{"kind": "location", "title": "Маяк", "text": "На скале."},
+                                {"kind": "item", "title": "Медный ключ", "text": "От люка."}], str(card.get("codex")))
+    check("карточка мира: уходит мир, а не его история — только шесть полей, без летописи, наследия, членов и стоп-тем",
+          set(card) == {"format", "title", "description", "mode", "lore", "codex"}, str(sorted(card)))
+    cd = r.headers.get("content-disposition", "")
+    check("карточка мира отдаётся файлом — имя из названия мира, кириллица — в filename*",
+          cd.startswith("attachment;") and f"filename*=UTF-8''card-{quote('Тихая-гавань')}.json" in cd, cd)
+    c["codex"] = []
+    storage.save_campaign(c)
+    card2 = tc.get(f"/api/campaigns/{cid}/export/card").json()
+    check("карточка мира: пустой кодекс — поля codex нет (оно необязательное)", "codex" not in card2, str(sorted(card2)))
+    check("карточка мира: неизвестная кампания — 404", tc.get("/api/campaigns/000000000000/export/card").status_code == 404)
+
+    # импорт с флажком «начать кампанию» (карточка — та же, что даёт экспорт, с мусором в кодексе)
+    big = [{"title": f"Знать {i}", "keywords": [f"знать {i}"], "content": f"Факт {i}.", "pinned": i == 59} for i in range(60)]
+    r = tc.post("/api/import/card", json={"card": {
+        "format": "skazitel-card-1", "title": "Круг земли", "description": "Мир соли и ветра.", "mode": "hardcore",
+        "lore": big, "codex": [{"kind": "location", "title": "Маяк", "text": "На скале."}, {"kind": "item", "title": "Медный ключ", "text": "От люка."},
+                               {"kind": "чушь", "title": "мусор"}, "мусор"]}, "campaign": True})
+    g = r.json()
+    world = storage.load_campaign(g.get("campaign_id") or "") or {}
+    check("импорт с флажком: партия создана, названа миром и вписана в новую кампанию; ответ называет мир",
+          r.status_code == 200 and g.get("campaign_title") == "Круг земли" and world.get("title") == "Круг земли"
+          and g.get("setting", {}).get("name") == "Круг земли" and g.get("mode") == "hardcore"
+          and [m["id"] for m in world.get("games", [])] == [g.get("id")], f"{r.status_code} {str(g)[:200]}")
+    check("…канон кампании берёт из карточки всё — 60 знаний (партия столько не вмещает) и кодекс без мусора",
+          len(world.get("lore", [])) == 60 and world["lore"][0]["title"] == "Знать 59" and world["lore"][0]["pinned"] is True
+          and [e["title"] for e in world.get("codex", [])] == ["Маяк", "Медный ключ"]
+          and set(world["codex"][0]) == {"id", "kind", "title", "text", "first_chapter", "source"} and world["codex"][0]["first_chapter"] == ""
+          and world.get("setting", {}).get("description") == "Мир соли и ветра.", str(world.get("codex"))[:200])
+    check("…партия — первый рассказ с копией канона: 50 знаний, закреплённые первыми; кодекс — копия канона",
+          len(g.get("lore", [])) == 50 and g["lore"][0]["title"] == "Знать 59" and g["lore"][0]["pinned"] is True
+          and len(g.get("codex", [])) == 2, f"{len(g.get('lore', []))} {str(g.get('lore', [])[:1])[:120]}")
+    check("…у копии знаний те же поля, что у любой партии кампании — портрет и якорь пусты",
+          set(g["lore"][0]) == {"title", "keywords", "content", "enabled", "pinned", "portrait", "anchor"}
+          and g["lore"][0]["portrait"] == "" and g["lore"][0]["anchor"] == "", str(g.get("lore", [{}])[0]))
+    check("…в промпте первой партии мира ещё нет летописи и наследия — блок мира пуст",
+          "ЛЕТОПИСЬ МИРА" not in m._history(storage.load(g["id"]))[0]["content"], "")
+    r = tc.post("/api/import/card", json={"card": {"title": "Эльдория", "description": "описание мира тут", "lore": {
+        "entries": {"0": {"title": "Эльдория", "content": "королевство"}, "1": {"title": "Тень", "content": "гильдия"}}}}, "campaign": True})
+    g2 = r.json()
+    w2 = storage.load_campaign(g2.get("campaign_id") or "") or {}
+    check("…лорбук внешнего формата в поле lore — канон из его записей",
+          r.status_code == 200 and [e["title"] for e in w2.get("lore", [])] == ["Эльдория", "Тень"] and len(g2.get("lore", [])) == 2,
+          str(w2.get("lore"))[:200])
+    r = tc.post("/api/import/card", json={"card": {"title": "Сам", "description": "самостоятельный мир без кампании", "codex": "не список"}})
+    g3 = r.json()
+    check("без флажка партия самостоятельная, как прежде: campaign_id пуст, ответ без мира, испорченное поле codex пропущено",
+          r.status_code == 200 and g3.get("campaign_id") == "" and "campaign_title" not in g3 and g3.get("codex", []) == []
+          and len(storage.list_campaigns()) == 3, f"{r.status_code} {str(g3)[:160]}")
+    r = tc.post("/api/import/card", json={"card": {"title": "Одиночный", "description": "мир с кодексом, но без кампании",
+                                                   "codex": [{"kind": "item", "title": "Ключ", "text": "От люка."}]}})
+    g4 = r.json()
+    check("самостоятельной партии кодекс карточки тоже достаётся — необязательное поле читается в обоих путях",
+          r.status_code == 200 and [e["title"] for e in g4.get("codex", [])] == ["Ключ"] and g4.get("campaign_id") == "", str(g4.get("codex"))[:160])
+    check("кривая карточка с флажком — тот же отказ, кампания не заводится",
+          tc.post("/api/import/card", json={"card": {"title": "x", "description": "мало"}, "campaign": True}).status_code == 400
+          and len(storage.list_campaigns()) == 3, "")
+
+    # туда и обратно
+    back = tc.post("/api/import/card", json={"card": card, "campaign": True}).json()
+    w = storage.load_campaign(back.get("campaign_id") or "") or {}
+    check("туда и обратно: карточка кампании, импортированная с флажком, даёт тот же мир — имя, описание, режим, знания с флагами, кодекс; история не переносится",
+          w.get("title") == "Тихая гавань" and w["setting"]["description"] == "Мир гавани: соль, ветер и маяк." and w["mode"] == "novel"
+          and [(e["title"], e["content"], e["enabled"], e["pinned"]) for e in w.get("lore", [])]
+          == [("Маяк", "Гаснет по ночам.", False, True), ("Лариса", "Следит за насосами.", True, False), ("Тим", "Кроткий вор.", True, False)]
+          and [(e["kind"], e["title"], e["text"]) for e in w.get("codex", [])]
+          == [("location", "Маяк", "На скале."), ("item", "Медный ключ", "От люка.")]
+          and not w["chronicle"] and not w["legacy"], str(w)[:300])
+    check("карточка: настоящая модель не звана ни разу", LEAK["n"] == 0, str(LEAK))
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1040,6 +1143,7 @@ def main() -> int:
             t8_world_reaches_model(tc)
             t9_contribute(tc)
             t10_screen_api(tc)
+            t11_card(tc)
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
     print(f"\nКампания: {PASS} ok, {FAIL} FAIL")

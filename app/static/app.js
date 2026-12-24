@@ -1176,7 +1176,7 @@ const ui = {
   // ---------- карточки мира: импорт/экспорт JSON ----------
   async importCard() {
     const text = await this.dialog({ title: "Импорт карточки мира",
-      text: "Вставьте JSON карточки — экспорт из другой партии Сказителя",
+      text: "Вставьте JSON карточки — экспорт из другой партии или кампании Сказителя",
       ok: "Импортировать", input: { placeholder: '{ "title": "…", "description": "…" }' } });
     if (!text || !text.trim()) return;
     let card;
@@ -1185,11 +1185,19 @@ const ui = {
     await this._createFromCard(card);
   },
 
-  // карточка мира -> новая партия (вставленная текстом или выбранная файлом)
+  // карточка мира -> новая партия (вставленная текстом или выбранная файлом); с галочкой
+  // «Начать кампанию» мир карточки становится книгой мира, а партия — первым рассказом
   async _createFromCard(card) {
+    const on = await this.dialog({
+      title: "Импортировать карточку мира?", ok: "Импортировать",
+      text: "Партия начнётся в этом мире. С галочкой мир станет кампанией: знания и кодекс перейдут новым героям, а завершённые партии оставят итог и наследие героя.",
+      check: { label: "Начать кампанию", value: false },
+    });
+    if (!on) return;
     let game;
-    try { game = await api.req("POST", "/api/import/card", { card }); }
+    try { game = await api.req("POST", "/api/import/card", { card, campaign: !!on.checked }); }
     catch (e) { this.toast(e.message, "err"); return; }
+    if (game.campaign_title) this.toast(`Кампания «${game.campaign_title}» начата — мир запомнит эту партию и следующих героев`, "ok");
     LS.set("sf_last_game", game.id);
     this.pendingGameId = game.id;
     this.pendingGameIsNew = true;
