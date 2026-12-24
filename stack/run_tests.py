@@ -97,6 +97,8 @@ COMMANDS = [
     ("описание-якорь на клиенте", ["node", "stack/test_image_anchor.js"]),
     ("опорный портрет героя", [sys.executable, "stack/test_ref_portrait.py"]),
     ("опорный портрет на клиенте", ["node", "stack/test_ref_portrait.js"]),
+    ("картинка привязана к ходу", [sys.executable, "stack/test_image_turn.py"]),
+    ("фон по ходам в новелле", ["node", "stack/test_vn_turns.js"]),
     ("эндпоинты настроек", [sys.executable, "stack/test_settings_api.py"]),
     ("возможности движка на клиенте", ["node", "stack/test_engine_caps.js"]),
     ("редактор промптов", [sys.executable, "stack/test_prompts.py"]),

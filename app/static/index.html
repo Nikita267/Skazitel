@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<link rel="stylesheet" href="/style.css?v=62">
+<link rel="stylesheet" href="/style.css?v=63">
 </head>
 <body>
 
@@ -672,9 +672,14 @@
 
 <!-- ===== ВИЗУАЛЬНАЯ НОВЕЛЛА ===== -->
 <div id="vn-overlay" class="vn" hidden>
-  <div class="vn-bg" id="vn-bg"></div>
+  <div class="vn-bg" id="vn-bg"><div class="vn-layer" id="vn-bg-a"></div><div class="vn-layer" id="vn-bg-b"></div></div>
   <button class="icon-btn vn-close" data-onclick="closeVN" title="Выйти"><span data-ic="close"></span></button>
   <div class="vn-text" id="vn-text"></div>
+  <div class="vn-nav" id="vn-nav" hidden>
+    <button type="button" id="vn-prev" data-onclick="vnPrev" title="Предыдущий ход" aria-label="Предыдущий ход"><span data-ic="chevronLeft"></span></button>
+    <span class="vn-count" id="vn-count"></span>
+    <button type="button" id="vn-next" data-onclick="vnNext" title="Следующий ход" aria-label="Следующий ход"><span data-ic="chevronRight"></span></button>
+  </div>
   <div class="vn-choices" id="vn-choices"></div>
   <div class="vn-input" id="vn-input">
     <textarea id="vn-action" rows="1" placeholder="Что делает ваш герой?  (Enter — отправить, Shift+Enter — новая строка)"></textarea>
@@ -692,7 +697,7 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="/icons.js?v=62"></script>
-<script src="/app.js?v=62"></script>
+<script src="/icons.js?v=63"></script>
+<script src="/app.js?v=63"></script>
 </body>
 </html>

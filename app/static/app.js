@@ -2912,49 +2912,134 @@ const ui = {
     } catch (e) { /* синтез недоступен — молча */ }
   },
 
+  // ---------- визуальная новелла: листается по ходам мастера, у каждого хода свой фон ----------
   openVN() {
-    const lastAi = [...this.game.messages].reverse().find((m) => m.role === "assistant");
-    if (!lastAi) { this.toast("Мастер ещё ничего не рассказал", "info"); return; }
-    // сначала показать, потом наполнить: updateVN не работает со скрытым оверлеем
+    if (!this._vnTurns().length) { this.toast("Мастер ещё ничего не рассказал", "info"); return; }
+    // открываем на последнем ходу; сначала показать, потом наполнить: updateVN не работает со скрытым оверлеем
+    this._vnBack = 0;
     $("#vn-overlay").hidden = false;
     this.updateVN();
   },
   closeVN() { $("#vn-overlay").hidden = true; },
 
+  _vnTurns() {
+    // ходы новеллы — реплики мастера (в режиме «вы ведёте» и в мультиплеере это реплики героя)
+    return ((this.game && this.game.messages) || []).filter((m) => m.role === "assistant");
+  },
+
   updateVN() {
     const ov = $("#vn-overlay");
     if (ov.hidden || !this.game) return;
-    const lastAi = [...this.game.messages].reverse().find((m) => m.role === "assistant");
+    const turns = this._vnTurns();
+    const latest = turns[turns.length - 1];
+    if (!latest) return;
+    // последним стал другой ход (мастер ответил, реплику перегенерировали или удалили, открыли
+    // другую партию) — показываем его: историю листают назад, новый ход возвращает к настоящему
+    if (this._vnLatest !== latest.ts) { this._vnLatest = latest.ts; this._vnBack = 0; }
+    this._vnBack = Math.min(this._vnBack || 0, turns.length - 1);
+    const msg = turns[turns.length - 1 - this._vnBack];
+    const text = $("#vn-text");
     // та же безопасная разметка, что в чате: курсив/списки вместо звёздочек
-    this.renderRich($("#vn-text"), lastAi ? lastAi.content : "");
-    if (lastAi?.interrupted) {
+    this.renderRich(text, msg.content || "");
+    text.classList.toggle("history", this._vnBack > 0);
+    if (msg.interrupted) {
       // оборванный ответ и здесь с пометкой — «Продолжить» в новелле всегда под рукой
       const mark = document.createElement("p");
       mark.className = "vncut";
       mark.textContent = this.game.master_mode === "human"
         ? "реплика оборвана — отредактируйте или перегенерируйте её в чате"
         : "ответ оборван — продолжите кнопкой внизу";
-      $("#vn-text").appendChild(mark);
+      text.appendChild(mark);
     }
-    const img = this._lastSceneSrc();
-    $("#vn-bg").style.backgroundImage = img ? `url(${img})` : "linear-gradient(160deg,#151a26,#05060a)";
+    const pic = this._vnBackground(turns, turns.length - 1 - this._vnBack);
+    this._vnSetBg(pic ? `/images/${this.game.id}/${pic.file}` : "");
     const box = $("#vn-choices");
     box.innerHTML = "";
-    // только сами выборы (прямые дети .choices); инструменты чата заменяет
-    // постоянная панель ввода внизу новеллы (#vn-input)
-    for (const b of $$(".choices > button")) {
-      const nb = document.createElement("button");
-      nb.type = "button";
-      nb.textContent = b.textContent;
-      nb.onclick = () => { this.closeVN(); b.click(); };
-      box.appendChild(nb);
+    if (this._vnBack > 0) {
+      // в истории выборы не действуют — только вернуться к последнему ходу
+      const back = document.createElement("button");
+      back.type = "button";
+      back.textContent = "Вернуться к последнему ходу";
+      back.onclick = () => this.vnLatest();
+      box.appendChild(back);
+    } else {
+      // только сами выборы (прямые дети .choices); инструменты чата заменяет
+      // постоянная панель ввода внизу новеллы (#vn-input)
+      for (const b of $$(".choices > button")) {
+        const nb = document.createElement("button");
+        nb.type = "button";
+        nb.textContent = b.textContent;
+        nb.onclick = () => { this.closeVN(); b.click(); };
+        box.appendChild(nb);
+      }
     }
+    this._vnNav(turns.length);
   },
 
-  _lastSceneSrc() {
-    const scene = (this.game.images || []).filter((i) => i.mode === "scene").at(-1) || (this.game.images || []).at(-1);
-    return scene ? `/images/${this.game.id}/${scene.file}` : null;
+  _vnBackground(turns, at) {
+    // фон хода — его собственная сцена; своей нет (ещё рисуется, авто-арт выключен) — последняя
+    // сцена более раннего хода: место действия не менялось. Совсем без привязанных сцен (старый
+    // сейв, сцены ещё не рисовали) — как раньше: последняя сцена, за неимением — последняя
+    // картинка. Сцена с меткой чужого хода (реплику удалили) фоном не служит.
+    const imgs = (this.game && this.game.images) || [];
+    const owner = new Map(turns.map((m, k) => [m.ts, k]));   // реплики одной секунды: хозяйка — последняя
+    const scene = new Map();
+    for (const pic of imgs) if (pic.mode === "scene" && pic.turn) scene.set(pic.turn, pic);
+    for (let k = at; k >= 0; k--) {
+      const ts = turns[k].ts;
+      if (ts && owner.get(ts) === k && scene.has(ts)) return scene.get(ts);
+    }
+    const plain = imgs.filter((pic) => pic.mode === "scene" && !pic.turn);
+    return plain[plain.length - 1] || imgs.filter((pic) => pic.mode !== "scene").pop() || null;
   },
+
+  _vnSetBg(src) {
+    if (src === this._vnBgSrc) return;   // тот же фон — без новой загрузки и анимации
+    this._vnBgSrc = src;
+    const cur = this._vnBgLayer || "a", nxt = cur === "a" ? "b" : "a";
+    const layers = { a: $("#vn-bg-a"), b: $("#vn-bg-b") };
+    const oldEl = layers[cur], newEl = layers[nxt];
+    if (!oldEl || !newEl) return;
+    const apply = () => {
+      if (this._vnBgSrc !== src) return;   // за время загрузки фон уже сменили — эта картинка опоздала
+      this._vnBgLayer = nxt;
+      newEl.style.zIndex = "2";
+      oldEl.style.zIndex = "1";
+      newEl.style.backgroundImage = src ? `url("${src}")` : "linear-gradient(160deg,#151a26,#05060a)";
+      // новый слой проявляется над старым и лишь потом старый убирается — без провала в темноту.
+      // 900 мс — чуть дольше перехода слоёв в стилях (.8s)
+      nextFrame(() => {
+        newEl.style.opacity = "1";
+        setTimeout(() => { if (this._vnBgLayer === nxt) oldEl.style.opacity = "0"; }, 900);
+      });
+    };
+    if (!src) { apply(); return; }
+    // дождаться загрузки: иначе слой проявится, а картинка появится позже — рывком
+    const img = new Image();
+    let done = false;
+    const go = () => { if (!done) { done = true; apply(); } };
+    img.onload = go;
+    img.onerror = go;
+    setTimeout(go, 2500);   // не грузится — не держим прежний фон бесконечно
+    img.src = src;
+  },
+
+  _vnNav(total) {
+    const nav = $("#vn-nav");
+    if (!nav) return;
+    nav.hidden = total < 2;   // один ход — листать нечего
+    $("#vn-count").textContent = `ход ${total - this._vnBack} из ${total}`;
+    $("#vn-prev").disabled = this._vnBack >= total - 1;
+    $("#vn-next").disabled = this._vnBack <= 0;
+  },
+
+  vnPrev() {
+    if (this._vnBack < this._vnTurns().length - 1) { this._vnBack++; this.updateVN(); }
+  },
+  vnNext() {
+    if (this._vnBack > 0) { this._vnBack--; this.updateVN(); }
+  },
+  vnLatest() { this._vnBack = 0; this.updateVN(); },
 
   // ---------- выборы ----------
   renderChoices(choices) {
@@ -4337,6 +4422,15 @@ function fitVnAction() {
 vnActionBox.addEventListener("input", fitVnAction);
 vnActionBox.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); ui.vnSend(); }
+});
+// стрелки влево и вправо листают ходы в новелле — пока фокус не в поле ввода и над новеллой нет другого слоя
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+  if ($("#vn-overlay").hidden) return;
+  if (/INPUT|TEXTAREA|SELECT/.test((e.target && e.target.tagName) || "")) return;
+  if (!$("#dialog").hidden || !$("#lightbox").hidden) return;
+  e.preventDefault();
+  if (e.key === "ArrowLeft") ui.vnPrev(); else ui.vnNext();
 });
 
 // заметка мастеру: Enter/Ctrl+S — сохранить, Esc — закрыть
