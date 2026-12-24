@@ -3188,8 +3188,16 @@ const ui = {
     catch (e) { st = null; }
     if (this.game === null) return;   // за время запроса вышли в меню
     this._engineStatus = st;
+    this._renderEngineCaps();
+    // при старте партии — один раз на каждую подсказку: чего движку не хватает и что делать
+    // (например, обновить koboldcpp.exe); каждые 15 секунд одно и то же не сыплем
+    if (st && st.hint && this._engineHintShown !== st.hint) {
+      this._engineHintShown = st.hint;
+      this.toast(st.hint, "info");
+    }
     const chip = $("#engine-chip");
     if (!chip) return;
+    chip.title = (st && st.hint) || "";
     if (!st || !st.up) {
       chip.hidden = false; chip.className = "echip err"; chip.textContent = "движок: недоступен";
       return;
@@ -3202,6 +3210,23 @@ const ui = {
       // в nomodel-режиме художник и озвучка движка продолжают работать
       chip.className = "echip"; chip.textContent = "движок: модели выгружены";
     }
+  },
+
+  // ---------- возможности движка: версия, админ-API, img2img, озвучка ----------
+  _engineCapsText(st) {
+    if (!st || !st.up) return "Движок: недоступен";
+    const yn = (v) => (v === true ? "есть" : v === false ? "нет" : "неизвестно");
+    return `KoboldCpp${st.version ? " " + st.version : ""} · админ-API: ${st.admin ? "есть" : "нет"}` +
+      ` · img2img: ${yn(st.img2img)} · озвучка: ${st.tts ? "есть" : "нет"} · распознавание: ${st.stt ? "есть" : "нет"}`;
+  },
+
+  _renderEngineCaps() {
+    const line = $("#engine-caps-line");
+    if (!line) return;
+    const st = this._engineStatus;
+    line.textContent = this._engineCapsText(st) + (st && st.hint ? " — " + st.hint : "");
+    line.className = "diag-out" + (st && st.hint ? " err" : "");
+    line.title = (st && st.hint) || "";
   },
 
   // ---------- озвучка: движковый TTS (Qwen3-TTS) с откатом на браузерный ----------
@@ -3822,6 +3847,7 @@ const ui = {
     const m = $("#settings-modal");
     m.hidden = false;
     ["server", "llm", "sd"].forEach((k) => { const o = $("#diag-" + k); o.textContent = ""; o.className = "diag-out"; });
+    this._renderEngineCaps();
     this._renderModelsInfo();
     this.fillEngineModels();
     $("#prov-out").textContent = ""; $("#prov-out").className = "diag-out";
