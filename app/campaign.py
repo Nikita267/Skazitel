@@ -18,11 +18,15 @@
   - карточка мира кампании (campaign_card): тот же формат skazitel-card-1, что у партии,
     с необязательным кодексом; между машинами переносится мир, а не его история. Импорт
     карточки с флажком «начать кампанию» строит книгу мира из канона карточки
-    (start_from_card); вызывает games.import_card.
-Границы (архив, удаление) — пункт 7.
+    (start_from_card); вызывает games.import_card;
+  - границы: импорт архива снимает у партии campaign_id (archive.import_archive — партия из
+    архива самостоятельная, кампания остаётся дома); удаление партии книгу не трогает — итог
+    и наследие остаются, на экране мира партия названа пропавшей; удаление кампании
+    (delete_campaign) отвязывает партии, не удаляя их.
 
 Импорты из games и turn — только внутри функций: те модули сами зовут этот домен
-(create_game, _history, put_finish), цикл на уровне модулей запрещён.
+(create_game, import_card, _history, put_finish, import_archive через storage), цикл на
+уровне модулей запрещён.
 """
 from __future__ import annotations
 
@@ -666,3 +670,26 @@ async def export_campaign_card(campaign_id: str) -> Response:
     campaign = _world_or_404(campaign_id)
     from .games import _card_response
     return _card_response(campaign_card(campaign))
+
+
+@router.delete("/api/campaigns/{campaign_id}")
+async def delete_campaign(campaign_id: str) -> dict[str, Any]:
+    """Удалить книгу мира. Партии остаются: каждая становится самостоятельной.
+
+    Летопись, наследие и канон уходят вместе с книгой: у партий своих копий летописи и
+    наследия нет (они читались с диска на каждом ходу), а знания и кодекс — свои.
+    Отвязываются все партии с этим campaign_id, а не только члены журнала: восстановленная
+    из бэкапа партия — тоже часть мира.
+    """
+    campaign = _world_or_404(campaign_id)
+    detached = 0
+    for row in storage.list_games():
+        if row.get("campaign_id") != campaign_id or not storage._safe_id(row["id"]):
+            continue
+        game = storage.load(row["id"])
+        if game and game.get("campaign_id") == campaign_id:
+            game["campaign_id"] = ""
+            storage.save(game)
+            detached += 1
+    storage.delete_campaign(campaign_id)
+    return {"ok": True, "title": campaign["title"], "detached": detached}

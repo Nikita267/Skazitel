@@ -8,7 +8,7 @@ const path = require("path");
 const vm = require("vm");
 
 const root = path.join(__dirname, "..");
-const V = 73;   // текущий кэш-бастер статики (index.html)
+const V = 74;   // текущий кэш-бастер статики (index.html)
 const src = fs.readFileSync(path.join(root, "app", "static", "app.js"), "utf8");
 const campSrc = fs.readFileSync(path.join(root, "app", "static", "campaign.js"), "utf8");
 const html = fs.readFileSync(path.join(root, "app", "static", "index.html"), "utf8");
@@ -48,6 +48,7 @@ const api = { req: async (method, url, body) => { calls.push([method, url, body]
 const toasts = [];
 const opened = [];
 const windows = [];      // что открыто в новом окне (window.open) — выгрузки
+let menus = 0;           // сколько раз ушли в меню (ui.showMenu)
 const screens = [];      // какие экраны показаны (ui.show)
 const dialogsSeen = [];  // все показанные диалоги по порядку (вместе с заглушками в самих проверках)
 const left = [];         // что остановлено при уходе из партии
@@ -70,6 +71,7 @@ const methods = ["  async createGame() {", "  async showSetup() {", "  async cam
   "  async renderGameList() {", "  async _createFromCard(card) {", "  async importCard() {"];
 const ui = vm.runInContext("({" + methods.map(cut).join(",\n") + ",\n  toast(text, kind) { __toast(text, kind); }})", vm.createContext(sandbox));
 ui.show = (id) => screens.push(id);
+ui.showMenu = async () => { menus += 1; };
 ui.esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");   // как настоящий: текст и атрибуты
 ui.selectedTemplate = "last_light"; ui.selectedSetting = "dark_fantasy"; ui.selectedMode = "classic";
 ui.renderSettings = async () => {}; ui.renderModes = async () => {}; ui.renderTemplates = async () => {};
@@ -96,7 +98,7 @@ const recordDialog = (opt) => { dialogShown = opt; dialogsSeen.push(opt); };
 const reset = () => {
   for (const k of Object.keys(nodes)) delete nodes[k];
   calls.length = 0; toasts.length = 0; opened.length = 0; dialogShown = null; dialogAnswer = true;
-  screens.length = 0; left.length = 0; lsSet.length = 0; lsDel.length = 0; windows.length = 0; dialogsSeen.length = 0;
+  screens.length = 0; left.length = 0; lsSet.length = 0; lsDel.length = 0; windows.length = 0; dialogsSeen.length = 0; menus = 0;
   answer = () => ({});
   ui.game = null; ui.mp = null; ui.pendingGameId = ""; ui.pendingGameIsNew = false;
   ui.camp = null; ui._campTab = "lore"; ui._campModal = null; ui.gameFilter = "all";
@@ -117,7 +119,7 @@ const CONTRIBUTION = { id: "c1", title: "Тихая гавань", lore_added: 1
     html.indexOf('id="master-pick"') < html.indexOf('id="campaign-on"') && /<h3 class="section-title">Кампания<\/h3>/.test(html), null);
   check("в меню партии, в группе «Мир», есть кнопка «Начать кампанию»",
     /<button id="btn-campaign" data-onclick="campaignStart"><span data-ic="book"><\/span>Начать кампанию<\/button>/.test(html), null);
-  check("кэш-бастер статики поднят во всех четырёх местах", !/\?v=(69|70|71|72)\b/.test(html) && (html.match(new RegExp(`\\?v=${V}\\b`, "g")) || []).length === 4, null);
+  check("кэш-бастер статики поднят во всех четырёх местах", !/\?v=(69|70|71|72|73)\b/.test(html) && (html.match(new RegExp(`\\?v=${V}\\b`, "g")) || []).length === 4, null);
 
   // ---------- мастер: флажок уходит в запрос ----------
   reset();
@@ -696,6 +698,36 @@ const CONTRIBUTION = { id: "c1", title: "Тихая гавань", lore_added: 1
   ui.dialog = async (opt) => { recordDialog(opt); return "   "; };
   await ui.importCard();
   check("пустая вставка или отмена — ничего не происходит", calls.length === 0 && dialogsSeen.length === 1 && toasts.length === 0, [calls, toasts]);
+
+  // ---------- пункт 7: границы ----------
+  check("разметка: на экране мира — кнопка «Удалить кампанию»",
+    /<button class="danger" data-onclick="delCampaign"><span data-ic="trash"><\/span>Удалить кампанию<\/button>/.test(html), null);
+  withBook(); dialogAnswer = false;
+  await ui.delCampaign();
+  check("удаление кампании: отказ в диалоге — без запроса, книга остаётся открытой; диалог объясняет, что уйдёт, а что останется",
+    calls.length === 0 && !!dialogShown && dialogShown.ok === "Удалить" && dialogShown.danger === true
+    && /летопись мира, наследие героев и канон/.test(dialogShown.text) && /Партии мира \(2\) останутся/.test(dialogShown.text)
+    && /самостоятельн/.test(dialogShown.text) && ui.camp !== null, [dialogShown, calls]);
+  withBook();
+  answer = (method, url) => ({ ok: true, title: "Тихая гавань", detached: 3 });
+  await ui.delCampaign();
+  check("удаление кампании: согласие — DELETE книги мира, уведомление называет мир и число оставшихся партий, возврат в меню",
+    calls.length === 1 && calls[0][0] === "DELETE" && calls[0][1] === "/api/campaigns/c1" && ui.camp === null && menus === 1
+    && toasts.length === 1 && toasts[0][1] === "ok" && toasts[0][0] === "Кампания «Тихая гавань» удалена — её партии (3) остались самостоятельными", [calls, toasts, menus]);
+  withBook(); ui.camp.parties = []; ui.camp.missing = [];
+  dialogShown = null;
+  answer = (method, url) => ({ ok: true, title: "Тихая гавань", detached: 0 });
+  await ui.delCampaign();
+  check("удаление мира без партий: ни в диалоге, ни в уведомлении нет слов о партиях",
+    !/останутся/.test(dialogShown?.text || "") && toasts[0][0] === "Кампания «Тихая гавань» удалена", [dialogShown, toasts]);
+  withBook();
+  answer = () => { throw err(500, "внутренняя ошибка"); };
+  await ui.delCampaign();
+  check("сбой удаления: уведомление об ошибке, книга остаётся открытой, в меню не уходим",
+    toasts.length === 1 && toasts[0][1] === "err" && ui.camp !== null && menus === 0, [toasts, menus]);
+  reset();
+  await ui.delCampaign();
+  check("без открытой книги мира удалять нечего", calls.length === 0 && dialogShown === null, [calls, dialogShown]);
 
   await tick();
 

@@ -77,6 +77,26 @@ const campaignScreen = {
     if (id) window.open(`/api/campaigns/${id}/export/card`, "_blank");
   },
 
+  // границы: удаление книги мира не трогает партии — каждая остаётся самостоятельной
+  async delCampaign() {
+    const data = this.camp;
+    const c = data && data.campaign;
+    if (!c) return;
+    const n = (data.parties || []).length;
+    const ok = await this.dialog({
+      title: "Удалить кампанию?", ok: "Удалить", danger: true,
+      text: `Кампания «${c.title}» будет удалена: летопись мира, наследие героев и канон.`
+        + (n ? ` Партии мира (${n}) останутся — каждая станет самостоятельной, со своими знаниями и кодексом.` : ""),
+    });
+    if (!ok) return;
+    try {
+      const r = await api.req("DELETE", `/api/campaigns/${c.id}`);
+      this.camp = null;
+      this.toast(`Кампания «${r.title || c.title}» удалена` + (r.detached ? ` — её партии (${r.detached}) остались самостоятельными` : ""), "ok");
+      await this.showMenu();
+    } catch (e) { this.toast(e.message, "err"); }
+  },
+
   // ---------- разметка экрана ----------
   renderCampaign() {
     const data = this.camp;

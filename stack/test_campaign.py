@@ -1125,6 +1125,76 @@ def t11_card(tc: TestClient) -> None:
     check("карточка: настоящая модель не звана ни разу", LEAK["n"] == 0, str(LEAK))
 
 
+# ---------- пункт 7: границы — архив, удаление партии, удаление кампании ----------
+def t12_bounds(tc: TestClient) -> None:
+    from app import campaign as camp
+    _clean()
+    live = _story_party("Первый рассказ", hero="Вея")
+    cid = _world_for(live)["id"]
+    c = storage.load_campaign(cid)
+    c["chronicle"] = [_entry(live["id"], "Итог первого рассказа.")]
+    c["legacy"] = [_legacy(live["id"], "Вея")]
+    c["lore"] = camp.canon_lore([{"title": "Маяк", "keywords": ["маяк"], "content": "Гаснет по ночам.", "pinned": True}])
+    storage.save_campaign(c)
+    ZIP = {"Content-Type": "application/zip"}
+
+    # архив: партия из архива самостоятельная, кампания остаётся дома
+    r = tc.post("/api/import/archive", content=tc.get(f"/api/games/{live['id']}/export/archive").content, headers=ZIP)
+    got = r.json()
+    check("архив: партия из архива кампании импортируется самостоятельной — campaign_id пуст, ответ помечает отрыв",
+          r.status_code == 200 and got.get("campaign_id") == "" and got.get("campaign_detached") is True and got.get("id") != live["id"],
+          f"{r.status_code} {str(got)[:200]}")
+    check("архив: книга мира не затронута — новый id в члены не вписан, в списке партий мира нет",
+          [x["id"] for x in storage.load_campaign(cid)["games"]] == [live["id"]]
+          and next((x for x in storage.list_games() if x["id"] == got.get("id")), {}).get("campaign", "есть") == "", "")
+    check("архив: в промпте импортированной партии нет летописи чужого мира", "Итог первого рассказа." not in _system(storage.load(got["id"])) if r.status_code == 200 else False, "")
+    solo = _story_party("Одиночная", hero="Тим")
+    r = tc.post("/api/import/archive", content=tc.get(f"/api/games/{solo['id']}/export/archive").content, headers=ZIP)
+    check("архив самостоятельной партии: отрывать нечего — пометки нет", r.status_code == 200 and r.json().get("campaign_detached") is False, r.text[:160])
+
+    # удаление партии: наследие и итог остаются в книге мира
+    r = tc.delete(f"/api/games/{live['id']}")
+    book = storage.load_campaign(cid)
+    screen = tc.get(f"/api/campaigns/{cid}").json()
+    check("удаление партии не трогает книгу мира — итог, наследие и канон на месте",
+          r.status_code == 200 and [e["text"] for e in book["chronicle"]] == ["Итог первого рассказа."]
+          and [h["name"] for h in book["legacy"]] == ["Вея"] and [e["title"] for e in book["lore"]] == ["Маяк"], str(book)[:200])
+    check("удалённая партия названа пропавшей на экране мира — по журналу, без живых сведений",
+          screen.get("parties") == [] and screen.get("missing") == [{"id": live["id"], "title": "Первый рассказ"}], str(screen)[:200])
+    check("удаление единственной партии не удаляет кампанию — мир ждёт новых героев",
+          [x["id"] for x in storage.list_campaigns()] == [cid], "")
+    fresh = tc.post(f"/api/campaigns/{cid}/games", json={}).json()
+    system = _system(storage.load(fresh["id"]))
+    check("итог и наследие удалённой партии по-прежнему в промпте новых партий мира",
+          "Итог первого рассказа." in system and "Вея" in system, system[-300:])
+
+    # удаление кампании: партии отвязываются, но остаются
+    second = _join_world(_story_party("Второй рассказ", hero="Тим"), c)
+    stray = _join_world(_story_party("Восстановленный", hero="Яса"), c)   # вне журнала — как после бэкапа
+    picture = _portrait(second, "portrait_000000_000001.png")
+    r = tc.delete(f"/api/campaigns/{cid}")
+    check("удаление кампании: книга удалена, все её партии — и вне журнала — стали самостоятельными; ответ называет мир и число партий",
+          r.status_code == 200 and r.json() == {"ok": True, "title": "Тихая гавань", "detached": 3}
+          and storage.load_campaign(cid) is None
+          and [storage.load(x["id"])["campaign_id"] for x in (second, stray, fresh)] == ["", "", ""], f"{r.status_code} {r.text[:160]}")
+    check("удаление кампании: партии целы — файлы, знания, кодекс и картинки на месте",
+          all(storage.load(x["id"]) for x in (second, stray, fresh)) and [e["title"] for e in storage.load(fresh["id"])["lore"]] == ["Маяк"]
+          and picture.is_file(), "")
+    system = _system(storage.load(fresh["id"]))
+    check("после удаления кампании в промпте бывших партий нет ни летописи мира, ни наследия",
+          "Итог первого рассказа." not in system and "Вея" not in system and "НАСЛЕДИЕ ПРОШЛЫХ ГЕРОЕВ" not in system, system[-300:])
+    check("бывшие партии в списке — самостоятельные, без названия мира; сводок кампаний больше нет",
+          {x["campaign"] for x in storage.list_games() if x["id"] in {second["id"], stray["id"], fresh["id"]}} == {""}
+          and storage.list_campaigns() == [], "")
+    check("удаление кампании: экран мира и выгрузка карточки отвечают 404; повторно и с id не той формы — 404",
+          tc.get(f"/api/campaigns/{cid}").status_code == 404 and tc.get(f"/api/campaigns/{cid}/export/card").status_code == 404
+          and tc.delete(f"/api/campaigns/{cid}").status_code == 404 and tc.delete("/api/campaigns/zzz").status_code == 404)
+    r = tc.put(f"/api/games/{fresh['id']}/finish", json={"finished": True})
+    check("завершение партии, чью кампанию удалили, проходит как у самостоятельной — мир не воскресает",
+          r.status_code == 200 and "campaign" not in r.json() and storage.load_campaign(cid) is None, r.text[:160])
+    check("границы: настоящая модель не звана ни разу", LEAK["n"] == 0, str(LEAK))
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1144,6 +1214,7 @@ def main() -> int:
             t9_contribute(tc)
             t10_screen_api(tc)
             t11_card(tc)
+            t12_bounds(tc)
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
     print(f"\nКампания: {PASS} ok, {FAIL} FAIL")

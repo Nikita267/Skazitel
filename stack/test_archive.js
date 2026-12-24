@@ -80,6 +80,12 @@ const OK = (extra = {}) => ({ ok: true, status: 200, json: async () => ({ id: "a
     toasts.length === 1 && /картинок 1/.test(toasts[0][0]) && /2/.test(toasts[0][0]) && toasts[0][1] === "ok", toasts);
 
   reset([FILE]);
+  reply = () => OK({ imported: { images: 0, missing: 0 }, campaign_detached: true });
+  await ui.importArchiveFile();
+  check("импорт партии из кампании: сказано, что кампания остаётся дома — партия самостоятельная",
+    toasts.length === 1 && toasts[0][1] === "ok" && /кампания остаётся дома — партия самостоятельная/.test(toasts[0][0]), toasts);
+
+  reset([FILE]);
   reply = () => ({ ok: false, status: 400, json: async () => ({ detail: "это не архив Сказителя" }) });
   await ui.importArchiveFile();
   check("импорт отклонён сервером: причина — игроку, список не тронут",
