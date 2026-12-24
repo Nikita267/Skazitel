@@ -92,6 +92,7 @@
  "GET /api/games/{game_id}/export/card",
  "GET /api/games/{game_id}/export/archive",
  "POST /api/import/archive",
+ "POST /api/games/{game_id}/import/character",
  "GET /join/{invite_token}",
  "MOUNT /"
 ]
