@@ -3,7 +3,7 @@
 
     manifest.json   формат, версии, заголовок, число картинок
     game.json       партия текущей схемы, без мультиплеера (секреты игроков остаются дома)
-    images/*.png    картинки галереи под их серверными именами
+    images/*.png    картинки галереи и портреты записей знаний и спутника — под их серверными именами
 
 Импорт выдаёт партии новый id — чужая партия на этой машине ничего не перезаписывает.
 Старый архив доводится до текущей схемы (storage.migrate), архив из более новой
@@ -36,11 +36,14 @@ MAX_IMAGE = 48 * 1024 * 1024         # одна картинка
 
 
 def _image_files(game: dict[str, Any]) -> list[str]:
-    """Имена картинок партии — галерея и опорный портрет: без повторов, только честные."""
+    """Имена картинок партии: галерея, опорный портрет и портреты у записей знаний и
+    спутника (карточки SillyTavern, фоновые портреты НПС — они в галерее не числятся).
+    Без повторов, только честные имена."""
+    holders: list[Any] = [*(game.get("images") or []), {"file": game.get("ref_portrait")},
+                          game.get("companion"), *(game.get("lore") or [])]
     names: list[str] = []
-    metas = [*(game.get("images") or []), {"file": game.get("ref_portrait")}]
-    for pic in metas:
-        f = str(pic.get("file") or "") if isinstance(pic, dict) else ""
+    for pic in holders:
+        f = str(pic.get("file") or pic.get("portrait") or "") if isinstance(pic, dict) else ""
         if _IMAGE_NAME_RE.fullmatch(f) and f not in names:
             names.append(f)
     return names
@@ -169,20 +172,24 @@ async def import_archive(request: Request) -> dict[str, Any]:
         raise HTTPException(400, f"партия записана более новой версией программы (схема {version}) — обновите Сказитель")
     for key in ("mp", "ctx"):   # мультиплеер с секретами игроков и расчётный контекст — не переносимы
         game.pop(key, None)
-    # выживают только меты с настоящим файлом: галерея не должна показывать пропажу
+    # выживают только ссылки с настоящим файлом: ни галерея, ни портреты не должны показывать пропажу
     lost = [f for f in _image_files(game) if f not in images]
     game["images"] = [pic for pic in game.get("images") or []
                       if isinstance(pic, dict) and str(pic.get("file") or "") in images]
     if game.get("ref_portrait") and str(game["ref_portrait"]) not in images:
         game.pop("ref_portrait", None)
+    for holder in [game.get("companion"), *(game.get("lore") or [])]:   # портреты записей знаний и спутника
+        if isinstance(holder, dict) and holder.get("portrait") and str(holder["portrait"]) not in images:
+            holder.pop("portrait", None)
     game = storage.migrate(game)   # старый архив доводится до текущей схемы
     game["id"] = uuid.uuid4().hex[:12]
     game["title"] = game["title"][:60]
     game.setdefault("created_at", datetime.now().isoformat(timespec="seconds"))
-    if images:
+    written = [f for f in _image_files(game) if f in images]
+    if written:
         img_dir = config.saves_dir / game["id"] / "images"
         img_dir.mkdir(parents=True, exist_ok=True)
-        for f in _image_files(game):
+        for f in written:
             (img_dir / f).write_bytes(images[f])
     storage.save(game)   # партия появляется в списке последней: картинки уже на месте
-    return {**game, "imported": {"images": len(game["images"]), "missing": len(lost)}}
+    return {**game, "imported": {"images": len(written), "missing": len(lost)}}
