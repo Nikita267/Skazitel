@@ -27,7 +27,7 @@ from pydantic import BaseModel
 from . import images, storage
 from .achievements import evaluate as evaluate_achievements
 from .config import config
-from .gm import (STAT_RU, build_system_prompt, chapter_title as gm_chapter_title,
+from .gm import (STAT_RU, WordIndex, build_system_prompt, chapter_title as gm_chapter_title,
                  companion_action, decide_check, extract_state, generate_choices,
                  match_lore, modifier, pc_reply, summarize_chunk, translate_scene)
 from .llm import LLMError, estimate_tokens, llm
@@ -190,8 +190,9 @@ def _history(game: dict[str, Any], action: str = "") -> list[dict[str, str]]:
     system = build_system_prompt(game)
     if game.get("chronicle"):
         system += f"\n\nЛЕТОПИСЬ (сжатая память прошлых событий):\n{game['chronicle']}"
-    # знания мира: ключевые слова ищем в последних сообщениях + текущем действии
-    recent = (" ".join(m["content"] for m in fresh[-6:]) + " " + action)[:4000]
+    # знания мира: ключевые слова ищем в последних сообщениях + текущем действии.
+    # Окно — с конца: действие игрока стоит последним и не отрезается на длинных репликах
+    recent = (" ".join(m["content"] for m in fresh[-6:]) + " " + action)[-4000:]
     matched = match_lore(game.get("lore"), recent)
     if matched:
         lore_text = "\n".join(f"- {e['title']}: {e['content']}" for e in matched)
@@ -769,13 +770,13 @@ def _apply_codex(game: dict[str, Any], state: dict[str, Any]) -> list[str]:
 
 
 def _match_codex(codex: list[dict] | None, recent_text: str, limit: int = 6) -> list[dict]:
-    """Подобрать записи кодекса по вхождению заголовка в последние события."""
-    low = recent_text.lower()
+    """Подобрать записи кодекса: заголовок (по границам слов, с окончаниями) есть в последних событиях."""
+    index = WordIndex(recent_text)
     out: list[dict] = []
     for e in codex or []:
         if len(out) >= limit:
             break
-        if e.get("title", "").lower() in low:
+        if index.has(e.get("title") or ""):   # без заголовка запись не находится
             out.append(e)
     return out
 
