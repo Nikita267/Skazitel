@@ -45,15 +45,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.endswith("/api/extra/version"):
-            self._json(200, {"result": "KoboldCpp", "version": "test",
-                             "tts": bool(ENG.get("tts")), "transcribe": bool(ENG.get("stt"))})
+            # как KoboldCpp 1.125.1: возможности движка — версия, художник, админ-API (0|1|2), голос
+            caps = {"result": "KoboldCpp", "version": ENG.get("version", "1.125.1"), "llm": True,
+                    "txt2img": True, "vision": False,
+                    "tts": bool(ENG.get("tts")), "transcribe": bool(ENG.get("stt"))}
+            if ENG.get("admin_key", True):   # поле admin появилось не сразу: старые движки его не отдают
+                caps["admin"] = 1 if ENG["admin"] else 0
+            self._json(200, caps)
             return
         if self.path.endswith("/api/admin/list_options"):
-            if not ENG["admin"]:
-                self.send_response(404)
-                self.end_headers()
-                return
-            self._json(200, ["skazitel.kcpps"])
+            # как настоящий движок: 200 всегда, без админ-API — просто пустой список
+            self._json(200, ["skazitel.kcpps"] if ENG["admin"] else [])
             return
         if self.path.endswith("/api/v1/model"):
             # реальный формат koboldcpp: "koboldcpp/<имя-без-.gguf>"
@@ -1471,6 +1473,64 @@ try:
         st = client.get("/api/engine/models/status").json()
         check("статус: без админ-API честно видно", (st.get("up"), st.get("admin")) == (True, False), str(st))
         ENG["admin"] = True
+
+        # ---------- возможности движка: версия, img2img, озвучка, админ-API ----------
+        # (проверка при старте партии; exe в CI нет — поддержку админ-API задаём явной)
+        real_supports = md_glob.engine_supports_admin
+        try:
+            md_glob.engine_supports_admin = lambda: True
+            ENG.update(version="1.125.1", admin=True)
+            st = client.get("/api/engine/models/status").json()
+            check("возможности: версия и img2img из /api/extra/version; всё на месте — без подсказки",
+                  (st.get("version"), st.get("img2img"), st.get("vision"), st.get("tts"), st.get("stt"))
+                  == ("1.125.1", True, False, False, False) and st.get("hint") == "", str(st))
+            ENG["version"] = "1.60.0"
+            st = client.get("/api/engine/models/status").json()
+            check("возможности: движок старше img2img — подсказка обновить koboldcpp.exe",
+                  st.get("img2img") is False and "img2img" in (st.get("hint") or "")
+                  and "koboldcpp.exe" in st["hint"], str(st))
+            ENG["version"] = "1.100.2"
+            st = client.get("/api/engine/models/status").json()
+            check("возможности: img2img есть, но движок старше проверенной версии — мягкая подсказка обновить",
+                  st.get("img2img") is True and "koboldcpp.exe" in (st.get("hint") or "")
+                  and "1.100.2" in st["hint"], str(st))
+            ENG["version"] = "test"     # незнакомая строка версии: не выдумываем ни возможностей, ни подсказок
+            st = client.get("/api/engine/models/status").json()
+            check("возможности: незнакомая версия — img2img неизвестен (null), подсказки нет",
+                  st.get("img2img") is None and st.get("hint") == "" and st.get("version") == "test", str(st))
+            ENG.update(version="1.125.1", admin=False)
+            st = client.get("/api/engine/models/status").json()
+            check("возможности: админ-API выключен у движка, который его умеет — подсказка как включить",
+                  st.get("admin") is False and "админ-API" in (st.get("hint") or "")
+                  and "koboldcpp.exe" not in st["hint"], str(st))
+            md_glob.engine_supports_admin = lambda: False
+            st = client.get("/api/engine/models/status").json()
+            check("возможности: в самом koboldcpp.exe нет админ-API — подсказка обновить koboldcpp.exe",
+                  st.get("admin") is False and "koboldcpp.exe" in (st.get("hint") or ""), str(st))
+            md_glob.engine_supports_admin = lambda: True
+            ENG.update(admin=False, admin_key=False)   # старый движок без поля admin: запасной путь по list_options
+            st = client.get("/api/engine/models/status").json()
+            check("возможности: движок без поля admin в version — админ-API не заявляем (list_options пуст)",
+                  st.get("admin") is False, str(st))
+            ENG.update(admin=True)
+            st = client.get("/api/engine/models/status").json()
+            check("возможности: движок без поля admin в version — админ-API видно по list_options",
+                  st.get("admin") is True, str(st))
+            ENG["admin_key"] = True
+            ENG.update(tts=True, stt=True)
+            st = client.get("/api/engine/models/status").json()
+            check("возможности: озвучка и распознавание — как есть", (st.get("tts"), st.get("stt")) == (True, True), str(st))
+            ENG.update(tts=False, stt=False)
+            check("версия движка: разбор «1.125.1», « v1.62.2 »; мусор и пусто — None",
+                  (_eng_mod.parse_version("1.125.1"), _eng_mod.parse_version(" v1.62.2 "),
+                   _eng_mod.parse_version("test"), _eng_mod.parse_version(""), _eng_mod.parse_version(None),
+                   _eng_mod.parse_version("1.2")) == ((1, 125, 1), (1, 62, 2), None, None, None, None))
+            check("версия движка: img2img считается с 1.62.2 (включительно)",
+                  (_eng_mod.parse_version("1.62.2") >= _eng_mod.IMG2IMG_SINCE,
+                   _eng_mod.parse_version("1.62.1") >= _eng_mod.IMG2IMG_SINCE) == (True, False))
+        finally:
+            md_glob.engine_supports_admin = real_supports
+            ENG.update(admin=True, admin_key=True, version="1.125.1", tts=False, stt=False)
 
         # тот же выбор -> движок не дёргается
         r = client.put("/api/engine/models", json={"text": "", "image": ""})

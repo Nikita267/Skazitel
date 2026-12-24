@@ -94,6 +94,7 @@ COMMANDS = [
     ("цепочка художника", [sys.executable, "stack/test_images_chain.py"]),
     ("очередь картинок", [sys.executable, "stack/test_image_queue.py"]),
     ("эндпоинты настроек", [sys.executable, "stack/test_settings_api.py"]),
+    ("возможности движка на клиенте", ["node", "stack/test_engine_caps.js"]),
     ("редактор промптов", [sys.executable, "stack/test_prompts.py"]),
     ("главы и тома памяти", [sys.executable, "stack/test_chapters.py"]),
     ("кодекс мира", [sys.executable, "stack/test_codex.py"]),

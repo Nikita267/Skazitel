@@ -112,6 +112,40 @@ def _engine_root() -> str:
     return (config.sd_base_url or "http://127.0.0.1:5001").rstrip("/")
 
 
+ENGINE_TESTED = (1, 125, 1)   # на этой версии проверены занятость движка (/api/extra/perf), img2img и админ-API
+IMG2IMG_SINCE = (1, 62, 2)    # /sdapi/v1/img2img эмулируется с этой версии (заметки релизов KoboldCpp)
+
+
+def parse_version(text: Any) -> tuple[int, int, int] | None:
+    """«1.125.1» или «v1.62.2» → (1, 125, 1); всё остальное (test, beta, пусто) → None."""
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", str(text or "").strip())
+    return (int(m[1]), int(m[2]), int(m[3])) if m else None
+
+
+def engine_hint(status: dict[str, Any], supports_admin: bool) -> str:
+    """Подсказка по возможностям движка для игрока; пусто — всё на месте (или движок молчит).
+
+    supports_admin — умеет ли сам koboldcpp.exe включать админ-API (--help): от этого
+    зависит, что советовать — обновить exe или просто запустить движок лаунчером.
+    """
+    if not status.get("up"):
+        return ""
+    notes: list[str] = []
+    if not status.get("admin"):
+        notes.append(
+            "админ-API движка выключен — модели не сменить на лету: запустите движок через start_game.bat "
+            "(лаунчер сам передаёт --admin)" if supports_admin else
+            "в вашем koboldcpp.exe нет админ-API — модели не сменить на лету: обновите stack/koboldcpp.exe")
+    if status.get("img2img") is False:
+        notes.append(f"движок не умеет img2img (нужен KoboldCpp {'.'.join(map(str, IMG2IMG_SINCE))} или новее): "
+                     "рисунок по опорной картинке не выйдет — обновите stack/koboldcpp.exe")
+    ver = parse_version(status.get("version"))
+    if ver and ver < ENGINE_TESTED:
+        notes.append(f"KoboldCpp {status['version']} старше проверенной версии "
+                     f"{'.'.join(map(str, ENGINE_TESTED))} — лучше обновить stack/koboldcpp.exe")
+    return "; ".join(notes)
+
+
 @router.get("/api/engine/models/status")
 async def engine_models_status() -> dict[str, Any]:
     """Жив ли движок, есть ли админ-API, какая модель мастера загружена, готова ли озвучка.
@@ -119,8 +153,16 @@ async def engine_models_status() -> dict[str, Any]:
     Для поллинга в UI после горячей смены моделей: пока новая модель грузится,
     порт движка лежит — это нормальная часть перезагрузки. tts/transcribe —
     голос движка (Qwen3-TTS) и распознавание (Whisper) из /api/extra/version.
+
+    Там же — возможности движка для старта партии (сцена 3): version — как её
+    называет движок, img2img — по версии (движок о нём не сообщает: None, если
+    версию не разобрать), hint — что отсутствует и что делать; пусто, когда всё
+    на месте. Админ-API узнаём по полю admin из /api/extra/version: у KoboldCpp
+    1.125.1 list_options отвечает 200 и с выключенным админ-API, так что код
+    ответа там ни о чём не говорит (живой замер 24.12.2026).
     """
-    out: dict[str, Any] = {"up": False, "admin": False, "model": None, "tts": False, "stt": False}
+    out: dict[str, Any] = {"up": False, "admin": False, "model": None, "tts": False, "stt": False,
+                           "version": None, "img2img": None, "vision": False, "hint": ""}
     async with httpx.AsyncClient(timeout=5.0) as c:
         try:
             r = await c.get(_engine_root() + "/api/extra/version")
@@ -129,17 +171,32 @@ async def engine_models_status() -> dict[str, Any]:
             return out
         if not out["up"]:
             return out
+        v: dict[str, Any] = {}
         try:
             v = r.json() or {}
+            if not isinstance(v, dict):
+                v = {}
             out["tts"] = bool(v.get("tts"))
             out["stt"] = bool(v.get("transcribe"))
+            out["vision"] = bool(v.get("vision"))
+            out["version"] = str(v.get("version") or "") or None
+            ver = parse_version(out["version"])
+            if ver is None:
+                out["img2img"] = None      # версию не разобрать — не выдумываем ни умений, ни их отсутствия
+            else:
+                out["img2img"] = bool(v.get("txt2img")) and ver >= IMG2IMG_SINCE
         except ValueError:
             pass
-        try:
-            ra = await c.get(_engine_root() + "/api/admin/list_options")
-            out["admin"] = ra.status_code == 200
-        except httpx.HTTPError:
-            pass
+        if "admin" in v:
+            out["admin"] = bool(v["admin"])
+        else:
+            # старый движок без поля admin: остаётся запасной путь — список конфигов
+            # админ-API (пустой список = админ-API выключен)
+            try:
+                ra = await c.get(_engine_root() + "/api/admin/list_options")
+                out["admin"] = ra.status_code == 200 and bool(ra.json())
+            except (httpx.HTTPError, ValueError):
+                pass
         try:
             # у KoboldCpp модель отдаётся на /api/v1/model (просто /v1/model — 404)
             rm = await c.get(_engine_root() + "/api/v1/model")
@@ -155,6 +212,14 @@ async def engine_models_status() -> dict[str, Any]:
                     out["model"] = None   # nomodel-режим: мастер выгружен, живёт только художник
         except (httpx.HTTPError, ValueError):
             pass
+    # что движок не умеет и что с этим делать; --help exe выполняется один раз за жизнь
+    # процесса (кэш в models_detect) и не в петле событий
+    try:
+        from . import models_detect
+        supports = await asyncio.to_thread(models_detect.engine_supports_admin)
+    except Exception:
+        supports = True
+    out["hint"] = engine_hint(out, supports)
     return out
 
 
