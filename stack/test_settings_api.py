@@ -64,6 +64,22 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
             return
+        if self.path.endswith("/api/extra/perf"):
+            # как KoboldCpp 1.125.1: idle = 0, пока модель отвечает; queue — ждущие запросы
+            if not ENG.get("perf", True):   # старый движок без этого маршрута
+                self.send_response(404)
+                self.end_headers()
+                return
+            self._json(200, {"idle": ENG.get("idle", 1), "queue": ENG.get("queue", 0),
+                             "total_gens": 1, "total_img_gens": 0})
+            return
+        if self.path.endswith("/api/extra/generate/check"):
+            # как настоящий движок: текст последней генерации лежит здесь до следующей
+            self._json(200, {"results": [{"text": ENG.get("last_text", "")}]})
+            return
+        if self.path.endswith("/sdapi/v1/progress"):
+            self._json(200, {"progress": ENG.get("sd_progress", 0.0), "eta_relative": 0.0})
+            return
         if self.path.endswith("/models"):
             # каталог в духе OpenRouter: у моделей есть output_modalities
             self._json(200, {"data": [
@@ -1641,6 +1657,7 @@ try:
         # примиритель: двойное подтверждение, оседание после чужой перезагрузки
         cfg.config.llm_provider, cfg.config.image_provider = "external", "local"
         md28.save_pick({**md28.load_pick(), "unloaded": False})
+        ENG["last_text"] = "<|im_start|>assistant\nТаверна встречает тебя."   # в этой сессии движок уже отвечал
         import asyncio as _aio
         from app import engine as engine28
         real_lock28 = engine28._engine_reload_lock
@@ -1673,6 +1690,49 @@ try:
                   m3 == 0 and len(ENG["reloads"]) == 1
                   and ENG["reloads"][0].get("filename") == "unload_model"
                   and md28.load_pick().get("unloaded") == "full", f"{m3} {ENG['reloads']}")
+            # занятость сверяется с /api/extra/perf: generate/check после генерации
+            # отдаёт её текст и не пустеет — «непустой текст» не значит «занят»
+            # (24.12.2026 на живом движке выгрузка не доезжала никогда)
+            cfg.config.image_provider = "local"
+            md28.save_pick({**md28.load_pick(), "unloaded": False})
+            main_mod._engine_reload_at["ts"] = 0.0
+            ENG["reloads"] = []
+            b0 = _aio.run(engine28._engine_busy())
+            k1 = _aio.run(main_mod._engine_reconcile_once(0))
+            k2 = _aio.run(main_mod._engine_reconcile_once(k1))
+            check("занятость: текст последней генерации в generate/check — движок свободен, выгрузка доезжает",
+                  b0 is False and k2 == 0 and len(ENG["reloads"]) == 1
+                  and ENG["reloads"][0].get("filename") == "skazitel.kcpps"
+                  and md28.load_pick().get("unloaded") == "text", f"{b0} {k2} {ENG['reloads']}")
+            ENG["idle"] = 0                 # модель отвечает посреди хода
+            cfg.config.image_provider = "external"
+            main_mod._engine_reload_at["ts"] = 0.0
+            ENG["reloads"] = []
+            busy_gen = _aio.run(engine28._engine_busy())
+            g1 = _aio.run(main_mod._engine_reconcile_once(0))
+            g2 = _aio.run(main_mod._engine_reconcile_once(g1))
+            check("занятость: модель отвечает (perf idle=0) — перезагрузка не убивает ход",
+                  busy_gen is True and len(ENG["reloads"]) == 0
+                  and md28.load_pick().get("unloaded") == "text", f"{busy_gen} {g2} {ENG['reloads']}")
+            ENG["queue"] = 2                # ждущие запросы — тоже занят
+            check("занятость: очередь запросов к движку — занят", _aio.run(engine28._engine_busy()) is True, "")
+            ENG["queue"], ENG["idle"] = 0, 1    # модель ответила, очередь пуста
+            main_mod._engine_reload_at["ts"] = 0.0
+            g3 = _aio.run(main_mod._engine_reconcile_once(0))
+            g4 = _aio.run(main_mod._engine_reconcile_once(g3))
+            check("занятость: модель освободилась — отложенная выгрузка доезжает",
+                  g4 == 0 and len(ENG["reloads"]) == 1
+                  and ENG["reloads"][0].get("filename") == "unload_model", f"{g4} {ENG['reloads']}")
+            ENG["perf"] = False             # старый движок без perf: занятость видна лишь по художнику
+            ENG["sd_progress"] = 0.4
+            check("занятость: без perf занятость видна по прогрессу художника",
+                  _aio.run(engine28._engine_busy()) is True, "")
+            ENG["sd_progress"] = 0.0
+            check("занятость: без perf и без рисования — движок не считается занятым",
+                  _aio.run(engine28._engine_busy()) is False, "")
+            ENG.update(perf=True, idle=1, queue=0, sd_progress=0.0)
+            cfg.config.llm_provider, cfg.config.image_provider = "external", "local"
+            md28.save_pick({**md28.load_pick(), "unloaded": "full"})
         finally:
             engine28._engine_reload_lock = real_lock28
         cfg.config.llm_provider, cfg.config.image_provider = "external", "local"
