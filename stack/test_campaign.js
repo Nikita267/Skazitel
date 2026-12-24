@@ -362,7 +362,7 @@ const CONTRIBUTION = { id: "c1", title: "Тихая гавань", lore_added: 1
     missing: [{ id: "g12", title: "Рассказ второй" }],
   };
   let book = clone(BOOK);
-  const WORLD = { id: "c1", title: "Тихая гавань", setting: "Тихая гавань", mode: "novel", games: 3, lore: 2, chronicle: 2, heroes: ["Вея"], updated_at: "2026-12-23T10:00:00" };
+  const WORLD = { id: "c1", title: "Тихая гавань", setting: "Свой мир", mode: "novel", games: 3, lore: 2, codex: 1, chronicle: 2, heroes: ["Вея"], updated_at: "2026-12-23T10:00:00" };
   // сервер-заглушка: те же маршруты и формы ответов, что и app/campaign.py
   const serve = (method, url, body) => {
     const tail = url.replace("/api/campaigns/c1", "");
@@ -469,9 +469,10 @@ const CONTRIBUTION = { id: "c1", title: "Тихая гавань", lore_added: 1
   reset(); answer = serve;
   await ui.renderCampaignList();
   const lobby = list("#game-list");
-  check("лобби, вкладка «Кампании»: карточки миров — имя, режим, счётчики, дата; клик открывает мир",
+  check("лобби, вкладка «Кампании»: карточки миров — имя, режим, размер канона, счётчики, дата; клик открывает мир; название сеттинга («Свой мир») не показывается",
     calls.length === 1 && calls[0][0] === "GET" && calls[0][1] === "/api/campaigns" && /Тихая гавань/.test(lobby)
-    && /data-onclick="openCampaign" data-arg="c1"/.test(lobby) && /Новелла/.test(lobby) && /3 партии · 2 итога · 1 герой/.test(lobby)
+    && /data-onclick="openCampaign" data-arg="c1"/.test(lobby) && /Новелла/.test(lobby) && /знания 2 · кодекс 1/.test(lobby)
+    && /3 партии · 2 итога · 1 герой/.test(lobby) && !/Свой мир/.test(lobby)
     && /дата:2026-12-23T10:00:00/.test(lobby) && /role="button"/.test(lobby), lobby);
   reset(); answer = () => ({ campaigns: [] });
   await ui.renderCampaignList();

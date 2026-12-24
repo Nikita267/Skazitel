@@ -260,6 +260,8 @@ def t3_list_and_games() -> None:
     c1["games"] = [{"id": "0123456789ab", "title": "Первая", "added_at": "2026-12-24T12:00:00"}]
     c1["chronicle"] = [{"game_id": "0123456789ab", "title": "Первая", "ts": "2026-12-24T12:00:00",
                         "text": "Гер ушёл за море."}]
+    c1["codex"] = [{"id": "k1", "kind": "location", "title": "Маяк", "text": "На скале."},
+                   {"id": "k2", "kind": "item", "title": "Медный ключ", "text": "От люка."}]   # иначе размер кодекса неотличим от размера знаний
     storage.save_campaign(c1)
     c2 = _campaign("Дикий берег")
     _mtime(TMP / "campaigns" / f"{c1['id']}.json", time.time() - 50)
@@ -267,13 +269,13 @@ def t3_list_and_games() -> None:
     rows = storage.list_campaigns()
     check("кампания: список — свежие сверху", [r["id"] for r in rows] == [c2["id"], c1["id"]], str(rows)[:200])
     row = next((r for r in rows if r["id"] == c1["id"]), {})
-    check("кампания: сводка называет мир, режим, число партий, итогов и героев наследия",
+    check("кампания: сводка называет мир, режим, число партий, итогов, героев наследия и размер канона",
           row.get("title") == "Тихая гавань" and row.get("mode") == "novel" and row.get("games") == 1
-          and row.get("chronicle") == 1 and row.get("heroes") == ["Гер"] and row.get("lore") == 1, str(row))
+          and row.get("chronicle") == 1 and row.get("heroes") == ["Гер"] and row.get("lore") == 1 and row.get("codex") == 2, str(row))
     fresh = rows[0]
     check("кампания: сводка свежей — с нулями",
           fresh.get("games") == 0 and fresh.get("chronicle") == 0 and fresh.get("heroes") == []
-          and fresh.get("lore") == 0 and bool(fresh.get("updated_at")), str(fresh))
+          and fresh.get("lore") == 0 and fresh.get("codex") == 0 and bool(fresh.get("updated_at")), str(fresh))
     g = storage.new_game("Первая", "dark_fantasy", "", "classic", "normal")
     g["campaign_id"] = c1["id"]
     storage.save(g)

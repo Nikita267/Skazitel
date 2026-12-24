@@ -438,6 +438,7 @@ def list_campaigns() -> list[dict[str, Any]]:
             "id": c["id"], "title": c["title"], "setting": c["setting"]["name"], "mode": c["mode"],
             "games": len(c["games"]),      # число партий — по списке членов, без чтения самих партий
             "lore": len(c["lore"]),
+            "codex": len(c["codex"]),
             "chronicle": len(c["chronicle"]),
             "heroes": [str(h["name"]) for h in legacy if h.get("name")],
             "updated_at": c.get("updated_at", ""),
