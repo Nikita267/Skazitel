@@ -106,6 +106,9 @@ const btn = () => $("#lightbox-ref");
     /<button[^>]*data-onclick="refPortraitToggle"[^>]*id="lightbox-ref"[^>]*hidden/.test(lb), lb);
   check("стили: бейдж «опора» в галерее и кнопка в просмотре оформлены",
     /\.gref\s*\{/.test(css) && /\.lightbox-ref\s*\{/.test(css));
+  check("картинка в просмотре вписывается в окно (пределы от окна, а не от ячейки сетки) и с кнопкой опоры оставляет ей место",
+    /\.lightbox img \{[^}]*max-height: calc\(100vh - 48px\)/.test(css) &&
+    /\.lightbox:has\(\.lightbox-ref:not\(\[hidden\]\)\) img \{[^}]*max-height: calc\(100vh - 124px\)/.test(css));
 
   console.log(fails ? `\nПРОВАЛОВ: ${fails}` : "\nВсе проверки пройдены");
   process.exit(fails ? 1 : 0);
