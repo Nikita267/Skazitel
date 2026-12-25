@@ -6,6 +6,7 @@
 import asyncio
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -620,6 +621,131 @@ async def main():
         except LLMError:
             check("400 по другой причине: одна попытка и ошибка, поле не виновато", (calls["local"], llm._effort_off), (1, False))
         llm._effort_off = False
+
+        # ---------- 3c. JSON-вызов без рассуждений (пункт 8 сцены 4) ----------
+        # Живой замер 25.12.2026 (та же модель): судья думал 42–63 с, состояние 127 с и однажды
+        # сожгло ровно 300 из 300 токенов на рассуждения — ветка молча считалась не ответившей.
+        # Судья, состояние, спутник, ИИ-игрок и название главы — короткие ответы; флаг тот же, что у стрима.
+        json_ok = {"choices": [{"message": {"content": '{"needs_check": false, "stat": "dex", "dc": 12, "reason": "", "mode": ""}'}}]}
+
+        def local_json_effort(request):
+            calls["local"] += 1
+            effort_bodies.append(json.loads(request.content))
+            return httpx.Response(200, json=json_ok)
+
+        def local_json_effort_blind(request):
+            """Старый движок: поля reasoning_effort не знает — 400 называет его."""
+            calls["local"] += 1
+            effort_bodies.append(json.loads(request.content))
+            if "reasoning_effort" in effort_bodies[-1]:
+                return httpx.Response(400, json={"error": {"message": "Unrecognized request argument: reasoning_effort"}})
+            return httpx.Response(200, json=json_ok)
+
+        async def json_try(**kw):
+            """JSON-вызов, который не роняет набор: сбой ветки возвращается строкой —
+            провал проверки будет явной строкой FAIL, а не трассировкой."""
+            try:
+                return await llm.chat_json([{"role": "user", "content": "х"}], **kw)
+            except LLMError as exc:
+                return f"LLMError: {exc}"
+
+        llm._effort_off = False
+        set_chain("local")
+        llm._local_session = lambda: fake_client(local_json_effort)
+        effort_bodies.clear()
+        res = await json_try(reasoning=False, role="judge")
+        check("JSON без рассуждений: локальной ноге уходит reasoning_effort=none",
+              (isinstance(res, dict) and res.get("needs_check"), effort_bodies[-1].get("reasoning_effort") if effort_bodies else None),
+              (False, "none"))
+        await json_try()
+        check("JSON-вызов обычный: поля нет — рассуждения не трогаем", "reasoning_effort" in effort_bodies[-1], False)
+
+        # внешней ноге поле не шлём — как у стрима: допустимые значения у API разные
+        set_chain("external")
+        llm._external_session = lambda: fake_client(ext_json(json_ok))
+        bodies.clear()
+        res = await json_try(reasoning=False)
+        check("JSON без рассуждений: внешней ноге поле не уходит",
+              (isinstance(res, dict), "reasoning_effort" in bodies[-1] if bodies else None), (True, False))
+
+        # старый движок без поля: 400 называет поле -> тот же запрос без него, дальше поле не шлём
+        set_chain("local")
+        llm._effort_off = False
+        llm._local_session = lambda: fake_client(local_json_effort_blind)
+        calls.update(local=0)
+        effort_bodies.clear()
+        res = await json_try(reasoning=False)
+        check("старый движок не знает поля: JSON-повтор без него, ответ получен",
+              (isinstance(res, dict) and res.get("needs_check"), calls["local"],
+               ["reasoning_effort" in b for b in effort_bodies]), (False, 2, [True, False]))
+        calls.update(local=0)
+        effort_bodies.clear()
+        res = await json_try(reasoning=False)
+        check("…и до перезапуска поле больше не шлём (JSON)",
+              (isinstance(res, dict), calls["local"], ["reasoning_effort" in b for b in effort_bodies]), (True, 1, [False]))
+        llm._effort_off = False
+
+        # ---------- 3d. короткие роли просят ответ без рассуждений ----------
+        from app import gm, settings as settings_mod
+        seen: list[tuple] = []
+        streams: list[tuple] = []
+
+        async def fake_json(messages, **kw):
+            seen.append((kw.get("role"), kw.get("reasoning")))
+            return {"needs_check": False, "title": "Тихая гавань", "action": "Берта хмурится.", "choices": ["идти к маяку"],
+                    "hp_change": 0, "gold_change": 0, "xp_award": 0, "inventory_add": [], "inventory_remove": [],
+                    "quest_updates": [], "npc_updates": [], "scene_en": "", "locations": [], "items": []}
+
+        async def fake_stream(messages, **kw):
+            streams.append((kw.get("role"), kw.get("reasoning")))
+            yield "связь есть"
+
+        saved_json, saved_stream = llm.chat_json, llm.chat_stream
+        llm.chat_json, llm.chat_stream = fake_json, fake_stream
+        try:
+            await gm.chapter_title("Ты входишь в таверну и видишь пустой зал.")
+            await gm.decide_check([{"role": "user", "content": "Ты стоишь на пирсе."}], "отпереть замок отмычкой")
+            await gm.extract_state("Ты теряешь 4 здоровья и находишь 15 золотых.")
+            await gm.companion_action("Мастер рассказывает сцену.", {"name": "Берта", "personality": "ворчливая"})
+            await gm.ai_player_action("Мастер рассказывает сцену.", {"name": "Тим", "race": "человек"})
+            # сверх списка пункта — по живому замеру 25.12.2026: те же симптомы
+            await gm.generate_choices("Ты входишь в таверну и видишь пустой зал.", "novel", "Порт")
+            await gm.summarize_chunk("Прежняя хроника.", "Новые события.")
+            diag = await settings_mod.diag_llm()
+        finally:
+            llm.chat_json, llm.chat_stream = saved_json, saved_stream
+        check("короткие роли зовут модель без рассуждений: название главы, судья, состояние, спутник, ИИ-игрок, выборы новеллы",
+              seen, [("chapter_title", False), ("judge", False), ("state", False), ("companion", False),
+                     ("ai_player", False), ("choices", False)])
+        check("летописец сжатия и пробный запрос диагностики — тоже без рассуждений (и диагностика при этом отвечает)",
+              (streams, diag.get("ok"), diag.get("reply")), ([("chronicle", False), ("diag", False)], True, "связь есть"))
+
+        # страж по исходникам: вызов модели без флага обязан принадлежать роли из списка рассуждающих —
+        # новый вызов без флага краснеет, пока его не снабдят флагом или осознанно не внесут в список.
+        # Рассуждения оставлены творческим ролям: рассказчик (три вызова), генератор героя, реплика ИИ-героя,
+        # находки и русификация названий
+        thinking = {"narrator", "hero_gen", "pc_reply", "loot", "russify"}
+        unlabeled, pondering = [], set()
+        for path in sorted((Path(__file__).resolve().parent.parent / "app").glob("*.py")):
+            text = path.read_text(encoding="utf-8")
+            for match in re.finditer(r"llm\.(chat_stream|chat_json)\(", text):
+                # текст вызова — до парной закрывающей скобки (вызовы многострочные)
+                end, depth = match.end(), 1
+                while end < len(text) and depth:
+                    depth += {"(": 1, ")": -1}.get(text[end], 0)
+                    end += 1
+                call = text[match.end():end - 1]
+                found = re.search(r'role="([a-z_]+)"', call)
+                role = found.group(1) if found else ""
+                if "reasoning=False" in call:
+                    continue
+                pondering.add(role)
+                if role not in thinking:
+                    unlabeled.append(f"{path.name}:{text.count(chr(10), 0, match.start()) + 1}:{role or '?'}")
+        check("каждый вызов модели либо без рассуждений, либо принадлежит роли из списка рассуждающих",
+              unlabeled, [])
+        check("список рассуждающих ролей не устарел: каждая роль списка ещё зовётся без флага",
+              sorted(pondering), sorted(thinking))
 
         # ---------- 4. сеттеры режимов ----------
         from app.llm import set_text_provider
