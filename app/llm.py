@@ -615,16 +615,21 @@ class LLMClient:
         max_tokens: int = 400,
         top_p: float | None = None,
         role: str = "",
+        reasoning: bool = True,
     ) -> dict[str, Any]:
         """JSON-вызов по цепочке провайдеров (сам вызов — в _chat_json); попадает в
         журнал запросов под ролью role — с ответом тем JSON, что вернулся, и с
         веткой и моделью, которые ответили (из отчёта самого вызова, а не
-        last_provider — его сбрасывает любой параллельный вызов)."""
+        last_provider — его сбрасывает любой параллельный вызов).
+
+        reasoning=False — короткому вызову (судья, состояние, спутник…) рассуждения
+        не нужны: локальной ноге уходит reasoning_effort="none" — так же, как в
+        chat_stream, включая повтор без поля на старом движке."""
         started = time.monotonic()
         answer, error, marks = "", "", {}
         try:
             result = await self._chat_json(messages, temperature=temperature, max_tokens=max_tokens,
-                                           top_p=top_p, report=marks)
+                                           top_p=top_p, report=marks, reasoning=reasoning)
             answer = json.dumps(result, ensure_ascii=False)
             return result
         except LLMError as exc:
@@ -642,11 +647,15 @@ class LLMClient:
         max_tokens: int = 400,
         top_p: float | None = None,
         report: dict[str, Any] | None = None,
+        reasoning: bool = True,
     ) -> dict[str, Any]:
         """JSON-вызов по цепочке провайдеров. Повтор со строгим напоминанием при браке.
 
         Ответ из одних рассуждений (thinking-модель сожгла лимит) — та же
         ветка повторяется с параметром их отключения, как в chat_stream.
+        reasoning=False — локальной ноге уходит reasoning_effort="none" (внешней
+        не шлём: допустимые значения у API разные); старый движок, ответивший 400
+        с именем поля, получает тот же запрос без него и больше его не видит.
         report — словарь отчёта вызова: в него пишутся провайдер и модель
         ответившей ветки (для журнала запросов).
         Ремонт JSON и подбор параметра делят один бюджет: максимум 3 запроса
@@ -681,6 +690,10 @@ class LLMClient:
                         payload["top_p"] = top_p
                     payload.update(extra)
                     requests += 1
+                    sent_effort = False            # в этой попытке локальной ноге ушло reasoning_effort
+                    if not reasoning and prov == "local" and not self._effort_off:
+                        payload["reasoning_effort"] = "none"   # движок обрывает рассуждения — см. chat_stream
+                        sent_effort = True
                     billed = False                 # сервер принял запрос: промпт уже оплачен
                     produced = 0                   # сколько текста и рассуждений выдала эта попытка
                     got: tuple[int, int] | None = None   # usage из тела ответа
@@ -719,6 +732,11 @@ class LLMClient:
                         return result
                     except httpx.HTTPStatusError as exc:
                         last_error = exc
+                        # локальный движок не знает reasoning_effort (старый KoboldCpp):
+                        # тот же запрос без поля, и больше его не шлём
+                        if sent_effort and _rejects_field(exc.response, "reasoning_effort"):
+                            self._effort_off = True
+                            continue
                         # 4xx при отправленном параметре — могли отвергнуть его:
                         # пробуем следующий; оба отвергнуты — забываем параметр.
                         if prov == "external" and extra and 400 <= exc.response.status_code < 500:

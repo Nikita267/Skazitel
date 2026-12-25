@@ -365,7 +365,7 @@ async def diag_llm() -> dict[str, Any]:
         parts: list[str] = []
         async for tok in llm.chat_stream(
                 [{"role": "user", "content": "Ответь одним словом: связь есть?"}],
-                temperature=0.1, max_tokens=48, role="diag"):
+                temperature=0.1, max_tokens=48, role="diag", reasoning=False):   # пробник не думает: живой замер — без поля 3 из 9 пусты
             parts.append(tok)
             if sum(len(x) for x in parts) > 60:
                 break
