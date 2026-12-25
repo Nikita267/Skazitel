@@ -350,8 +350,14 @@ def t4_start_from_game(tc: TestClient) -> None:
     check("старт: партия уже в кампании — 409, вторая не создаётся",
           r2.status_code == 409 and len(storage.list_campaigns()) == 1, f"{r2.status_code} {r2.text[:160]}")
     check("старт: чужая партия — 404", tc.post("/api/campaigns", json={"game_id": "000000000000"}).status_code == 404)
+    # файл — до и после, байт в байт: в чистом checkout (CI) его нет вовсе, «на месте» значит «как был»
+    real_cfg = ROOT / "config.json"
+    cfg_before = real_cfg.read_bytes() if real_cfg.exists() else None
+    r_trav = tc.post("/api/campaigns", json={"game_id": "../../config"})
+    cfg_after = real_cfg.read_bytes() if real_cfg.exists() else None
     check("старт: обход пути вместо id — 404, файл на месте",
-          tc.post("/api/campaigns", json={"game_id": "../../config"}).status_code == 404 and (ROOT / "config.json").exists())
+          r_trav.status_code == 404 and cfg_after == cfg_before,
+          f"{r_trav.status_code}, config.json {'изменён' if cfg_after != cfg_before else 'как был'}")
     check("старт: без id партии — 422", tc.post("/api/campaigns", json={}).status_code == 422)
     own = _party("Хроники Рифа", setting={"name": "Свой мир", "description": "Море."})
     r3 = tc.post("/api/campaigns", json={"game_id": own["id"]})
