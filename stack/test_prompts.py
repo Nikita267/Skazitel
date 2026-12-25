@@ -86,6 +86,41 @@ try:
     check("loot посимвольно", gm.loot_messages("Тёмное фэнтези", "после боя") == GOLD["loot"])
     check("loot без подсказки", gm.loot_messages("Тёмное фэнтези", "") == GOLD["loot_nohint"])
 
+    # ---------- 1b. судья: сцена — справкой в одном сообщении, а не чужим промптом ----------
+    print("судья: сцена справкой")
+    DM = "Ты — Мастер Подземелий в текстовой ролевой игре для одного игрока.\nСЕТТИНГ: порт."
+    hist = [{"role": "system", "content": DM},
+            {"role": "user", "content": "Иду к складу."},
+            {"role": "user", "content": "[БРОСОК: Ловкость, сложность 13. На кубике 2 +0 = 2 — ПРОВАЛ]"},
+            {"role": "user", "content": "[Спутник Берта]: Берта кивает."},
+            {"role": "assistant", "content": "Дверь заперта."},
+            {"role": "user", "content": "Гость: ставлю ловушку"}]
+    msgs = gm.check_decision_messages(hist, "стучу в дверь")
+    check("судья получает два сообщения: свои правила и одно пользовательское",
+          [x["role"] for x in msgs] == ["system", "user"], str([x["role"] for x in msgs]))
+    check("системное сообщение судьи — только его правила, без промпта мастера",
+          msgs[0]["content"] == GOLD["judge"][0]["content"] and "Мастер Подземелий" not in msgs[0]["content"],
+          msgs[0]["content"][:80])
+    user = msgs[1]["content"]
+    check("промпт мастера идёт справкой об игре внутри пользовательского сообщения",
+          "Справка об игре" in user and DM in user, user[:160])
+    check("сцена подписана: действие игрока и реплика мастера",
+          "\nИгрок: Иду к складу." in user and "\nМастер: Дверь заперта." in user, user)
+    check("факты сцены в скобках идут как есть, без второй подписи",
+          "\n[БРОСОК: Ловкость, сложность 13. На кубике 2 +0 = 2 — ПРОВАЛ]\n[Спутник Берта]: Берта кивает." in user
+          and "Игрок: [БРОСОК" not in user, user)
+    check("действие соседа в мультиплеере остаётся с автором", "\nИгрок: Гость: ставлю ловушку" in user, user)
+    check("действие игрока — последней строкой", user.endswith("Действие игрока: стучу в дверь"), user[-80:])
+    older = [{"role": "system", "content": DM}] + [{"role": "user", "content": f"реплика {i}"} for i in range(10)]
+    long_user = gm.check_decision_messages(older, "действие")[1]["content"]
+    check("окно то же — последние 8 сообщений истории",
+          "реплика 1" not in long_user and "реплика 2" in long_user and "реплика 9" in long_user and DM not in long_user,
+          long_user[:200])
+    check("без истории сообщение судьи прежнее",
+          gm.check_decision_messages([], "действие") == [{"role": "system", "content": GOLD["judge"][0]["content"]},
+                                                         {"role": "user", "content": "Действие игрока: действие"}],
+          str(gm.check_decision_messages([], "действие"))[:200])
+
     # ---------- 2. реестр и рендер ----------
     print("реестр и рендер")
     check("стандартный вариант зарезервирован", prompts.STANDARD == "стандартный")

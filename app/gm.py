@@ -184,12 +184,33 @@ def character_generation_messages(answers: str, setting: dict[str, str]) -> list
     ]
 
 
+def _scene_line(m: dict[str, str]) -> str:
+    """Строка сцены для справки: реплика мастера и действие игрока подписаны, а факты
+    в скобках («[БРОСОК: …]», «[Спутник …]: …») уже подписаны."""
+    content = str(m.get("content", ""))
+    if content.startswith("["):
+        return content
+    return ("Мастер: " if m.get("role") == "assistant" else "Игрок: ") + content
+
+
 def check_decision_messages(history: list[dict[str, str]], action: str) -> list[dict[str, str]]:
+    """Судье — два сообщения: его правила и одно пользовательское, где история партии
+    идёт справкой. Прежде история шла как есть, и вторым сообщением роли system приходил
+    промпт мастера («Ты — Мастер Подземелий…»): модель вела рассказ вместо решения, все
+    150 токенов уходили на прозу, и решал только строгий повтор (живой замер 25.12.2026:
+    42 с + 11 с в каждом ходе)."""
     parts = get_parts("judge")
+    tail = history[-8:]
+    context = ""
+    ref = [str(m.get("content", "")) for m in tail if m.get("role") == "system"]
+    scene = [_scene_line(m) for m in tail if m.get("role") != "system"]
+    if ref:
+        context += "Справка об игре (фон, а не задание тебе):\n" + "\n\n".join(ref) + "\n\n"
+    if scene:
+        context += "Последние события:\n" + "\n".join(scene) + "\n\n"
     return [
         {"role": "system", "content": parts["system"]},
-        *history[-8:],
-        {"role": "user", "content": render(parts["user"], action=action)},
+        {"role": "user", "content": context + render(parts["user"], action=action)},
     ]
 
 
