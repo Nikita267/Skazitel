@@ -224,7 +224,9 @@ def _history(game: dict[str, Any], action: str = "") -> list[dict[str, str]]:
             name = m.get("name") or (game.get("companion") or {}).get("name", "Спутник")
             msgs.append({"role": "user", "content": f"[Спутник {name}]: {m['content']}"})
         elif m["role"] == "system_roll":
-            msgs.append({"role": "user", "content": f"[БРОСОК: {m['content']}]"})
+            # текст броска уже в скобках «[БРОСОК: …]» — второй раз не заворачиваем
+            text = str(m.get("content", ""))
+            msgs.append({"role": "user", "content": text if text.startswith("[БРОСОК:") else f"[БРОСОК: {text}]"})
     return msgs
 
 

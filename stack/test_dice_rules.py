@@ -282,6 +282,10 @@ def t_pipeline_single(tc: TestClient) -> None:
           and rolls[0]["crit"] == "success" and rolls[0]["success"] is True, str(rolls)[:300])
     check("ход: в сейв легло сообщение броска с теми же сведениями и текстом критического успеха",
           len(saved) == 1 and saved[0]["roll"] == rolls[0] and "КРИТИЧЕСКИЙ УСПЕХ" in saved[0]["content"], str(saved)[:300])
+    roll_lines = [x["content"] for x in t._history(storage.load(g["id"])) if x["role"] == "user" and "БРОСОК" in x["content"]]
+    check("история для моделей: маркер броска один, а не «[БРОСОК: [БРОСОК: …]]»",
+          len(roll_lines) == 1 and roll_lines[0].startswith("[БРОСОК: ") and roll_lines[0].count("БРОСОК") == 1,
+          str(roll_lines)[:240])
     g = _game()
     with patched(tokens=["Ты срываешься вниз."], judge=judge), forced(3, 20):
         rolls = _roll_events(tc.post(f"/api/games/{g['id']}/turn", json={"action": "прыгнуть через пропасть"}))
