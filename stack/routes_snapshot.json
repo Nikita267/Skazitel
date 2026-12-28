@@ -109,5 +109,9 @@
  "GET /api/campaigns/{campaign_id}/export/card",
  "DELETE /api/campaigns/{campaign_id}",
  "GET /api/games/{game_id}/pace",
- "PUT /api/games/{game_id}/pace"
+ "PUT /api/games/{game_id}/pace",
+ "GET /api/games/{game_id}/journal",
+ "POST /api/games/{game_id}/journal",
+ "DELETE /api/games/{game_id}/journal/{entry_id}",
+ "PATCH /api/games/{game_id}/journal/{entry_id}"
 ]

@@ -1958,6 +1958,7 @@ const ui = {
     const lastAi = this.game.messages.map((x) => x.role).lastIndexOf("assistant");
     const tools = isIntro ? "" : `
       <div class="msgtools">
+        <button type="button" title="Закладка" aria-label="Закладка" data-onclick="journalMark" data-arg="${idx}">${ic("flag", 14)}</button>
         ${m.role === "assistant" ? `<button type="button" title="Озвучить" aria-label="Озвучить" data-onclick="speakMsg" data-arg="${idx}">${ic("volume", 14)}</button>` : ""}
         <button type="button" title="Редактировать" aria-label="Редактировать" data-onclick="editMsg" data-arg="${idx}">${ic("pencil", 14)}</button>
         <button type="button" title="Удалить" aria-label="Удалить" data-onclick="delMsg" data-arg="${idx}">${ic("trash", 14)}</button>
@@ -4749,6 +4750,7 @@ const ui = {
 };
 // экран кампании — отдельный объект в campaign.js (загружен раньше): приобщаем к ui
 Object.assign(ui, paceScreen);
+Object.assign(ui, journalScreen);
 Object.assign(ui, campaignScreen);
 
 // ================= делегирование событий =================

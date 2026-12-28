@@ -14,7 +14,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from . import pace, storage
+from . import adventure, pace, storage
 from .config import config
 from .gm import (ai_player_action, companion_action, decide_check,
                  extract_state, generate_character, generate_choices)
@@ -589,6 +589,7 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
             died, leveled_to = _apply_state_changes(game, state)
             new_npc_titles = _apply_npc_lore(game, state)
             _apply_codex(game, state)
+            adventure.settle(game, state, narrative)
             ctx = _ctx_usage(game)
             _maybe_new_chapter(game, narrative)
             mp["pending"] = []

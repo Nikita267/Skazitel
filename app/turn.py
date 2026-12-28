@@ -25,7 +25,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from . import anchors, campaign, images, pace, storage
+from . import adventure, anchors, campaign, images, pace, storage
 from .achievements import evaluate as evaluate_achievements
 from .config import config
 from .gm import (DICE_MODES, STAT_RU, WordIndex, build_system_prompt, chapter_title as gm_chapter_title,
@@ -226,6 +226,7 @@ def _load_for_merge(game: dict[str, Any], update: _ChronicleUpdate | None) -> di
     """Перенести сводку вместе с отметками в свежую историю перед объединением."""
     fresh = storage.load(game["id"])
     if fresh:
+        adventure.refresh(game, fresh)
         if update:
             update.apply(fresh)
         # При конфликте берём память с диска, включая том из другой вкладки.
@@ -255,6 +256,9 @@ def _history(game: dict[str, Any], action: str = "") -> list[dict[str, str]]:
     # знания мира: ключевые слова ищем в последних сообщениях + текущем действии.
     # Окно — с конца: действие игрока стоит последним и не отрезается на длинных репликах
     recent = (" ".join(m["content"] for m in fresh[-6:]) + " " + action)[-4000:]
+    background = adventure.background(game, recent)
+    if background:
+        system += "\n\n" + background
     matched = match_lore(game.get("lore"), recent)
     if matched:
         lore_text = "\n".join(f"- {e['title']}: {e['content']}" for e in matched)
@@ -669,6 +673,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             died, leveled_to = _apply_state_changes(game, state)
             new_npc_titles = _apply_npc_lore(game, state)
             _apply_codex(game, state)
+            adventure.settle(game, state, narrative)
 
             # индикатор контекста
             ctx = _ctx_usage(game)
@@ -823,7 +828,7 @@ def _equip_bonus(char: dict[str, Any], stat: str) -> int:
 def _state_snapshot(game: dict[str, Any]) -> dict[str, Any]:
     """Снимок изменяемого состоянием игры ДО применения изменений ответа мастера."""
     import copy
-    return {"xp": game.get("xp", 0),
+    return {"xp": game.get("xp", 0), "adventure": adventure.snapshot(game),
             "character": copy.deepcopy(game.get("character")),
             "quests": copy.deepcopy(game.get("quests", []))}
 
@@ -842,6 +847,8 @@ def _rollback_state(game: dict[str, Any], msg: dict[str, Any]) -> None:
     if snap.get("character") is not None:
         game["character"] = snap["character"]
     game["quests"] = snap.get("quests", [])
+    if "adventure" in snap:
+        adventure.restore(game, snap["adventure"])
 
 
 def _apply_state_changes(game: dict[str, Any], state: dict[str, Any]) -> tuple[bool, int]:
@@ -1232,6 +1239,7 @@ async def continue_turn(game_id: str) -> StreamingResponse:
                 died, leveled_to = _apply_state_changes(game, state)
                 new_npc_titles = _apply_npc_lore(game, state)
                 _apply_codex(game, state)
+                adventure.settle(game, state, full)
                 _maybe_new_chapter(game, last["content"])
                 storage.save(game)
                 kept = True
@@ -1284,6 +1292,7 @@ async def continue_turn(game_id: str) -> StreamingResponse:
                         char["hp"] = min(char["max_hp"], int(char["hp"]) + 3 * gained)
                     char["stat_points"] = int(char.get("stat_points") or 0) + gained
                     leveled_to = new_level
+            adventure.settle(game, state, text)
             storage.save(game)
             kept = True
             if leveled_to:
@@ -1463,6 +1472,7 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
             died, leveled_to = _apply_state_changes(game, state)
             new_npc_titles = _apply_npc_lore(game, state)
             _apply_codex(game, state)
+            adventure.settle(game, state, scene_text + "\n" + action)
             ctx = _ctx_usage(game)
             _maybe_new_chapter(game, action)
             storage.save(game)

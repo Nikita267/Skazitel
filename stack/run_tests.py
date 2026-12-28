@@ -133,6 +133,8 @@ COMMANDS = [
     ("сторож config.json и usage.json", [sys.executable, "stack/test_config_guard.py"]),
     ("Скорость хода", [sys.executable, "stack/test_pace.py"]),
     ("Скорость хода на клиенте", ["node", "stack/test_pace.js"]),
+    ("Дневник", [sys.executable, "stack/test_journal.py"]),
+    ("Дневник на клиенте", ["node", "stack/test_journal.js"]),
     ("самопроверка тестов (портит и чинит статику)", ["node", "stack/test_static_selfcheck.js"]),
 ]
 
