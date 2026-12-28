@@ -152,7 +152,7 @@ body[data-theme="night"] select {
 .game-card:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
 .game-card .t { color: var(--gold); font-family: var(--serif); font-size: 16.5px; line-height: 1.25; padding-right: 26px;
   overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
-.game-card .m { color: var(--muted); font-size: 12.5px; margin-top: 5px; display: flex; align-items: center; gap: 6px; }
+.game-card .m { color: var(--muted); font-size: 12.5px; margin-top: 5px; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
 .game-card .m em { font-style: normal; color: var(--muted); }
 .game-card .m .ic { color: var(--gold-dim); }
 .game-card .del {
@@ -317,9 +317,10 @@ body[data-theme="night"] select {
 .cast-name { font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .charpanel .name { font-family: var(--serif); font-size: 19px; color: var(--gold); line-height: 1.2; }
 .charpanel .sub { color: var(--muted); font-size: 12.8px; margin: 2px 0 10px; }
-/* описание-якорь: как героя видит художник — подставляется в каждую картинку */
-.charpanel .anchor-row { display: flex; align-items: flex-start; gap: 6px; margin: -4px 0 10px; font-size: 12.3px; line-height: 1.4; color: var(--muted); }
-.anchor-row .anchor-label { flex: none; display: inline-flex; align-items: center; gap: 4px; }
+/* описание-якорь: как героя видит художник — подставляется в каждую картинку;
+   подпись всегда отдельной строкой — в узкой панели героя рядом с ней текст сжимался в колонку из пары слов */
+.charpanel .anchor-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 2px 6px; margin: -4px 0 10px; font-size: 12.3px; line-height: 1.4; color: var(--muted); }
+.anchor-row .anchor-label { flex: 0 0 100%; display: inline-flex; align-items: center; gap: 4px; }
 .anchor-row .anchor-text { flex: 1; min-width: 0; color: var(--text); overflow-wrap: anywhere; }
 .charpanel h3, .sidepanel h3 {
   display: flex; align-items: center; gap: 7px;
