@@ -144,6 +144,8 @@ COMMANDS = [
     ("Другие судьбы", [sys.executable, "stack/test_fates.py"]),
     ("Другие судьбы на клиенте", ["node", "stack/test_fates.js"]),
     ("Погружение на клиенте", ["node", "stack/test_immersion.js"]),
+    ("Отряд", [sys.executable, "stack/test_team.py"]),
+    ("Отряд на клиенте", ["node", "stack/test_team.js"]),
     ("самопроверка тестов (портит и чинит статику)", ["node", "stack/test_static_selfcheck.js"]),
 ]
 

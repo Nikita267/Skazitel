@@ -1,0 +1,71 @@
+/* Отряд. Размеры берём от книжного окна, цвета от выбранной темы. */
+.team-page {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.team-page button {
+  white-space: normal;
+  line-height: 1.2;
+}
+.team-page nav button[aria-pressed="true"] {
+  border-color: var(--gold);
+  color: var(--gold);
+  background: var(--gold-soft);
+}
+.team-page nav button:last-child { margin-left: auto; }
+.team-page .book-card {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  min-width: 0;
+}
+.team-page .book-card > button { justify-self: start; }
+#book-body .team-page .book-card :is(h3,p), .team-page .book-card .book-actions { margin: 0; }
+.team-role {
+  font-variant: small-caps;
+  letter-spacing: .06em;
+  color: var(--gold);
+}
+.team-alert {
+  padding: 8px 12px;
+  background: var(--red-soft);
+  border-left: 3px solid var(--red);
+  color: var(--red);
+}
+.team-check, .team-row, .team-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.team-check input { width: auto; }
+.team-check { cursor: pointer; font-weight: 600; }
+.team-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+  gap: 10px;
+}
+.team-fields label, .team-page select, .team-page input, .team-page textarea { min-width: 0; max-width: 100%; }
+.team-page textarea { width: 100%; resize: vertical; }
+.team-row { justify-content: space-between; }
+.team-summary > span {
+  padding: 3px 7px;
+  background: var(--panel2);
+  border-radius: var(--radius-sm);
+  font-variant-numeric: tabular-nums;
+}
+.team-summary button { padding: 5px 8px; }
+.team-letter { padding-top: 9px; border-top: 1px solid var(--border); }
+.team-letter p { white-space: pre-wrap; }
+.team-choice progress {
+  width: 100%;
+  height: 7px;
+  accent-color: var(--green);
+}
+@media (max-width: 520px) {
+  .team-page nav button { flex: 1 1 auto; padding: 8px; }
+  .team-page .team-fields { grid-template-columns: 1fr; }
+  .team-page .book-card > button { justify-self: stretch; }
+}

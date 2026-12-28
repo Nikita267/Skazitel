@@ -239,7 +239,8 @@ def _capture(db, game: dict) -> int:
         if hashlib.sha256(raw).hexdigest() != last[3]:
             raise ValueError("повреждена последняя запись")
         old = json.loads(raw)
-    solo = {k: v for k, v in game.items() if k not in ("mp", "ctx", "updated_at")}
+    solo = storage.solo_copy(game)
+    solo.pop("updated_at", None)
     world = storage.load_campaign(game.get("campaign_id"))
     state = {"game": solo, "campaign": world, "assets": _assets(solo, world, old.get("assets", {}))}
     raw = _encode(state)

@@ -597,7 +597,7 @@ const ui = {
     // мультиплеер: одиночные инструменты хода и приглашение меняют смысл
     $("#btn-invite").hidden = true;
     sec.hidden = false;
-    const isHost = this._mpSelf()?.is_host || !this.mp;
+    const isHost = !!this._mpSelf()?.is_host;
     const watching = !!this.mp?.spectator;
     $("#btn-mp-start").hidden = !isHost;
     $("#btn-mp-leave").hidden = isHost;
@@ -637,7 +637,7 @@ const ui = {
     const roster = this._mpRoster || this._rosterFromGame();
     this._mpRoster = roster;
     const meId = this.mp?.player_id;
-    const iAmHost = !!this.mp?.is_host;
+    const iAmHost = !!this._mpSelf()?.is_host;
     const box = $("#mp-roster");
     box.innerHTML = "";
     for (const p of roster) {
@@ -792,6 +792,7 @@ const ui = {
   },
 
   _mpStop() {
+    this.resetTeam?.();
     if (this._mpAbort) { this._mpAbort.abort(); this._mpAbort = null; }
     clearTimeout(this._mpReconn);
     this._mpReconn = null;
@@ -804,6 +805,8 @@ const ui = {
   },
 
   _mpEvent(event, p) {
+    if (event === "team") { this.teamChanged(p); return; }
+    if (event === "roster" || event === "done") this.teamChanged?.({kind:event});
     const chat = $("#chat");
     if (event === "hello" || event === "roster") {
       if (event === "hello") {
@@ -2355,7 +2358,8 @@ const ui = {
     const abil = (c.abilities || []).map((a) => `<div>${this.esc(a)}</div>`).join("");
     const hpPct = Math.max(0, Math.round(100 * c.hp / c.max_hp));
     // уровень и опыт (источник истины — сервер; формула только для полосы)
-    const li = this.levelInfo(this.game.xp || 0);
+    const xp = (isGuest && mine?.hero ? mine.xp : this.game.xp) || 0;
+    const li = this.levelInfo(xp);
     const lvl = Math.max(1, parseInt(c.level || li.level, 10) || 1);
     const pts = parseInt(c.stat_points || 0, 10) || 0;
     const xpPct = Math.max(0, Math.min(100, Math.round(100 * li.cur / li.need)));
@@ -2399,7 +2403,7 @@ const ui = {
         <div class="hptext">
           <span class="res">${ic("heart", 14)}<b>${c.hp}/${c.max_hp}</b>${stepper("hp")}</span>
           <span class="res">${ic("coin", 14)}<b>${c.gold}</b>${stepper("gold")}</span>
-          <span class="res" title="Опыт">${ic("spark", 14)}<b>${this.game.xp || 0}</b></span>
+          <span class="res" title="Опыт">${ic("spark", 14)}<b>${xp}</b></span>
         </div>
         <div class="xpline" title="Опыт до следующего уровня"><i style="width:${xpPct}%"></i></div>
         <div class="xpnum">${li.cur} / ${li.need} опыта до уровня ${lvl + 1}</div>
@@ -2551,7 +2555,7 @@ const ui = {
 
   // ---------- ИИ-игроки ----------
   async addAiPlayer() {
-    if (!this.mp?.is_host) return;
+    if (!this._mpSelf()?.is_host) return;
     if (this._mpNarrating) { this.toast("мастер рассказывает — дождитесь конца сцены", "err"); return; }
     const hint = await this.dialog({ title: "ИИ-сопартиец",
       text: "Опиши героя одним абзацем — или оставь поле пустым, и он родится сам.",
@@ -2570,7 +2574,7 @@ const ui = {
   },
 
   async removeAiPlayer(pid) {
-    if (!this.mp?.is_host) return;
+    if (!this._mpSelf()?.is_host) return;
     if (this._mpNarrating) { this.toast("мастер рассказывает — дождитесь конца сцены", "err"); return; }
     const ok = await this.dialog({ title: "Убрать ИИ-игрока?",
       text: "Его герой покинет партию, история останется.", ok: "Убрать", danger: true });
@@ -3464,7 +3468,7 @@ const ui = {
   rollText(p) {
     const how = p.mode ? `, ${this.rollMode(p.mode)}` : "";
     const pair = (p.dice || []).length > 1 ? ` (${p.dice[0]} и ${p.dice[1]})` : "";
-    return `Проверка: ${p.stat}, сложность ${p.dc}${how} — d20: ${p.die}${pair} ${p.mod >= 0 ? "+" : ""}${p.mod} = ${p.total}, ${this.rollVerdict(p)}`;
+    return (p.who ? p.who+" · " : "") + `Проверка: ${p.stat}, сложность ${p.dc}${how} — d20: ${p.die}${pair} ${p.mod >= 0 ? "+" : ""}${p.mod} = ${p.total}, ${this.rollVerdict(p)}`;
   },
 
   async roll(expr, mode = "") {
@@ -4774,6 +4778,7 @@ Object.assign(ui, worldScreen);
 Object.assign(ui, atlasScreen);
 Object.assign(ui, fatesScreen);
 Object.assign(ui, immersionScreen);
+Object.assign(ui, teamScreen);
 Object.assign(ui, campaignScreen);
 
 // ================= делегирование событий =================

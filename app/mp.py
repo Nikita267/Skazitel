@@ -35,8 +35,8 @@ router = APIRouter()
 # раундами: каждый игрок присылает действие, когда все готовы (или хост жмёт
 # «начать») — мастер рассказывает одну сцену на всех.
 #
-# Модель доверия: сервер локальный, без аккаунтов. Участник = знание секрета
-# приглашения; играть имеет смысл только в доверенной сети или личном туннеле.
+# Приглашение даёт место, после входа роль определяется личным ключом игрока.
+# Сервер локальный, играть стоит в доверенной сети или личном туннеле.
 
 MP_MAX_PLAYERS = 5          # ведущий + 4 гостя
 MP_MAX_SPECTATORS = 10      # наблюдатели без героя: мест у стола не занимают, только смотрят
@@ -121,7 +121,7 @@ def _mp_hello(game: dict[str, Any]) -> dict[str, Any]:
 def _mp_creds(player: dict[str, Any]) -> dict[str, Any]:
     """Выдача новичку: личный секрет показывается один раз, хранится у клиента."""
     return {"player_id": player["player_id"], "secret": player["secret"], "name": player.get("name", ""),
-            "spectator": bool(player.get("spectator"))}
+            "spectator": bool(player.get("spectator")), "is_host": bool(player.get("is_host"))}
 
 
 def _lan_ip() -> str:
@@ -201,7 +201,9 @@ async def mp_join_info(invite_token: str) -> dict[str, Any]:
 async def mp_join(invite_token: str, req: MpJoinReq) -> dict[str, Any]:
     """Занять место в партии по приглашению (или войти наблюдателем). Возвращает личные креды."""
     game = await asyncio.to_thread(storage.load_by_invite, invite_token)
-    if not game:
+    # За время поиска успевают вступить другие игроки, пройти обмен или раунд.
+    game = storage.load(game["id"]) if game else None
+    if not game or (game.get("mp") or {}).get("invite_token") != invite_token:
         raise HTTPException(404, "приглашение недействительно")
     if game["id"] in _MP_RUNNING:
         raise HTTPException(409, "раунд рассказывается — войдите через несколько секунд")
@@ -217,7 +219,7 @@ async def mp_join(invite_token: str, req: MpJoinReq) -> dict[str, Any]:
             raise HTTPException(409, "в партии нет свободных мест")
         default = f"Игрок {seated + 1}"
     name = req.name.strip()[:30] or default
-    player = {"player_id": uuid.uuid4().hex[:8], "secret": uuid.uuid4().hex[:16],
+    player = {"player_id": uuid.uuid4().hex[:16], "secret": uuid.uuid4().hex[:16],
               "name": name, "is_host": False, "hero": None, "joined_at": _now()}
     if watching:
         player["spectator"] = True
@@ -243,17 +245,34 @@ async def mp_character(game_id: str, req: MpCharacterReq) -> dict[str, Any]:
         raise HTTPException(403, "нет такого участника — проверьте приглашение")
     if player.get("spectator"):
         raise HTTPException(400, "наблюдатель играет без героя — чтобы ходить, войдите по приглашению ещё раз игроком")
+    if player.get("is_host"):
+        raise HTTPException(403, "у ведущего уже есть герой партии")
+    if player.get("hero"):
+        raise HTTPException(409, "герой уже создан, откройте лист в отряде")
     if req.character:
         try:
             char = _norm_hero_sheet(req.character)
-        except (TypeError, ValueError, AttributeError):
+        except (TypeError, ValueError, AttributeError, OverflowError):
             raise HTTPException(400, "некорректный лист героя: характеристики должны быть числами")
+        # Начальный лист не может подменять накопленный опыт и бонусы снаряжения.
+        char = {k: char[k] for k in ("stats", "hp", "max_hp", "gold")}
+        for key in ("name", "race", "class", "appearance", "personality", "anchor"):
+            char[key] = str(req.character.get(key) or "").strip()[:60 if key == "name" else 400]
+        char["name"] = char["name"] or "Безымянный"
+        for key, limit in (("inventory", 12), ("abilities", 8)):
+            raw = req.character.get(key) or []
+            if not isinstance(raw, list):
+                raise HTTPException(400, "предметы и способности должны быть списками")
+            char[key] = list(dict.fromkeys(x.strip()[:60] for x in raw[:limit] if isinstance(x, str) and x.strip()))
     else:
         char = await generate_character(req.answers, game["setting"])
         # генерация шла долго: перечитываем сейв и меняем ТОЛЬКО героя гостя
-        game = storage.load(game_id) or game
-        mp = game.get("mp") or mp
-        player = _mp_player(mp, req.secret) or player
+        game = storage.load(game_id)
+        player = _mp_player((game or {}).get("mp") or {}, req.secret)
+        if not player or player.get("is_host") or player.get("spectator"):
+            raise HTTPException(403, "игрок уже покинул партию")
+        if player.get("hero") or game_id in _MP_RUNNING:
+            raise HTTPException(409, "состав изменился или начался раунд, откройте партию заново")
     player["hero"] = char
     storage.save(game)
     _mp_publish(game["id"], "roster", {"roster": _mp_roster_public(game)})
@@ -346,6 +365,10 @@ async def mp_leave(game_id: str, req: MpSecretReq) -> dict[str, Any]:
         raise HTTPException(400, "ведущий не уходит — мультиплеер можно только выключить с сервером")
     mp["players"] = [p for p in mp["players"] if p["player_id"] != player["player_id"]]
     mp["pending"] = [a for a in mp.get("pending", []) if a["player_id"] != player["player_id"]]
+    from .team import prune_offers
+    prune_offers(game)
+    if mp.get("poll") and not mp["poll"]["closed"]:
+        mp["poll"]["votes"].pop(player["player_id"], None)
     storage.save(game)
     _mp_publish(game_id, "roster", {"roster": _mp_roster_public(game)})
     return {"ok": True}
@@ -380,8 +403,12 @@ async def mp_add_ai(game_id: str, req: MpAiReq) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(502, f"генератор героя не ответил: {exc}")
     # генерация шла долго: перечитываем сейв и добавляем игрока в свежий состав
-    fresh = storage.load(game_id) or game
-    mp = fresh.get("mp") or mp
+    fresh = storage.load(game_id)
+    mp = (fresh or {}).get("mp") or {}
+    if not (_mp_player(mp, req.secret) or {}).get("is_host"):
+        raise HTTPException(403, "нет доступа к партии")
+    if game_id in _MP_RUNNING:
+        raise HTTPException(409, "мастер рассказывает — дождитесь конца сцены")
     if _mp_seated(mp) >= MP_MAX_PLAYERS:
         raise HTTPException(409, "в партии нет свободных мест")
     ai = {"player_id": uuid.uuid4().hex[:8], "secret": "",
@@ -461,6 +488,8 @@ async def mp_events(game_id: str, request: Request, secret: str = "") -> Streami
 
 async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
     """Решить раунд: действия всех игроков -> одна сцена мастера -> вещание."""
+    from . import team
+
     lock = _MP_LOCKS.setdefault(game_id, asyncio.Lock())
     async with lock:
         if game_id in _MP_RUNNING:
@@ -485,15 +514,18 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
             # действия в порядке сидов (кто раньше занял место — тем раньше ход)
             by_id = {p["player_id"]: p for p in mp.get("players", [])}
             order = [pid for pid in by_id if pid in {a["player_id"] for a in mp["pending"]}]
-            combined: list[str] = []
+            separate = bool(mp.get("separate_checks"))
+            actions = []
             for pid in order:
                 act = next(a for a in mp["pending"] if a["player_id"] == pid)
                 p = by_id[pid]
-                who = (p.get("hero") or (game.get("character") if p.get("is_host") else None) or {}).get("name") \
-                    or p.get("name") or "Игрок"
+                hero = game.get("character") if p.get("is_host") else p.get("hero")
+                if not hero or p.get("spectator") or p.get("ai"):
+                    continue
+                who = hero.get("name") or p.get("name") or "Игрок"
                 game["messages"].append({"role": "user", "content": act["action"],
                                          "ts": _now(), "who": who})
-                combined.append(f"{who} — {act['action']}")
+                actions.append((hero, who, f"{who} — {act['action']}"))
 
             # ИИ-игроки решают, что делают их герои (люди уже походили);
             # сбой модели — пустое действие, герой просто пережидает этот раунд
@@ -504,21 +536,32 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
                 for p in ai_players:
                     act = await ai_player_action(recent, p["hero"])
                     if act:
-                        game["messages"].append({"role": "user", "content": act,
-                                                 "ts": _now(), "who": p["hero"].get("name", p.get("name", "ИИ"))})
-                        combined.append(f"{p['hero'].get('name', p.get('name', 'ИИ'))} — {act}")
+                        who = p["hero"].get("name") or p.get("name", "ИИ")
+                        game["messages"].append({"role": "user", "content": act, "ts": _now(), "who": who})
+                        actions.append((p["hero"], who, f"{who} — {act}"))
             history = _history(game)
 
             if mode != "novel":
-                # судья один на раунд: действия соседей обычно влияют на один исход
+                # В старых партиях судья оценивает группу по листу ведущего.
+                # При раздельных проверках ему передаём по одному действию.
                 publish("phase", {"phase": "judge"})
-                decision = await decide_check(history, " / ".join(combined))
-                if decision.get("needs_check"):
-                    roll_info, roll_text = _check_roll(game, decision)
+                combined = " / ".join(a for _, _, a in actions)
+                results = []
+                for hero, who, action in actions if separate else [(game["character"], "", combined)]:
+                    decision = await decide_check(history, action)
+                    if not decision.get("needs_check"):
+                        continue
+                    roll_info, roll_text = _check_roll({**game, "character": hero}, decision)
+                    if separate:
+                        roll_info["who"] = who
+                        roll_text = roll_text.replace("[БРОСОК: ", f"[БРОСОК: {who} · ", 1)
                     game["messages"].append({"role": "system_roll", "content": roll_text,
                                              "ts": _now(), "roll": roll_info})
                     publish("roll", roll_info)
-                    history.append({"role": "user", "content": f"Действия раунда: {' / '.join(combined)}\n{roll_text}"})
+                    results.append(roll_text)
+                if results:
+                    summary = "\n".join(results)
+                    history.append({"role": "user", "content": f"Действия раунда: {combined}\n{summary}"})
 
             companion = game.get("companion")
             if companion:
@@ -549,6 +592,7 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
             _set_provider(new_msg, report.get("provider"))
             publish("phase", {"phase": "settle"})
             state = await extract_state(narrative)
+            changes = await team.extract_team_changes(game, narrative) if separate else None
             if mode == "novel":
                 clock.step("choices")
             choices = (await generate_choices(narrative, mode, game["setting"].get("name", ""))
@@ -556,6 +600,8 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
             clock.step("save")
             # Учитываем изменения состава и правки за весь раунд, включая ожидание итогов.
             fresh = _load_for_merge(game, memory)
+            if not fresh or not fresh.get("mp") or fresh["mp"].get("invite_token") != mp.get("invite_token"):
+                raise LLMError("сетевая партия удалена или заменена, раунд не сохранён")
             if fresh:
                 fchar = fresh.get("character") or {}
                 for key in ("inventory", "stat_points", "level", "max_hp", "equipment", "pending_loot"):
@@ -577,6 +623,9 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
                 if fresh_mp:
                     mp["players"] = fresh_mp.get("players", mp["players"])
                     mp["invite_token"] = fresh_mp.get("invite_token", mp.get("invite_token"))
+                    for key in ("poll", "offers"):
+                        if key in fresh_mp:
+                            mp[key] = fresh_mp[key]
                 # правки знаний мира: правки участников важнее, новых НПС не теряем
                 if isinstance(fresh.get("lore"), list):
                     known = {str(e.get("title", "")).lower() for e in fresh["lore"] if isinstance(e, dict)}
@@ -585,8 +634,15 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
                 game["messages"] = _merge_messages(fresh, base_len, game["messages"])
             game["messages"].append(new_msg)
             new_msg["state_before"] = _state_snapshot(game)
-
+            sheets = team.snapshot_sheets(game)
+            if sheets:
+                new_msg["state_before"]["team_sheets"] = sheets
+            if separate:
+                team.apply_team_changes(game, state, changes)
+            else:
+                mp.pop("settlement_failed", None)
             died, leveled_to = _apply_state_changes(game, state)
+            team.prune_offers(game)
             new_npc_titles = _apply_npc_lore(game, state)
             _apply_codex(game, state)
             adventure.settle(game, state, narrative)

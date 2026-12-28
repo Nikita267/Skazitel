@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
@@ -282,10 +282,22 @@ async def list_games() -> list[dict[str, Any]]:
 
 
 @router.get("/api/games/{game_id}")
-async def get_game(game_id: str) -> dict[str, Any]:
+async def get_game(game_id: str, request: Request, response: Response) -> dict[str, Any]:
     game = storage.load(game_id)
     if not game:
         raise HTTPException(404, "партия не найдена")
+    if game.get("mp"):
+        from .mp import _mp_player
+        party = game["mp"]
+        me = _mp_player(party, request.headers.get("x-mp-secret", "")) or {}
+        response.headers["Cache-Control"] = "private, no-store"
+        if not me.get("is_host"):
+            party.pop("invite_token", None)
+        party.pop("offers", None)
+        party.pop("poll", None)
+        for act in party.get("pending", []):
+            if act.get("player_id") != me.get("player_id"):
+                act.pop("action", None)
     # секреты участников не покидают сервер: свой секрет клиент получает один раз при входе
     for p in (game.get("mp") or {}).get("players", []):
         p.pop("secret", None)
@@ -293,7 +305,7 @@ async def get_game(game_id: str) -> dict[str, Any]:
     if game.get("mp"):
         game.pop("realm", None)
         for msg in game["messages"]:
-            ((msg.get("state_before") or {}).get("adventure") or {}).pop("realm", None)
+            msg.pop("state_before", None)
     return game
 
 

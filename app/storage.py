@@ -524,3 +524,17 @@ def gather_stats() -> dict[str, int]:
     # мир, в котором завершено больше всего партий: разные миры не складываются
     stats["campaign_finished"] = max(finished_in.values(), default=0)
     return stats
+
+
+def solo_copy(game: dict[str, Any]) -> dict[str, Any]:
+    """Отделить одиночную историю без ключей и снимков чужих листов."""
+    solo = {k: v for k, v in game.items() if k not in ("mp", "ctx")}
+    messages = []
+    for msg in game.get("messages", []):
+        snap = msg.get("state_before") if isinstance(msg, dict) else None
+        if isinstance(snap, dict) and "team_sheets" in snap:
+            msg = {**msg, "state_before": {k: v for k, v in snap.items() if k != "team_sheets"}}
+        messages.append(msg)
+    if "messages" in game:
+        solo["messages"] = messages
+    return solo

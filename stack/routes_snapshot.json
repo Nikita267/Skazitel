@@ -124,5 +124,16 @@
  "POST /api/games/{game_id}/fates",
  "POST /api/games/{game_id}/fates/{point_id}/branch",
  "POST /api/games/{game_id}/fates/{point_id}/restore",
- "DELETE /api/games/{game_id}/fates/{point_id}"
+ "DELETE /api/games/{game_id}/fates/{point_id}",
+ "GET /api/games/{game_id}/team",
+ "PUT /api/games/{game_id}/team/rules",
+ "PATCH /api/games/{game_id}/team/sheet",
+ "POST /api/games/{game_id}/team/item",
+ "POST /api/games/{game_id}/team/offer",
+ "POST /api/games/{game_id}/team/answer",
+ "PUT /api/games/{game_id}/team/goal",
+ "POST /api/games/{game_id}/team/message",
+ "POST /api/games/{game_id}/team/poll",
+ "POST /api/games/{game_id}/team/vote",
+ "POST /api/games/{game_id}/team/close"
 ]

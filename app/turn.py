@@ -849,6 +849,9 @@ def _rollback_state(game: dict[str, Any], msg: dict[str, Any]) -> None:
     game["quests"] = snap.get("quests", [])
     if "adventure" in snap:
         adventure.restore(game, snap["adventure"])
+    if "team_sheets" in snap:
+        from .team import restore_sheets
+        restore_sheets(game, snap)
 
 
 def _apply_state_changes(game: dict[str, Any], state: dict[str, Any]) -> tuple[bool, int]:

@@ -58,7 +58,7 @@ def build_archive(game: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:
             present.append(f)
         else:
             missing += 1
-    solo = {k: v for k, v in game.items() if k not in ("mp", "ctx")}
+    solo = storage.solo_copy(game)
     manifest = {"format": ARCHIVE_FORMAT, "format_version": ARCHIVE_VERSION, "app": APP_VERSION,
                 "schema_version": storage.SCHEMA_VERSION, "title": game.get("title", ""),
                 "exported_at": datetime.now().isoformat(timespec="seconds"),
