@@ -1,0 +1,34 @@
+"use strict";
+const vm = require("node:vm"), fs = require("node:fs"), assert = require("node:assert/strict");
+const els = {}, $ = id => (els[id] ||= {hidden:false, style:{}, classList:{add(){},remove(){}}, removeAttribute(){}, scrollTop:0});
+let next, said, closes = 0;
+const window = {speechSynthesis:{speak(m){said = m;}, cancel(){}, getVoices(){return [];}},
+  SpeechSynthesisUtterance:class {constructor(t){this.text=t;}}};
+const ui = vm.runInNewContext(fs.readFileSync("app/static/immersion.js","utf8")+"\nimmersionScreen",
+  {window, $, document:{}, setTimeout(fn){next=fn;return 1;},clearTimeout(){next=null;}});
+ui.game={id:"test",lore:[{title:"Лев, страж",portrait:"npc.png"},{title:"Фея",portrait:"../p"}]};
+ui._vnTurns=()=>[{}];
+ui.openVN=()=>ui.immersionFrame({ts:5, content:"Туман.\n**Лев:** Стой!\nФея: <b>Тише…</b>"});
+ui.renderRich=(el,text)=>el.textContent=text;
+ui.openImmersion();
+assert.equal($("#vn-text").textContent,"Туман.");
+ui.immersionStep("1");
+assert.equal($("#im-face").src,"/images/test/npc.png");
+assert.match($("#im-speaker").textContent,/Лев/);
+assert.match($("#im-speaker").textContent,/решительно/);
+ui.immersionVoice(true);
+assert.equal(said.text,"Стой!");
+ui.immersionAuto(true);
+const old = said;
+ui.immersionStep("1");
+assert.equal($("#im-face").hidden,true);
+assert.match($("#vn-text").textContent,/Тише/);
+old.onend();
+assert.equal($("#im-auto").checked,true);
+ui._ambience={close(){closes++;}};
+ui.stopImmersion();
+assert.equal(closes,1);
+assert.equal($("#im-panel").hidden,true);
+assert.equal(next,null);
+assert.equal(ui.immersionVoices(),false);
+console.log("Сцены, реплики, голоса и остановка проверены.");

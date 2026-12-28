@@ -160,6 +160,7 @@ const ui = {
 
   // ================= навигация =================
   show(id) {
+    if (!$("#vn-overlay").hidden) this.closeVN();
     if (!$("#book-layer").hidden) this.closeBook();
     $$(".screen").forEach((s) => s.classList.toggle("active", s.id === "screen-" + id));
     $(".screen.active").scrollTop = 0;
@@ -1902,6 +1903,7 @@ const ui = {
   },
 
   setBusy(on) {
+    if (on) this.pauseImmersion?.();
     this.busy = on;
     $("#btn-send").disabled = on || !!this.mp?.spectator;   // наблюдателю отправлять нечего
     $("#btn-regen").disabled = on;
@@ -2789,7 +2791,7 @@ const ui = {
 
   async runTurn(url, body, userText) {
     this.setBusy(true);
-    speechSynthesis?.cancel?.();
+    window.speechSynthesis?.cancel?.();
     const chat = $("#chat");
     //choices больше не актуальны
     $$(".choices", chat).forEach((c) => c.remove());
@@ -2922,7 +2924,7 @@ const ui = {
     if (narrative && (url.endsWith("/turn") || url.endsWith("/master-turn") || url.endsWith("/regenerate"))) {
       this.renderChoices(this._pendingChoices || []);
       this._pendingChoices = null;
-      if (this.tts) this._speakSmart(narrative);
+      if (this.tts && !this.immersionVoices?.()) this._speakSmart(narrative);
     }
     this.renderChronicle();
     this.setBusy(false);
@@ -3277,7 +3279,7 @@ const ui = {
     $("#vn-overlay").hidden = false;
     this.updateVN();
   },
-  closeVN() { $("#vn-overlay").hidden = true; },
+  closeVN() { this.stopImmersion?.(); $("#vn-overlay").hidden = true; },
 
   _vnTurns() {
     // ходы новеллы — реплики мастера (в режиме «вы ведёте» и в мультиплеере это реплики героя)
@@ -3331,6 +3333,7 @@ const ui = {
       }
     }
     this._vnNav(turns.length);
+    this.immersionFrame?.(msg);
   },
 
   _vnBackground(turns, at) {
@@ -3848,7 +3851,7 @@ const ui = {
 
   _stopAudio() {
     if (this._audio) { try { this._audio.pause(); } catch (e) {} this._audio = null; }
-    try { speechSynthesis?.cancel?.(); } catch (e) {}
+    try { window.speechSynthesis?.cancel?.(); } catch (e) {}
   },
 
   // ---------- голосовой ввод (Whisper через движок) ----------
@@ -4770,6 +4773,7 @@ Object.assign(ui, realmScreen);
 Object.assign(ui, worldScreen);
 Object.assign(ui, atlasScreen);
 Object.assign(ui, fatesScreen);
+Object.assign(ui, immersionScreen);
 Object.assign(ui, campaignScreen);
 
 // ================= делегирование событий =================

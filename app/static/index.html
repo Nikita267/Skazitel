@@ -5,12 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<link rel="stylesheet" href="/style.css?v=82">
-<link rel="stylesheet" href="/pace.css?v=82">
-<link rel="stylesheet" href="/realm.css?v=82">
-<link rel="stylesheet" href="/world.css?v=82">
-<link rel="stylesheet" href="/atlas.css?v=82">
-<link rel="stylesheet" href="/fates.css?v=82">
+<link rel="stylesheet" href="/style.css?v=83">
+<link rel="stylesheet" href="/pace.css?v=83">
+<link rel="stylesheet" href="/realm.css?v=83">
+<link rel="stylesheet" href="/world.css?v=83">
+<link rel="stylesheet" href="/atlas.css?v=83">
+<link rel="stylesheet" href="/fates.css?v=83">
+<link rel="stylesheet" href="/immersion.css?v=83">
 </head>
 <body>
 
@@ -227,6 +228,7 @@
           <button class="mini" data-onclick="openWorld">Время и фракции</button>
           <button class="mini" data-onclick="openAtlas">Карта земель</button>
           <button class="mini" data-onclick="openFates">Другие судьбы</button>
+          <button class="mini" data-onclick="openImmersion">Погружение</button>
           <!-- book-buttons -->
         </div>
       </section>
@@ -787,6 +789,24 @@
 <div id="vn-overlay" class="vn" hidden>
   <div class="vn-bg" id="vn-bg"><div class="vn-layer" id="vn-bg-a"></div><div class="vn-layer" id="vn-bg-b"></div></div>
   <button class="icon-btn vn-close" data-onclick="closeVN" title="Выйти"><span data-ic="close"></span></button>
+  <div id="im-panel" hidden>
+    <img id="im-face" alt="" hidden>
+    <div>
+      <strong id="im-speaker"></strong>
+      <div class="book-actions">
+        <button class="mini" id="im-back" data-onclick="immersionStep" data-arg="-1">Назад</button>
+        <span id="im-count"></span>
+        <button class="mini" id="im-next" data-onclick="immersionStep" data-arg="1">Далее</button>
+        <label><input id="im-auto" type="checkbox" data-onchange="immersionAuto"> Авто</label>
+        <label><input id="im-voice" type="checkbox" data-onchange="immersionVoice"> Голоса</label>
+        <select id="im-sound" aria-label="Звуки окружения" data-onchange="immersionSound">
+          <option value="">Тишина</option><option value="rain">Дождь</option>
+          <option value="forest">Лес</option><option value="inn">Таверна</option><option value="battle">Бой</option>
+        </select>
+        <button class="mini" data-onclick="immersionFull">Во весь экран</button>
+      </div>
+    </div>
+  </div>
   <div class="vn-text" id="vn-text"></div>
   <div class="vn-nav" id="vn-nav" hidden>
     <button type="button" id="vn-prev" data-onclick="vnPrev" title="Предыдущий ход" aria-label="Предыдущий ход"><span data-ic="chevronLeft"></span></button>
@@ -816,14 +836,15 @@
     <div id="book-body"></div>
   </article>
 </div>
-<script src="/icons.js?v=82"></script>
-<script src="/campaign.js?v=82"></script>
-<script src="/pace.js?v=82"></script>
-<script src="/journal.js?v=82"></script>
-<script src="/realm.js?v=82"></script>
-<script src="/world.js?v=82"></script>
-<script src="/atlas.js?v=82"></script>
-<script src="/fates.js?v=82"></script>
-<script src="/app.js?v=82"></script>
+<script src="/icons.js?v=83"></script>
+<script src="/campaign.js?v=83"></script>
+<script src="/pace.js?v=83"></script>
+<script src="/journal.js?v=83"></script>
+<script src="/realm.js?v=83"></script>
+<script src="/world.js?v=83"></script>
+<script src="/atlas.js?v=83"></script>
+<script src="/fates.js?v=83"></script>
+<script src="/immersion.js?v=83"></script>
+<script src="/app.js?v=83"></script>
 </body>
 </html>

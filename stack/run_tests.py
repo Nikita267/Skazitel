@@ -143,6 +143,7 @@ COMMANDS = [
     ("Карта земель на клиенте", ["node", "stack/test_atlas.js"]),
     ("Другие судьбы", [sys.executable, "stack/test_fates.py"]),
     ("Другие судьбы на клиенте", ["node", "stack/test_fates.js"]),
+    ("Погружение на клиенте", ["node", "stack/test_immersion.js"]),
     ("самопроверка тестов (портит и чинит статику)", ["node", "stack/test_static_selfcheck.js"]),
 ]
 

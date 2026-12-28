@@ -1,0 +1,16 @@
+.vn.cinema { display:flex; flex-direction:column; align-items:center; justify-content:flex-end; padding-top:58px; overflow:auto }
+.cinema .vn-text { max-height:34vh; min-height:72px; background:rgba(20,16,12,.87) }
+#im-panel { position:relative; z-index:2; width:min(860px,92vw); margin:0 auto 8px; padding:10px 14px; border-radius:14px; background:rgba(20,16,12,.89); border:1px solid var(--border-strong); display:flex; gap:14px; align-items:center }
+#im-face { width:clamp(54px,11vw,120px); aspect-ratio:4/5; object-fit:cover; border-radius:10px; border:1px solid var(--gold-leaf) }
+#im-speaker { display:block; font:600 19px var(--serif); color:var(--gold-leaf); margin-bottom:6px; overflow-wrap:anywhere }
+#im-panel .book-actions { align-items:center; font-size:13px }
+#im-panel select { width:auto; padding:5px }
+.cinema .vn-choices { max-height:21vh; overflow-y:auto; flex:none }
+.cinema .vn-input { flex:none; margin-bottom:10px }
+@media(max-height:630px), (max-width:520px) {
+  #im-panel { padding:7px; gap:8px; align-items:flex-start }
+  #im-panel .book-actions { gap:4px }
+  .cinema .vn-text { padding:10px 12px; font-size:16px; max-height:28vh }
+  .cinema .vn-choices { max-height:15vh }
+}
+@media (prefers-reduced-motion:reduce) { .cinema .vn-layer { transition:none } }
