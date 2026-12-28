@@ -25,6 +25,11 @@ function readableError(status, detail) {
 const api = {
   async req(method, url, body, headers) {
     const opt = { method, headers: { "Content-Type": "application/json", ...(headers || {}) } };
+    const part = url.match(/^\/api\/games\/([a-f0-9]{12})(?:\/|$)/);
+    if (part && !opt.headers["X-Mp-Secret"]) {
+      const creds = ui._mpCredsFor(part[1]);
+      if (creds?.secret) opt.headers["X-Mp-Secret"] = creds.secret;
+    }
     if (body !== undefined) opt.body = JSON.stringify(body);
     let r;
     try {
@@ -155,6 +160,7 @@ const ui = {
 
   // ================= навигация =================
   show(id) {
+    if (!$("#book-layer").hidden) this.closeBook();
     $$(".screen").forEach((s) => s.classList.toggle("active", s.id === "screen-" + id));
     $(".screen.active").scrollTop = 0;
   },
@@ -4742,6 +4748,7 @@ const ui = {
   },
 };
 // экран кампании — отдельный объект в campaign.js (загружен раньше): приобщаем к ui
+Object.assign(ui, paceScreen);
 Object.assign(ui, campaignScreen);
 
 // ================= делегирование событий =================
@@ -4838,6 +4845,7 @@ document.addEventListener("keydown", (e) => {
   // открыт диалог подтверждения/ввода — Esc принадлежит ему, подлежащий слой не трогаем
   if (!$("#dialog").hidden) return;
   if (!$("#lightbox").hidden) { ui.closeLightbox(); return; }
+  if (!$("#book-layer").hidden) { ui.closeBook(); return; }
   if (!$("#vn-overlay").hidden) { ui.closeVN(); return; }
   if (!$("#settings-modal").hidden) { ui.closeSettings(); return; }
   if (!$("#achv-modal").hidden) { ui.closeAchv(); return; }

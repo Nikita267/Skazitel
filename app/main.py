@@ -80,4 +80,7 @@ async def join_page(invite_token: str) -> FileResponse:
     return FileResponse("app/static/index.html")
 
 
+from . import pace as pace_domain  # noqa: E402
+app.include_router(pace_domain.router)
+
 app.mount("/", StaticFiles(directory="app/static", html=True), name="static")

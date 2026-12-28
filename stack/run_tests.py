@@ -131,6 +131,8 @@ COMMANDS = [
     ("снимок маршрутов (рефакторинг main.py)", [sys.executable, "stack/test_routes.py"]),
     ("фейковый движок для e2e", [sys.executable, "stack/test_e2e_server.py"]),
     ("сторож config.json и usage.json", [sys.executable, "stack/test_config_guard.py"]),
+    ("Скорость хода", [sys.executable, "stack/test_pace.py"]),
+    ("Скорость хода на клиенте", ["node", "stack/test_pace.js"]),
     ("самопроверка тестов (портит и чинит статику)", ["node", "stack/test_static_selfcheck.js"]),
 ]
 

@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<link rel="stylesheet" href="/style.css?v=76">
+<link rel="stylesheet" href="/style.css?v=77">
+<link rel="stylesheet" href="/pace.css?v=77">
 </head>
 <body>
 
@@ -213,6 +214,13 @@
     </div>
 
     <aside class="sidepanel">
+      <section class="side-sec">
+        <h3>Книга партии</h3>
+        <div id="book-tools">
+          <button class="mini" data-onclick="openPace">Скорость хода</button>
+          <!-- book-buttons -->
+        </div>
+      </section>
       <section class="side-sec" id="mp-sec" hidden>
         <h3><span data-ic="users"></span>Игроки <span id="mp-round" class="mp-round"></span></h3>
         <div id="mp-roster" class="mproster"></div>
@@ -793,8 +801,15 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="/icons.js?v=76"></script>
-<script src="/campaign.js?v=76"></script>
-<script src="/app.js?v=76"></script>
+<div id="book-layer" hidden role="dialog" aria-modal="true" aria-labelledby="book-title">
+  <article>
+    <header><h2 id="book-title"></h2><button id="book-close" data-onclick="closeBook">Закрыть</button></header>
+    <div id="book-body"></div>
+  </article>
+</div>
+<script src="/icons.js?v=77"></script>
+<script src="/campaign.js?v=77"></script>
+<script src="/pace.js?v=77"></script>
+<script src="/app.js?v=77"></script>
 </body>
 </html>

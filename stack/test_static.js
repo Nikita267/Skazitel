@@ -9,8 +9,11 @@ const dir = path.join(__dirname, "..", "app", "static");
 const html = fs.readFileSync(path.join(dir, "index.html"), "utf8");
 const js = fs.readFileSync(path.join(dir, "app.js"), "utf8");
 const camp = fs.readFileSync(path.join(dir, "campaign.js"), "utf8");
-const all = js + "\n" + camp;   // интерфейс живёт в двух файлах — сканируются одинаково
-const css = fs.readFileSync(path.join(dir, "style.css"), "utf8");
+const assets = [...html.matchAll(/(?:src|href)="\/([\w-]+\.(?:js|css))\?v=(\d+)"/g)];
+const modules = assets.map(m=>m[1]).filter(x=>x.endsWith(".js") && !["app.js","icons.js","campaign.js"].includes(x));
+const extra = modules.map(f=>fs.readFileSync(path.join(dir,f),"utf8")).join("\n");
+const all = [js,camp,extra].join("\n");
+const css = assets.filter(m=>m[1].endsWith(".css")).map(m=>fs.readFileSync(path.join(dir,m[1]),"utf8")).join("\n");
 const iconsSrc = fs.readFileSync(path.join(dir, "icons.js"), "utf8");
 
 let fails = 0;
@@ -21,6 +24,12 @@ function report(name, problems) {
 }
 
 /* ---------- 1. иконки ---------- */
+report("общая версия статики",new Set(assets.map(m=>m[2])).size === 1 ? [] : ["смешаны версии"]);
+for (const file of modules) {
+  const name=file.slice(0,-3)+"Screen";
+  report("подключён модуль "+file, js.includes("Object.assign(ui, "+name+");") && html.indexOf("/"+file+"?")<html.indexOf("/app.js?") ? [] : [name]);
+  new vm.Script(fs.readFileSync(path.join(dir,file),"utf8"));
+}
 const sandbox = { window: {} };
 vm.runInNewContext(iconsSrc, sandbox);
 const ICONS = sandbox.window.IC;
@@ -71,7 +80,7 @@ if (!/Object\.assign\(ui, campaignScreen\);/.test(js.slice(delegationAt - 120, d
   fails++;
 }
 const campSrc = camp.slice(camp.indexOf("const campaignScreen = {"));
-const methods = new Set([...(uiSrc + "\n" + campSrc).matchAll(/^\s{2}(?:async\s+)?(\w+)\(/gm)].map((m) => m[1]));
+const methods = new Set([...(uiSrc + "\n" + campSrc + "\n" + extra).matchAll(/^\s{2}(?:async\s+)?(\w+)\(/gm)].map((m) => m[1]));
 const handlers = new Set();
 for (const m of html.matchAll(/data-on(?:click|change)="(\w+)"/g)) handlers.add(m[1]);
 for (const m of all.matchAll(/data-on(?:click|change)=\\?"(\w+)/g)) handlers.add(m[1]);
@@ -112,11 +121,12 @@ report("в разметке нет дублей id", (() => {
   // Обрывки шаблонов ("#diag-" + kind) не считаются: имя не может заканчиваться дефисом.
   const isFullId = (id) => /[a-z0-9]$/.test(id);
   const usedIds = new Set();
+  const dynamicIds = new Set([...extra.matchAll(/\sid="([\w-]+)"/g)].map(m=>m[1]));
   for (const m of all.matchAll(/\$\(\s*"#([\w-]+)"/g)) usedIds.add(m[1]);
   for (const m of all.matchAll(/getElementById\(\s*"([\w-]+)"/g)) usedIds.add(m[1]);
   for (const m of all.matchAll(/querySelector\(\s*"#([\w-]+)"/g)) usedIds.add(m[1]);
   const fragments = [...usedIds].filter((id) => !isFullId(id));
-  report("id из кода существуют в разметке (" + usedIds.size + ")", [...usedIds].filter((id) => isFullId(id) && !htmlIds.has(id)));
+  report("id из кода существуют в разметке (" + usedIds.size + ")", [...usedIds].filter((id) => isFullId(id) && !htmlIds.has(id) && !dynamicIds.has(id)));
   // а для шаблонных — проверяем, что при подстановке реальных значений id существует
   const diagBad = ["server", "llm", "sd"].filter((k) => !htmlIds.has("diag-" + k));
   report("id, собираемые из шаблона (#diag-…), существуют", diagBad.map((k) => "#diag-" + k));

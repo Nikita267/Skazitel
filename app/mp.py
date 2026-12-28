@@ -14,7 +14,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from . import storage
+from . import pace, storage
 from .config import config
 from .gm import (ai_player_action, companion_action, decide_check,
                  extract_state, generate_character, generate_choices)
@@ -470,10 +470,16 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
         if not game or not mp.get("pending"):
             return {"ok": False, "detail": "нет собранных действий"}
         _MP_RUNNING.add(game_id)
+        clock = pace.Clock(game, "mp")
+
+        def publish(event: str, data: dict) -> None:
+            clock.event(event, data)
+            _mp_publish(game_id, event, data)
+
         try:
             mode = game.get("mode", "classic")
             base_len = len(game["messages"])  # для влива правок, сделанных во время рассказа
-            _mp_publish(game_id, "phase", {"phase": "memory"})
+            publish("phase", {"phase": "memory"})
             memory = await maybe_summarize(game)
 
             # действия в порядке сидов (кто раньше занял место — тем раньше ход)
@@ -493,7 +499,7 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
             # сбой модели — пустое действие, герой просто пережидает этот раунд
             ai_players = [p for p in mp.get("players", []) if p.get("ai") and p.get("hero")]
             if ai_players:
-                _mp_publish(game_id, "phase", {"phase": "ai_players"})
+                publish("phase", {"phase": "ai_players"})
                 recent = "\n".join(m["content"][:400] for m in game["messages"][-4:])
                 for p in ai_players:
                     act = await ai_player_action(recent, p["hero"])
@@ -505,47 +511,49 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
 
             if mode != "novel":
                 # судья один на раунд: действия соседей обычно влияют на один исход
-                _mp_publish(game_id, "phase", {"phase": "judge"})
+                publish("phase", {"phase": "judge"})
                 decision = await decide_check(history, " / ".join(combined))
                 if decision.get("needs_check"):
                     roll_info, roll_text = _check_roll(game, decision)
                     game["messages"].append({"role": "system_roll", "content": roll_text,
                                              "ts": _now(), "roll": roll_info})
-                    _mp_publish(game_id, "roll", roll_info)
+                    publish("roll", roll_info)
                     history.append({"role": "user", "content": f"Действия раунда: {' / '.join(combined)}\n{roll_text}"})
 
             companion = game.get("companion")
             if companion:
-                _mp_publish(game_id, "phase", {"phase": "companion"})
+                publish("phase", {"phase": "companion"})
                 recent = "\n".join(m["content"][:400] for m in game["messages"][-4:])
                 act = await companion_action(recent, companion)
                 if act:
                     game["messages"].append({"role": "companion", "content": act,
                                              "ts": _now(), "name": companion["name"]})
-                    _mp_publish(game_id, "companion", {"name": companion["name"], "action": act})
+                    publish("companion", {"name": companion["name"], "action": act})
                     history.append({"role": "user",
                                     "content": f"[Спутник {companion['name']}]: {act}"})
 
-            _mp_publish(game_id, "phase", {"phase": "narrate"})
+            publish("phase", {"phase": "narrate"})
             parts: list[str] = []
-            sampler = game.get("sampler") or {}
-            budget = LENGTH_TOKENS.get(game.get("length", "normal"), 650)
+            budget, sampler = pace.generation(game, LENGTH_TOKENS.get(game.get("length", "normal"), 650))
             report: dict[str, Any] = {}   # кто рассказал раунд (заполняет chat_stream)
             async for chunk in llm.chat_stream(history, max_tokens=budget,
                                                temperature=sampler.get("temperature"),
                                                top_p=sampler.get("top_p"), report=report, role="narrator"):
                 parts.append(chunk)
-                _mp_publish(game_id, "token", {"text": chunk})
+                publish("token", {"text": chunk})
             narrative = "".join(parts).strip()
             if not narrative:
                 raise LLMError("мастер не ответил")
 
             new_msg = {"role": "assistant", "content": narrative, "ts": _now()}
             _set_provider(new_msg, report.get("provider"))
-            _mp_publish(game_id, "phase", {"phase": "settle"})
+            publish("phase", {"phase": "settle"})
             state = await extract_state(narrative)
+            if mode == "novel":
+                clock.step("choices")
             choices = (await generate_choices(narrative, mode, game["setting"].get("name", ""))
                        if mode == "novel" else [])
+            clock.step("save")
             # Учитываем изменения состава и правки за весь раунд, включая ожидание итогов.
             fresh = _load_for_merge(game, memory)
             if fresh:
@@ -588,25 +596,26 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
             storage.save(game)
             if new_npc_titles and config.auto_npc_portraits:
                 _bg(_npc_portrait(game_id, new_npc_titles[0]))
-            _mp_publish(game_id, "state", _public_state(game, scene_en=state.get("scene_en", ""),
+            publish("state", _public_state(game, scene_en=state.get("scene_en", ""),
                                                         ctx=ctx, new_lore=new_npc_titles))
             if leveled_to:
-                _mp_publish(game_id, "levelup", {"level": leveled_to})
+                publish("levelup", {"level": leveled_to})
             if choices:
-                _mp_publish(game_id, "choices", {"choices": choices})
+                publish("choices", {"choices": choices})
             if died:
-                _mp_publish(game_id, "death", {"name": game["character"].get("name", "Герой")})
+                publish("death", {"name": game["character"].get("name", "Герой")})
             for d in await _check_achievements():
-                _mp_publish(game_id, "achievement",
+                publish("achievement",
                             {"id": d["id"], "title": d["title"], "desc": d["desc"]})
-            _mp_publish(game_id, "done", {"messages": len(game["messages"])})
+            publish("done", {"messages": len(game["messages"])})
             return {"ok": True}
         except LLMError as exc:
             # рассказ не вышел: сообщаем всем, чтобы интерфейс не ждал вечно
-            _mp_publish(game_id, "error", {"detail": str(exc)})
+            publish("error", {"detail": str(exc)})
             return {"ok": False, "detail": str(exc)}
         except Exception as exc:  # noqa: BLE001
-            _mp_publish(game_id, "error", {"detail": f"непредвиденная ошибка: {exc}"})
+            publish("error", {"detail": f"непредвиденная ошибка: {exc}"})
             return {"ok": False, "detail": f"непредвиденная ошибка: {exc}"}
         finally:
+            clock.finish()
             _MP_RUNNING.discard(game_id)

@@ -15,7 +15,7 @@ CONFIG_PATH = PROJECT_ROOT / "config.json"
 
 # Версия приложения: поднимается stack/make_release.py (релиз тегом v*),
 # видна в меню игры и в GET /api/settings
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.2.0"
 
 
 @dataclass
@@ -24,6 +24,7 @@ class Config:
     # Порт движка — в одном месте: __post_init__ перестраивает адреса ниже,
     # пока они не переопределены на что-то своё; батники и stack/gen.py
     # читают отсюда же (правило «порты не размазаны по проекту»)
+    service_port: int = 0  # необязательный второй локальный движок для коротких ролей
     engine_port: int = 5001
     llm_base_url: str = "http://127.0.0.1:5001/v1"      # OpenAI-совместимый API
     sd_base_url: str = "http://127.0.0.1:5001"          # A1111-совместимый /sdapi/v1

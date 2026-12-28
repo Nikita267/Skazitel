@@ -628,8 +628,22 @@ class LLMClient:
         started = time.monotonic()
         answer, error, marks = "", "", {}
         try:
-            result = await self._chat_json(messages, temperature=temperature, max_tokens=max_tokens,
-                                           top_p=top_p, report=marks, reasoning=reasoning)
+            # Не меняем доступные внешние ветки и не передаём ключи второму локальному движку.
+            port = config.service_port
+            result = None
+            if (isinstance(port, int) and 1024 <= port <= 65535 and port not in (config.port, config.engine_port)
+                    and not reasoning and role in {"judge", "state", "choices", "companion", "chapter_title"}
+                    and provider_chain("text")[0] == "local"):
+                try:
+                    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}/v1", trust_env=False,
+                                                 timeout=httpx.Timeout(30, connect=1)) as helper:
+                        result = await self._chat_json(messages, temperature=temperature, max_tokens=max_tokens,
+                                                       top_p=top_p, report=marks, reasoning=False, helper=helper)
+                except (LLMError, httpx.HTTPError):
+                    marks.clear()  # помощник занят или выключен — справится основной движок
+            if result is None:
+                result = await self._chat_json(messages, temperature=temperature, max_tokens=max_tokens,
+                                               top_p=top_p, report=marks, reasoning=reasoning)
             answer = json.dumps(result, ensure_ascii=False)
             return result
         except LLMError as exc:
@@ -648,6 +662,7 @@ class LLMClient:
         top_p: float | None = None,
         report: dict[str, Any] | None = None,
         reasoning: bool = True,
+        helper: httpx.AsyncClient | None = None,
     ) -> dict[str, Any]:
         """JSON-вызов по цепочке провайдеров. Повтор со строгим напоминанием при браке.
 
@@ -663,7 +678,7 @@ class LLMClient:
         расхода (usage из ответа, нет — оценка по знакам), каждый вызов — в
         статистику веток (usage.stat_call: кто ответил, кто не смог).
         """
-        chain = provider_chain("text")
+        chain = ["local"] if helper is not None else provider_chain("text")
         last_error: Exception | None = None
         self.last_provider = None
         prompt_est = estimate_tokens("".join(str(m.get("content") or "") for m in messages))
@@ -675,7 +690,7 @@ class LLMClient:
             strict = False
             requests = 0
             try:
-                session, model = self._session_for(prov)
+                session, model = (helper, "service") if helper is not None else self._session_for(prov)
                 while requests < 3:
                     payload: dict[str, Any] = {
                         "model": model,

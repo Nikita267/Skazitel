@@ -25,7 +25,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from . import anchors, campaign, images, storage
+from . import anchors, campaign, images, pace, storage
 from .achievements import evaluate as evaluate_achievements
 from .config import config
 from .gm import (DICE_MODES, STAT_RU, WordIndex, build_system_prompt, chapter_title as gm_chapter_title,
@@ -283,7 +283,7 @@ def _history(game: dict[str, Any], action: str = "") -> list[dict[str, str]]:
             # текст броска уже в скобках «[БРОСОК: …]» — второй раз не заворачиваем
             text = str(m.get("content", ""))
             msgs.append({"role": "user", "content": text if text.startswith("[БРОСОК:") else f"[БРОСОК: {text}]"})
-    return msgs
+    return pace.fit(game, msgs)
 
 
 def _roll_d20(mod: int, mode: str = "", crit: bool = False) -> dict[str, Any]:
@@ -497,6 +497,13 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
     swipe_quests = game["quests"] if _swipe_mode else None
 
     async def stream() -> AsyncIterator[str]:
+        clock = pace.Clock(game, "swipe" if _swipe_mode else "novel" if game.get("mode") == "novel" else "turn")
+        clock.step("memory")
+
+        def emit(event: str, data: dict) -> str:
+            clock.event(event, data)
+            return _sse(event, data)
+
         parts: list[str] = []                   # что мастер успел написать до сбоя
         old_swipes: list[str] | None = None
         new_msg: dict[str, Any] | None = None   # ответ мастера этого хода
@@ -570,7 +577,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
 
         try:
             mode = game.get("mode", "classic")
-            yield _sse("phase", {"phase": "memory"})
+            yield emit("phase", {"phase": "memory"})
             memory = await maybe_summarize(game)
 
             old_cuts: list[int] = []   # оборванные варианты заменяемого ответа
@@ -597,14 +604,14 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                     game["messages"].append({"role": "user", "content": action, "ts": _now()})
                     history.append({"role": "user", "content": action})
                 else:
-                    yield _sse("phase", {"phase": "judge"})
+                    yield emit("phase", {"phase": "judge"})
                     decision = await decide_check(history, action)
                     if decision.get("needs_check"):
                         roll_info, roll_text = _check_roll(game, decision)
                         game["messages"].append({"role": "user", "content": action, "ts": _now()})
                         game["messages"].append({"role": "system_roll", "content": roll_text,
                                                  "ts": _now(), "roll": roll_info})
-                        yield _sse("roll", roll_info)
+                        yield emit("roll", roll_info)
                         history.append({"role": "user", "content": f"Действие: {action}\n{roll_text}"})
                     else:
                         game["messages"].append({"role": "user", "content": action, "ts": _now()})
@@ -614,32 +621,34 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             # (свайп/перегенерация не запускают новое действие — только пересказ)
             companion = game.get("companion")
             if companion and not _swipe_mode:
-                yield _sse("phase", {"phase": "companion"})
+                yield emit("phase", {"phase": "companion"})
                 recent = "\n".join(m["content"][:400] for m in game["messages"][-4:])
                 act = await companion_action(recent, companion)
                 if act:
                     game["messages"].append({"role": "companion", "content": act,
                                              "ts": _now(), "name": companion["name"]})
-                    yield _sse("companion", {"name": companion["name"], "action": act})
+                    yield emit("companion", {"name": companion["name"], "action": act})
                     # нарратив строится по той же истории: мастер видит факт сцены
                     history.append({"role": "user",
                                     "content": f"[Спутник {companion['name']}]: {act}"})
 
-            yield _sse("phase", {"phase": "narrate"})
-            budget = LENGTH_TOKENS.get(game.get("length", "normal"), 650)
-            sampler = game.get("sampler") or {}
+            yield emit("phase", {"phase": "narrate"})
+            budget, sampler = pace.generation(game, LENGTH_TOKENS.get(game.get("length", "normal"), 650))
             async for chunk in llm.chat_stream(
                     history, max_tokens=budget,
                     temperature=sampler.get("temperature"),
                     top_p=sampler.get("top_p"), report=report, role="narrator"):
                 parts.append(chunk)
-                yield _sse("token", {"text": chunk})
+                yield emit("token", {"text": chunk})
 
             narrative = "".join(parts).strip()
-            yield _sse("phase", {"phase": "settle"})
+            yield emit("phase", {"phase": "settle"})
             state = await extract_state(narrative)
+            if mode == "novel":
+                clock.step("choices")
             choices = (await generate_choices(narrative, mode, game["setting"].get("name", ""))
                        if mode == "novel" else [])
+            clock.step("save")
             # Между чтением правок, снимком для отката и записью нет ожиданий модели.
             merge_fresh(state)
             if old_swipes is not None:
@@ -670,20 +679,20 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             # авто-портрет нового НПС (в фоне, без блокировки ответа)
             if new_npc_titles and config.auto_npc_portraits:
                 _bg(_npc_portrait(game["id"], new_npc_titles[0]))
-            yield _sse("state", _public_state(game, scene_en=state.get("scene_en", ""), ctx=ctx,
+            yield emit("state", _public_state(game, scene_en=state.get("scene_en", ""), ctx=ctx,
                                               new_lore=new_npc_titles))
             if leveled_to:
-                yield _sse("levelup", {"level": leveled_to})
+                yield emit("levelup", {"level": leveled_to})
             if choices:
-                yield _sse("choices", {"choices": choices})
+                yield emit("choices", {"choices": choices})
             if died:
-                yield _sse("death", {"name": game["character"].get("name", "Герой")})
+                yield emit("death", {"name": game["character"].get("name", "Герой")})
             for d in await _check_achievements():
-                yield _sse("achievement", {"id": d["id"], "title": d["title"], "desc": d["desc"]})
+                yield emit("achievement", {"id": d["id"], "title": d["title"], "desc": d["desc"]})
             cap_event = _cap_notice_sse(report)   # ход зовёт на каждом ответе — текст уйдёт один раз за день
             if cap_event:
                 yield cap_event
-            yield _sse("done", {"messages": len(game["messages"])})
+            yield emit("done", {"messages": len(game["messages"])})
         except (asyncio.CancelledError, GeneratorExit):
             # клиент ушёл посреди стрима (закрыл вкладку, уснул ноутбук): ответ
             # слать уже некому, но написанное до обрыва обязано попасть в сейв
@@ -700,10 +709,12 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                 except Exception:  # noqa: BLE001
                     fresh = []
                 for d in fresh:
-                    yield _sse("achievement", {"id": d["id"], "title": d["title"], "desc": d["desc"]})
-                yield _sse("error", {"detail": detail, "interrupted": True})
+                    yield emit("achievement", {"id": d["id"], "title": d["title"], "desc": d["desc"]})
+                yield emit("error", {"detail": detail, "interrupted": True})
             else:
-                yield _sse("error", {"detail": detail})
+                yield emit("error", {"detail": detail})
+        finally:
+            clock.finish()
 
     return StreamingResponse(stream(), media_type="text/event-stream")
 
@@ -988,7 +999,7 @@ def _ctx_usage(game: dict[str, Any]) -> dict[str, int]:
     """Оценка заполнения контекста LLM (токены грубо ~3 символа)."""
     hist = _history(game)
     used = sum(estimate_tokens(m["content"]) for m in hist)
-    return {"used": used, "max": config.llm_max_context}
+    return {"used": used, "max": pace.window(game)}
 
 
 async def _npc_portrait(game_id: str, npc_name: str) -> None:
@@ -1104,6 +1115,13 @@ async def continue_turn(game_id: str) -> StreamingResponse:
         raise HTTPException(400, "продолжать можно только ответ мастера")
 
     async def stream() -> AsyncIterator[str]:
+        clock = pace.Clock(game, "continue")
+        clock.step("memory")
+
+        def emit(event: str, data: dict) -> str:
+            clock.event(event, data)
+            return _sse(event, data)
+
         parts: list[str] = []      # дописанное: при сбое оно остаётся в сейве
         kept = False               # дописанное уже записано в сейв
         creport: dict[str, Any] = {}   # ветка, которая дописывала (заполняет chat_stream)
@@ -1169,10 +1187,11 @@ async def continue_turn(game_id: str) -> StreamingResponse:
             try:
                 memory = await maybe_summarize(game)
                 history = _history(game)  # заканчивается сообщением мастера
-                budget = max(200, LENGTH_TOKENS.get(game.get("length", "normal"), 650) // 2)
+                clock.step("narrate")
+                budget = max(200, pace.generation(game, LENGTH_TOKENS.get(game.get("length", "normal"), 650))[0] // 2)
                 async for chunk in llm.chat_stream(history, max_tokens=budget, report=creport, role="narrator"):
                     parts.append(chunk)
-                    yield _sse("token", {"text": chunk})
+                    yield emit("token", {"text": chunk})
             except (asyncio.CancelledError, GeneratorExit):
                 save_cut()   # клиент ушёл посреди стрима — дописанное не теряется
                 raise
@@ -1182,18 +1201,19 @@ async def continue_turn(game_id: str) -> StreamingResponse:
             text = "".join(parts).strip()
             if fail:
                 if save_cut():
-                    yield _sse("error", {"detail": fail, "interrupted": True})
+                    yield emit("error", {"detail": fail, "interrupted": True})
                 else:
-                    yield _sse("error", {"detail": fail})   # мастер не ответил вовсе: ничего не меняется
+                    yield emit("error", {"detail": fail})   # мастер не ответил вовсе: ничего не меняется
                 return
             if not text:
-                yield _sse("state", _public_state(game))
+                yield emit("state", _public_state(game))
                 cap_event = _cap_notice_sse(creport)
                 if cap_event:
                     yield cap_event
-                yield _sse("done", {"continued": True})
+                yield emit("done", {"continued": True})
                 return
 
+            clock.step("settle")
             merge_fresh(read_quests=False)  # исходные квесты нужны для сравнения после итогов
             base = game["messages"][-1]
             if base.get("interrupted"):
@@ -1217,16 +1237,16 @@ async def continue_turn(game_id: str) -> StreamingResponse:
                 kept = True
                 if new_npc_titles and config.auto_npc_portraits:
                     _bg(_npc_portrait(game_id, new_npc_titles[0]))
-                yield _sse("state", _public_state(game, scene_en=state.get("scene_en", ""),
+                yield emit("state", _public_state(game, scene_en=state.get("scene_en", ""),
                                                   ctx=_ctx_usage(game), new_lore=new_npc_titles))
                 if leveled_to:
-                    yield _sse("levelup", {"level": leveled_to})
+                    yield emit("levelup", {"level": leveled_to})
                 if died:
-                    yield _sse("death", {"name": game["character"].get("name", "Герой")})
+                    yield emit("death", {"name": game["character"].get("name", "Герой")})
                 cap_event = _cap_notice_sse(creport)
                 if cap_event:
                     yield cap_event
-                yield _sse("done", {"continued": True})
+                yield emit("done", {"continued": True})
                 return
 
             # обычный ответ: дописанное учитывается само по себе (ответ уже применён ходом).
@@ -1267,23 +1287,25 @@ async def continue_turn(game_id: str) -> StreamingResponse:
             storage.save(game)
             kept = True
             if leveled_to:
-                yield _sse("levelup", {"level": leveled_to})
-            yield _sse("state", _public_state(game))
+                yield emit("levelup", {"level": leveled_to})
+            yield emit("state", _public_state(game))
             if died:
-                yield _sse("death", {"name": char.get("name", "Герой")})
+                yield emit("death", {"name": char.get("name", "Герой")})
             cap_event = _cap_notice_sse(creport)
             if cap_event:
                 yield cap_event
-            yield _sse("done", {"continued": True})
+            yield emit("done", {"continued": True})
         except (asyncio.CancelledError, GeneratorExit):
             save_cut()   # клиент ушёл во время расчёта итогов — дописанное не теряется
             raise
         except Exception as exc:   # после заголовков HTTP ошибку отдаём только событием
             # сбой в итогах продолжения: дописанное всё равно остаётся в сейве
             if save_cut():
-                yield _sse("error", {"detail": f"сбой продолжения: {exc}", "interrupted": True})
+                yield emit("error", {"detail": f"сбой продолжения: {exc}", "interrupted": True})
             else:
-                yield _sse("error", {"detail": f"сбой продолжения: {exc}"})
+                yield emit("error", {"detail": f"сбой продолжения: {exc}"})
+        finally:
+            clock.finish()
 
     return StreamingResponse(stream(), media_type="text/event-stream")
 
@@ -1356,6 +1378,13 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
         g["messages"] = _merge_messages(fresh, base_len, g["messages"], old_swipes)
 
     async def stream() -> AsyncIterator[str]:
+        clock = pace.Clock(game, "master")
+        clock.step("memory")
+
+        def emit(event: str, data: dict) -> str:
+            clock.event(event, data)
+            return _sse(event, data)
+
         hero_msg: dict[str, Any] | None = None   # реплика ИИ-героя этого хода
         saved = False                            # ход уже в сейве целиком
 
@@ -1379,12 +1408,12 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
 
         try:
             if not _swipe_mode:
-                yield _sse("phase", {"phase": "master"})
+                yield emit("phase", {"phase": "master"})
                 game["messages"].append({"role": "user", "content": scene[:4000],
                                          "ts": _now(), "who": "Мастер"})
             # герой отвечает на происходящее: свежая история целиком — он
             # помнит контекст лучше, чем по четырём последним сообщениям
-            yield _sse("phase", {"phase": "hero"})
+            yield emit("phase", {"phase": "hero"})
             recent = "\n".join(f"{('Мастер' if x.get('who') == 'Мастер' else x.get('who') or 'Герой') if x.get('role') in ('user', 'assistant') else 'История'}: {x['content'][:400]}"
                                for x in game["messages"][-12:])
             action = await pc_reply(game["character"], recent,
@@ -1394,8 +1423,8 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
                 # «замер» — можно перегенерировать
                 _merge_fresh(game)
                 storage.save(game)
-                yield _sse("error", {"detail": "герой не ответил — попробуйте ещё раз или переформулируйте сцену"})
-                yield _sse("done", {"messages": len(game["messages"])})
+                yield emit("error", {"detail": "герой не ответил — попробуйте ещё раз или переформулируйте сцену"})
+                yield emit("done", {"messages": len(game["messages"])})
                 return
             hero_name = game["character"].get("name", "Герой")
             if old_swipes is not None:
@@ -1408,21 +1437,21 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
                 hero_msg = {"role": "assistant", "content": action, "ts": _now(),
                             "who": hero_name}
             game["messages"].append(hero_msg)
-            yield _sse("hero", {"name": hero_name, "action": action})
+            yield emit("hero", {"name": hero_name, "action": action})
 
             # спутник героя отыгрывает свой ход (если есть) — как в обычном ходу
             companion = game.get("companion")
             if companion and not _swipe_mode:
-                yield _sse("phase", {"phase": "companion"})
+                yield emit("phase", {"phase": "companion"})
                 comp_recent = "\n".join(m["content"][:400] for m in game["messages"][-4:])
                 comp_act = await companion_action(comp_recent, companion)
                 if comp_act:
                     game["messages"].append({"role": "companion", "content": comp_act,
                                              "ts": _now(), "name": companion["name"]})
-                    yield _sse("companion", {"name": companion["name"], "action": comp_act})
+                    yield emit("companion", {"name": companion["name"], "action": comp_act})
 
             # состояние из сцены и действия героя (находки/урон/квесты)
-            yield _sse("phase", {"phase": "settle"})
+            yield emit("phase", {"phase": "settle"})
             scene_text = scene
             if _swipe_mode:
                 # сцена уже в истории — берём последний ход мастера-человека
@@ -1440,15 +1469,15 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
             saved = True
             if new_npc_titles and config.auto_npc_portraits:
                 _bg(_npc_portrait(game_id, new_npc_titles[0]))
-            yield _sse("state", _public_state(game, scene_en=state.get("scene_en", ""),
+            yield emit("state", _public_state(game, scene_en=state.get("scene_en", ""),
                                               ctx=ctx, new_lore=new_npc_titles))
             if leveled_to:
-                yield _sse("levelup", {"level": leveled_to})
+                yield emit("levelup", {"level": leveled_to})
             if died:
-                yield _sse("death", {"name": hero_name})
+                yield emit("death", {"name": hero_name})
             for d in await _check_achievements():
-                yield _sse("achievement", {"id": d["id"], "title": d["title"], "desc": d["desc"]})
-            yield _sse("done", {"messages": len(game["messages"])})
+                yield emit("achievement", {"id": d["id"], "title": d["title"], "desc": d["desc"]})
+            yield emit("done", {"messages": len(game["messages"])})
         except (asyncio.CancelledError, GeneratorExit):
             # клиент ушёл посреди хода: ответ слать некому, сцена и реплика — в сейв
             save_cut()
@@ -1456,8 +1485,10 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
         except Exception as exc:  # noqa: BLE001 — LLMError и непредвиденное
             detail = str(exc) if isinstance(exc, LLMError) else f"непредвиденная ошибка: {exc}"
             if save_cut():
-                yield _sse("error", {"detail": detail, "interrupted": True})
+                yield emit("error", {"detail": detail, "interrupted": True})
             else:
-                yield _sse("error", {"detail": detail})
+                yield emit("error", {"detail": detail})
+        finally:
+            clock.finish()
 
     return StreamingResponse(stream(), media_type="text/event-stream")
