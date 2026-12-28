@@ -80,7 +80,9 @@ if (!/Object\.assign\(ui, campaignScreen\);/.test(js.slice(delegationAt - 120, d
   fails++;
 }
 const campSrc = camp.slice(camp.indexOf("const campaignScreen = {"));
-const methods = new Set([...(uiSrc + "\n" + campSrc + "\n" + extra).matchAll(/^\s{2}(?:async\s+)?(\w+)\(/gm)].map((m) => m[1]));
+const methodNames = [...(uiSrc + "\n" + campSrc + "\n" + extra).matchAll(/^\s{2}(?:async\s+)?(\w+)\(/gm)].map((m) => m[1]);
+const methods = new Set(methodNames);
+report("модули не затирают методы ui", methodNames.filter((name,i)=>methodNames.indexOf(name)!==i));
 const handlers = new Set();
 for (const m of html.matchAll(/data-on(?:click|change)="(\w+)"/g)) handlers.add(m[1]);
 for (const m of all.matchAll(/data-on(?:click|change)=\\?"(\w+)/g)) handlers.add(m[1]);

@@ -3720,7 +3720,7 @@ const ui = {
     $("#book-modal").hidden = false;
   },
 
-  closeBook() { $("#book-modal").hidden = true; },
+  closeExportBook() { $("#book-modal").hidden = true; },
 
   exportBookTheme(theme) {
     $("#book-modal").hidden = true;
@@ -4877,6 +4877,7 @@ document.addEventListener("keydown", (e) => {
   // открыт диалог подтверждения/ввода — Esc принадлежит ему, подлежащий слой не трогаем
   if (!$("#dialog").hidden) return;
   if (!$("#lightbox").hidden) { ui.closeLightbox(); return; }
+  if (!$("#book-modal").hidden) { ui.closeExportBook(); return; }
   if (!$("#book-layer").hidden) { ui.closeBook(); return; }
   if (!$("#vn-overlay").hidden) { ui.closeVN(); return; }
   if (!$("#settings-modal").hidden) { ui.closeSettings(); return; }
