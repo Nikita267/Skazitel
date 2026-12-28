@@ -15,6 +15,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 os.chdir(ROOT)  # StaticFiles в app.main монтирует "app/static" относительно CWD
@@ -606,6 +607,186 @@ def t_mp_round_unchanged():
     check("мультиплеер: действия раунда остались собранными, история не изменилась", g2 == before)
 
 
+def _long_game(n=23):
+    g = _game()
+    g["chapter_size"] = 50
+    g["messages"] = [{"role": "user" if i % 2 else "assistant",
+                      "content": f"Событие {i:03}", "ts": str(i)} for i in range(n)]
+    storage.save(g)
+    return g
+
+
+def _round(g):
+    g["mp"] = {"players": [{"player_id": "p1", "is_host": True, "name": "Ведущий"},
+                           {"player_id": "p2", "hero": {**_hero(), "name": "Кай"}, "name": "Гость"}],
+               "pending": [{"player_id": "p1", "action": "стучу"}, {"player_id": "p2", "action": "жду"}],
+               "round": 0}
+    storage.save(g)
+    return asyncio.run(mp_mod._mp_resolve_round(g["id"]))
+
+
+def t_auto_memory():
+    """Проверяем результат после настоящего перечитывания сейва, а не только в памяти."""
+    tc = TestClient(m.app)
+    chunks = []
+
+    async def summarize(prev, chunk, hint):
+        chunks.append(chunk)
+        return "Первая сводка"
+
+    with patch.object(t, "summarize_chunk", summarize), patched(tokens=["Рассказ."]):
+        g = _long_game(22)
+        _turn(tc, g["id"])
+        check("ровно 22 сообщения: рано сжимать", not chunks)
+        for route in ("turn", "regenerate", "continue", "mp"):
+            chunks.clear()
+            g = _long_game()
+            gid = g["id"]
+            if route == "mp":
+                result = _round(g)
+                ok = result.get("ok") is True
+            else:
+                events = _turn(tc, gid) if route == "turn" else sse(tc.post(f"/api/games/{gid}/{route}"))
+                ok = bool(events) and events[-1][0] == "done"
+            saved = storage.load(gid)
+            marked = [i for i, msg in enumerate(saved["messages"]) if msg.get("archived")]
+            check(f"{route}: сводка и ровно 15 отметок переживают запись", ok and
+                  saved.get("chronicle") == "Первая сводка" and marked == list(range(15)), str(marked))
+            if route == "mp":
+                _round(saved)
+            else:
+                _turn(tc, gid)
+            check(f"{route}: следующий ход не сжимает те же события", len(chunks) == 1, str(len(chunks)))
+
+        chunks.clear()
+        g = _long_game()
+        called = []
+        for i in range(1, 31):
+            before = len(chunks)
+            _turn(tc, g["id"], action=f"Шаг {i}")
+            if len(chunks) != before:
+                called.append(i)
+        msgs = storage.load(g["id"])["messages"]
+        sent = [line.split(": ", 1)[1] for chunk in chunks for line in chunk.splitlines()]
+        check("30 ходов: четыре последовательные сводки без пропусков и повторов",
+              called == [1, 9, 17, 25] and len(msgs) == 83 and len(sent) == 63
+              and sent == [msg["content"] for msg in msgs if msg.get("archived")], str(called))
+
+        chunks.clear()
+        g = _long_game(45)
+        for msg in g["messages"]:
+            msg["content"] += "я" * 400
+        storage.save(g)
+        _turn(tc, g["id"])
+        msgs = storage.load(g["id"])["messages"]
+        sent = chunks[0].splitlines()
+        check("длинная история: в архиве только переданные летописцу строки, остальные ещё в контексте",
+              0 < len(sent) < 37 and len(chunks[0]) <= 6000 and
+              [i for i, msg in enumerate(msgs) if msg.get("archived")] == list(range(len(sent)))
+              and all(line.endswith(g["messages"][i]["content"][:400]) for i, line in enumerate(sent)))
+
+    g = _long_game()
+    gid = g["id"]
+    with patch.object(t, "summarize_chunk", return_value=""), patched(tokens=["Рассказ."]):
+        _turn(tc, gid)
+    saved = storage.load(gid)
+    check("пустая сводка: нет архивации", not saved.get("chronicle") and
+          not any(msg.get("archived") for msg in saved["messages"]))
+
+    def edit_first():
+        fresh = storage.load(gid)
+        fresh["messages"][0]["content"] = "Исправленное начало"
+        storage.save(fresh)
+
+    with patch.object(t, "summarize_chunk", summarize), patched(tokens=["Фраза"], during=edit_first):
+        _turn(tc, gid)
+    saved = storage.load(gid)
+    check("правка сжимаемого текста: устаревшая сводка отброшена, правка в контексте",
+          saved["messages"][0]["content"] == "Исправленное начало" and not saved.get("chronicle")
+          and not any(msg.get("archived") for msg in saved["messages"]))
+
+    g = _long_game()
+    with patch.object(t, "summarize_chunk", summarize), patched(exc=NO_ANSWER):
+        _turn(tc, g["id"])
+    check("летописец ответил, мастер нет: преждевременной записи нет", storage.load(g["id"]) == g)
+    with patch.object(t, "summarize_chunk", summarize), patched(tokens=["Полфразы"], exc=BREAK):
+        _turn(tc, g["id"])
+    saved = storage.load(g["id"])
+    check("обрыв: вместе с фрагментом сохранены сводка и отметки", saved["messages"][-1].get("interrupted")
+          and saved.get("chronicle") == "Первая сводка" and sum(bool(x.get("archived")) for x in saved["messages"]) == 15)
+
+
+def t_live_edits():
+    tc = TestClient(m.app)
+    for route in ("turn", "continue", "master-turn", "mp", "settle", "cut"):
+        g = _game(master="human" if route == "master-turn" else "ai")
+        g["quests"] = [{"title": "Старый", "status": "active", "note": ""}]
+        storage.save(g)
+        gid = g["id"]
+
+        def clear():
+            r = tc.put(f"/api/games/{gid}/quests", json={"quests": []})
+            assert r.status_code == 200 and r.json() == []
+
+        async def late_edit(text):
+            clear()
+            return {**EMPTY, "quest_updates": [{"title": "Старый", "status": "done"}, {"title": "Новый"}]}
+
+        async def reply(*args):
+            clear()
+            return "Вея кивает."
+
+        with patched(tokens=["Дверь открыта."], exc=BREAK if route == "cut" else None,
+                     during=clear if route != "settle" else None,
+                     state={"npc_updates": [{"name": "Кай, маг"}, {"name": "Лариса, кузнец"}]}):
+            if route == "mp":
+                result = _round(g)
+                ok = result.get("ok") is True
+                check("раунд: герой гостя с ролью не стал НПС, кузнец записан",
+                      [e["title"] for e in storage.load(gid)["lore"]] == ["Лариса"])
+            else:
+                if route == "master-turn":
+                    with patch.object(t, "pc_reply", reply):
+                        ev = sse(tc.post(f"/api/games/{gid}/master-turn", json={"scene": "Входи."}))
+                elif route == "continue":
+                    ev = sse(tc.post(f"/api/games/{gid}/continue"))
+                elif route == "settle":
+                    with patch.object(t, "extract_state", late_edit):
+                        ev = _turn(tc, gid)
+                else:
+                    ev = _turn(tc, gid)
+                ok = bool(ev) and ev[-1][0] == ("error" if route == "cut" else "done")
+        saved = storage.load(gid)
+        expected = ["Новый"] if route == "settle" else []
+        check(f"{route}: удалённый последний квест не вернулся",
+              ok and [q["title"] for q in saved["quests"]] == expected, str(saved["quests"]))
+        if route != "continue":
+            check(f"{route}: откат тоже не вернёт удалённый квест",
+                  saved["messages"][-1].get("state_before", {}).get("quests") == [])
+
+
+def t_swipe_edited_quests():
+    """Из старого варианта нельзя взять награду, из новой правки нельзя потерять удаление."""
+    tc = TestClient(m.app)
+    g = _game()
+    g["quests"] = [{"title": "Старый", "status": "active", "note": ""}]
+    storage.save(g)
+    with patched(tokens=["Первый вариант."], state={"quest_updates": [{"title": "Из первого"}]}):
+        _turn(tc, g["id"])
+
+    def clear_old():
+        # Удалён «Старый», а «Из первого» игрок не трогал.
+        tc.put(f"/api/games/{g['id']}/quests", json={"quests": [{"title": "Из первого"}]}).raise_for_status()
+
+    with patched(tokens=["Второй вариант."], during=clear_old,
+                 state={"quest_updates": [{"title": "Старый"}, {"title": "Из второго"}]}):
+        ev = sse(tc.post(f"/api/games/{g['id']}/regenerate"))
+    saved = storage.load(g["id"])
+    check("смена варианта: ручное удаление сохранено, квест отвергнутого варианта не вернулся",
+          ev[-1][0] == "done" and [q["title"] for q in saved["quests"]] == ["Из второго"]
+          and saved["messages"][-1]["state_before"]["quests"] == [], str(saved["quests"]))
+
+
 def t_mark_helpers():
     msg = {"content": "обрывок"}
     t._set_interrupted(msg, True)
@@ -649,6 +830,9 @@ def main() -> int:
         t_error_after_save()
         t_master_mode_cut()
         t_mp_round_unchanged()
+        t_auto_memory()
+        t_live_edits()
+        t_swipe_edited_quests()
         t_mark_helpers()
         check("тесты герметичны: ни одного настоящего вызова модели", LEAK["n"] == 0, str(LEAK["n"]))
     finally:

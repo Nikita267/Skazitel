@@ -30,7 +30,7 @@ from .turn import (CHRONICLE_KEEP, _achv_public, _check_achievements, _ensure_ch
                      _inventory_cap, _level_for_xp, _lore_keywords, _merge_messages,
                      _norm_hero_sheet, _now, _now_ts, _public_state, _rollback_state,
                      _roll_d20, _set_interrupted, _state_snapshot, _split_npc_title,
-                     maybe_summarize, summarize_chunk)
+                     _prepare_chronicle, summarize_chunk)
 from .usage import usage
 router = APIRouter()
 
@@ -884,35 +884,23 @@ async def create_volume(game_id: str) -> dict[str, Any]:
     game = storage.load(game_id)
     if not game:
         raise HTTPException(404, "партия не найдена")
-    fresh = [m for m in game["messages"] if not m.get("archived")]
-    if len(fresh) <= CHRONICLE_KEEP:
+    if sum(not m.get("archived") for m in game["messages"]) <= CHRONICLE_KEEP:
         raise HTTPException(400, "свежих событий ещё мало — сжимать нечего")
 
-    def _who(m: dict) -> str:
-        if m["role"] == "user":
-            return "Герой"
-        if m["role"] == "assistant":
-            return "Мастер"
-        if m["role"] == "companion":
-            return m.get("name") or "Спутник"
-        return "Кости"
-
-    from_idx = len(game["messages"]) - len(fresh)
-    to_archive = fresh[:-CHRONICLE_KEEP]
-    chunk = "\n".join(f"{_who(m)}: {m['content'][:400]}" for m in to_archive)[:6000]
-    new_chronicle = await summarize_chunk(game.get("chronicle", ""), chunk,
-                                          game.get("memory_prompt", ""))
-    if not new_chronicle:
+    update = await _prepare_chronicle(game, summarize_chunk, CHRONICLE_KEEP)
+    if not update:
         raise HTTPException(502, "летописец не ответил — том не создан, сообщения не архивированы; попробуйте ещё раз")
-    game["chronicle"] = new_chronicle
-    for m in to_archive:
-        m["archived"] = True
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    if not update.apply(game):
+        raise HTTPException(409, "история или настройки памяти изменились — создайте том ещё раз")
     volume = {"id": _ch_id(), "ts": _now_ts(),
-              "turns": [from_idx, from_idx + len(to_archive) - 1],
+              "turns": [update.source[0][0], update.source[-1][0]],
               "prompt": game.get("memory_prompt", "")}
     game["volumes"].append(volume)
     storage.save(game)
-    return {"volume": volume, "archived": len(to_archive)}
+    return {"volume": volume, "archived": len(update.source)}
 
 
 # ---------- Знания мира (лорбук) ----------

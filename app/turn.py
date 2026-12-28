@@ -2,8 +2,8 @@
 (партию ведёт человек), главы/летопись, применение и откат состояния.
 
 Вся swipe/merge-семантика живёт здесь: base_len считается после pop()
-заменённого ответа, в swipe-режиме состояние с диска не вливается,
-второй влив правок делается после settle. Изменять аккуратно —
+заменённого ответа, в swipe-режиме эффекты старого ответа не переносятся.
+Правки читаются после последнего запроса к модели. Изменять аккуратно —
 инварианты неочевидны снаружи (см. тесты T13/T33).
 
 Сбой хода ничего не теряет: что мастер успел написать до обрыва, попадает
@@ -18,7 +18,8 @@ import json
 import random
 import time
 import uuid
-from typing import Any, AsyncIterator
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Awaitable, Callable
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
@@ -151,17 +152,40 @@ def _sse(event: str, data: Any) -> str:
 
 
 CHRONICLE_KEEP = 8       # сколько свежих сообщений остаются вне летописи
-CHRONICLE_TRIGGER = 22   # сжинаем, когда неархивированных сообщений больше
+CHRONICLE_TRIGGER = 22   # сжимаем, когда неархивированных сообщений больше
+CHRONICLE_CHARS = 6000   # бюджет отрывка без предыдущей сводки
 
 LENGTH_TOKENS = {"short": 350, "normal": 650, "long": 1000}
 
 
-async def maybe_summarize(game: dict[str, Any]) -> None:
-    """Сжимает старые сообщения в летопись (для LLM; в сейве остаются целиком)."""
-    fresh = [m for m in game["messages"] if not m.get("archived")]
-    if len(fresh) <= CHRONICLE_TRIGGER:
-        return
-    to_archive = fresh[:-CHRONICLE_KEEP]
+@dataclass(frozen=True)
+class _ChronicleUpdate:
+    """Сводка и её исходные строки. До записи хода живут только в памяти."""
+
+    previous: str
+    hint: str
+    source: list[tuple[int, dict[str, Any]]]
+    text: str
+
+    def apply(self, game: dict[str, Any]) -> bool:
+        # Правка или откат внутри отрывка отменяет сводку целиком. На следующем
+        # ходе летописец увидит исправленный текст. Правки за отрывком не мешают.
+        msgs = game["messages"]
+        if (game.get("chronicle", "") != self.previous or game.get("memory_prompt", "") != self.hint
+                or any(i >= len(msgs) or msgs[i] != original for i, original in self.source)):
+            return False
+        game["chronicle"] = self.text
+        for i, _ in self.source:
+            msgs[i]["archived"] = True
+        return True
+
+
+async def _prepare_chronicle(game: dict[str, Any], summarize: Callable[[str, str, str], Awaitable[str]],
+                             threshold: int) -> _ChronicleUpdate | None:
+    """Общий отрывок для автоматической летописи и ручного тома."""
+    fresh = [(i, m) for i, m in enumerate(game["messages"]) if not m.get("archived")]
+    if len(fresh) <= threshold:
+        return None
 
     def _who(m: dict) -> str:
         if m["role"] == "user":
@@ -172,14 +196,46 @@ async def maybe_summarize(game: dict[str, Any]) -> None:
             return m.get("name") or "Спутник"
         return "Кости"
 
-    chunk = "\n".join(f"{_who(m)}: {m['content'][:400]}" for m in to_archive)[:6000]
-    new_chronicle = await summarize_chunk(game.get("chronicle", ""), chunk,
-                                          game.get("memory_prompt", ""))
-    if not new_chronicle:
-        return   # летописец сбойнул: не архивируем — иначе события выпадут из памяти мастера
-    game["chronicle"] = new_chronicle
-    for m in to_archive:
-        m["archived"] = True
+    # Берём только те реплики, чьи выдержки целиком помещаются в запрос.
+    # Иначе при длинной партии в архив попадали и не показанные модели события.
+    lines: list[str] = []
+    remaining = CHRONICLE_CHARS
+    source = []
+    for i, msg in fresh[:-CHRONICLE_KEEP]:
+        line = f"{_who(msg)}: {msg['content'][:400]}"
+        if len(line) > remaining:
+            break
+        lines.append(line)
+        remaining -= len(line) + 1
+        source.append((i, msg.copy()))
+    if not source:
+        return None
+    prev, hint = game.get("chronicle", ""), game.get("memory_prompt", "")
+    text = await summarize(prev, "\n".join(lines), hint)
+    return _ChronicleUpdate(prev, hint, source, text) if text and text.strip() else None
+
+
+async def maybe_summarize(game: dict[str, Any]) -> _ChronicleUpdate | None:
+    update = await _prepare_chronicle(game, summarize_chunk, CHRONICLE_TRIGGER)
+    if update:
+        update.apply(game)  # в промпте этого хода уже нужна новая летопись
+    return update
+
+
+def _load_for_merge(game: dict[str, Any], update: _ChronicleUpdate | None) -> dict[str, Any] | None:
+    """Перенести сводку вместе с отметками в свежую историю перед объединением."""
+    fresh = storage.load(game["id"])
+    if fresh:
+        if update:
+            update.apply(fresh)
+        # При конфликте берём память с диска, включая том из другой вкладки.
+        if "volumes" in fresh:
+            game["volumes"] = fresh["volumes"]
+        if "chronicle" in fresh:
+            game["chronicle"] = fresh["chronicle"]
+        else:
+            game.pop("chronicle", None)
+    return fresh
 
 
 def _history(game: dict[str, Any], action: str = "") -> list[dict[str, str]]:
@@ -292,6 +348,34 @@ def _merge_messages(fresh: dict[str, Any] | None, base_len: int,
             fm = fm[:-1]
             return fm + game_msgs[base_len - 1:]
     return fm + game_msgs[base_len:]
+
+
+def _merge_quests(game: dict[str, Any], fresh: dict[str, Any],
+                  state: dict[str, Any] | None = None, *,
+                  swipe_base: list[dict[str, Any]] | None = None) -> None:
+    """Пустой список — тоже правка. Устаревший ответ не отменяет ручное изменение."""
+    quests = fresh.get("quests")
+    if not isinstance(quests, list):
+        return
+    initial = game["quests"] if swipe_base is None else swipe_base
+    if quests == initial:
+        return
+
+    def key(q: dict[str, Any]) -> str:
+        return str(q.get("title", "")).strip().lower()
+
+    before = {key(q): q for q in initial}
+    after = {key(q): q for q in quests}
+    edited = {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)}
+    if state and state.get("quest_updates"):
+        state["quest_updates"] = [q for q in state["quest_updates"] if key(q) not in edited]
+    if swipe_base is None:
+        game["quests"] = quests
+    else:
+        # Уже откатили прошлый вариант. Переносим только изменения игрока за время
+        # генерации, иначе квесты из отвергнутого варианта вернутся вместе с ними.
+        game["quests"] = ([q for q in game["quests"] if key(q) not in edited]
+                          + [q for q in quests if key(q) in edited])
 
 
 def _set_interrupted(msg: dict[str, Any], on: bool) -> None:
@@ -410,6 +494,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
     if not action and not _swipe_mode:
         raise HTTPException(400, "пустое действие")
     base_len = len(game["messages"])  # для влива правок, сделанных во время генерации
+    swipe_quests = game["quests"] if _swipe_mode else None
 
     async def stream() -> AsyncIterator[str]:
         parts: list[str] = []                   # что мастер успел написать до сбоя
@@ -418,16 +503,17 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
         saved = False                           # ход уже в сейве целиком
         report: dict[str, Any] = {}             # кто ответил (заполняет chat_stream)
 
-        def merge_fresh() -> None:
+        memory: _ChronicleUpdate | None = None
+
+        def merge_fresh(state: dict[str, Any] | None = None) -> None:
             """Влить прямые правки игрока, сделанные во время генерации (квесты/
             инвентарь/очки/заметка/спутник/откат), — ход их не затирает."""
-            fresh = storage.load(game_id)
+            fresh = _load_for_merge(game, memory)
             if not fresh:
                 return
             fchar = fresh.get("character") or {}
-            # в swipe-режиме состояние с диска НЕ вливаем вовсе: его уже
-            # откатил _rollback_state — иначе варианты фармили бы уровень/
-            # инвентарь/лут/квесты отвергнутого ответа
+            # В свайпе лист уже откатил _rollback_state. С диска нужны лишь
+            # ручные правки квестов, а не награды отвергнутого варианта.
             merge_keys: tuple[str, ...] = ()
             if old_swipes is None:
                 merge_keys = ("inventory", "stat_points", "level", "max_hp",
@@ -435,8 +521,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             for key in merge_keys:
                 if key in fchar:
                     game["character"][key] = fchar[key]
-            if old_swipes is None:
-                game["quests"] = fresh.get("quests") or game["quests"]
+            _merge_quests(game, fresh, state, swipe_base=swipe_quests)
             if fresh.get("authors_note") is not None:
                 game["authors_note"] = fresh["authors_note"]
             for key in ("companion", "favorite", "status"):
@@ -467,16 +552,14 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             if saved or old_swipes is not None or not text:
                 return False
             try:
-                merge_fresh()   # правки, сделанные во время сбойного ответа, — как в успешном ходе
+                if new_msg is not None:
+                    # Отменить эффекты до чтения ручных правок, чтобы не затереть их снимком.
+                    _rollback_state(game, new_msg)
+                merge_fresh()
                 if new_msg is None:
                     new_msg = {"role": "assistant", "content": text, "ts": _now()}
                     _set_provider(new_msg, report.get("provider"))   # видно, кто начал ответ
                     game["messages"].append(new_msg)
-                else:
-                    # ответ дописан целиком, сбой случился уже в итогах хода:
-                    # применённую часть состояния отматываем — эффекты применит
-                    # «Продолжить», иначе они насчитались бы дважды
-                    _rollback_state(game, new_msg)
                 _set_interrupted(new_msg, True)
                 new_msg["state_before"] = _state_snapshot(game)
                 storage.save(game)
@@ -488,7 +571,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
         try:
             mode = game.get("mode", "classic")
             yield _sse("phase", {"phase": "memory"})
-            await maybe_summarize(game)
+            memory = await maybe_summarize(game)
 
             old_cuts: list[int] = []   # оборванные варианты заменяемого ответа
             if _swipe_mode:
@@ -553,9 +636,12 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
                 yield _sse("token", {"text": chunk})
 
             narrative = "".join(parts).strip()
-            # генерация шла долго: влить прямые правки игрока (квесты/инвентарь/
-            # очки/заметка/спутник/откат), сделанные во время стрима — ход их не затирает
-            merge_fresh()
+            yield _sse("phase", {"phase": "settle"})
+            state = await extract_state(narrative)
+            choices = (await generate_choices(narrative, mode, game["setting"].get("name", ""))
+                       if mode == "novel" else [])
+            # Между чтением правок, снимком для отката и записью нет ожиданий модели.
+            merge_fresh(state)
             if old_swipes is not None:
                 # вернуть сообщение с расширенным списком вариантов
                 swipes = old_swipes + [narrative]
@@ -571,9 +657,6 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             # снапшот состояния ДО применения — для отката свайпами/перегенерацией
             new_msg["state_before"] = _state_snapshot(game)
 
-            # извлечение изменений состояния + промпт сцены
-            yield _sse("phase", {"phase": "settle"})
-            state = await extract_state(narrative)
             died, leveled_to = _apply_state_changes(game, state)
             new_npc_titles = _apply_npc_lore(game, state)
             _apply_codex(game, state)
@@ -581,25 +664,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             # индикатор контекста
             ctx = _ctx_usage(game)
 
-            # выборы: в новелле — всегда; смерть — в боях
-            choices: list[str] = []
-            if mode == "novel":
-                choices = await generate_choices(narrative, mode, game["setting"].get("name", ""))
             _maybe_new_chapter(game, narrative)
-            # settle тоже долгий: правки/откаты сообщений за это окно вливаем
-            # последним шагом (квесты/лист не трогаем — их только что переписал settle)
-            fresh2 = storage.load(game_id)
-            if fresh2:
-                game["messages"] = _merge_messages(fresh2, base_len, game["messages"], old_swipes)
-                if fresh2.get("authors_note") is not None:
-                    game["authors_note"] = fresh2["authors_note"]
-                for key in ("companion", "taboos", "memory_prompt", "chapter_size"):
-                    if key in fresh2:
-                        game[key] = fresh2[key]
-                if isinstance(fresh2.get("lore"), list):
-                    known = {str(e.get("title", "")).lower() for e in fresh2["lore"] if isinstance(e, dict)}
-                    game["lore"] = list(fresh2["lore"]) + [e for e in game.get("lore", [])
-                                                         if str(e.get("title", "")).lower() not in known]
             storage.save(game)
             saved = True
             # авто-портрет нового НПС (в фоне, без блокировки ответа)
@@ -703,9 +768,10 @@ def _maybe_new_chapter(game: dict[str, Any], last_narrative: str) -> None:
     chapters.append(new)
     last["chapter"] = new["id"]
     try:
-        _bg(_name_chapter(game["id"], new["id"], last_narrative))
+        asyncio.get_running_loop()
     except RuntimeError:
-        pass  # синхронный вызов (тесты) — без петли событий имя остаётся фолбэком
+        return  # в синхронном вызове оставляем «Глава N», не создавая корутину
+    _bg(_name_chapter(game["id"], new["id"], last_narrative))
 
 
 async def _name_chapter(game_id: str, chapter_id: str, narrative: str) -> None:
@@ -824,24 +890,22 @@ def _apply_state_changes(game: dict[str, Any], state: dict[str, Any]) -> tuple[b
 def _apply_npc_lore(game: dict[str, Any], state: dict[str, Any]) -> list[str]:
     """НПС из нарратива -> знания мира (авто-лор). Возвращает новых."""
     new_npc_titles: list[str] = []
-    hero_name = (game.get("character") or {}).get("name", "").lower()
-    guest_names = {(p.get("hero") or {}).get("name", "").lower()
-                   for p in (game.get("mp") or {}).get("players", [])}
     # спутник уже описан у мастера и имеет свой якорь; запись знаний на него заводила
     # второй, чужой якорь — на картинке оказывались двое «Берт» (Nemotron писал спутницу
     # в npc_updates каждый ход)
-    companion_name = (game.get("companion") or {}).get("name", "").lower()
-    own_names = {x for x in (hero_name, companion_name) if x}   # герой и спутник — не новые НПС
+    heroes = [game.get("character"), game.get("companion")]
+    heroes.extend(p.get("hero") for p in (game.get("mp") or {}).get("players", []))
+    own_names = {hero["name"].strip().casefold() for hero in heroes if hero and hero.get("name")}
     for npc in state.get("npc_updates", []) or []:
         name = str(npc.get("name", "")).strip()[:60]
         note = str(npc.get("note", "")).strip()[:300]
-        if not name or name.lower() in own_names | guest_names:
+        if not name or name.casefold() in own_names:
             continue
         lore = game["lore"]
         # модель часто пишет «Имя, роль»: заголовком оставляем только имя,
         # роль уходит в описание, а ключами становятся и имя, и роль по словам
         title, role = _split_npc_title(name)
-        if title.lower() in own_names:
+        if title.casefold() in own_names:
             continue
         if note and role and role.lower() not in note.lower():
             note = (role[:1].upper() + role[1:] + ". " + note).strip()[:400]
@@ -1043,20 +1107,22 @@ async def continue_turn(game_id: str) -> StreamingResponse:
         parts: list[str] = []      # дописанное: при сбое оно остаётся в сейве
         kept = False               # дописанное уже записано в сейв
         creport: dict[str, Any] = {}   # ветка, которая дописывала (заполняет chat_stream)
+        memory: _ChronicleUpdate | None = None
 
-        def merge_fresh() -> None:
+        def merge_fresh(state: dict[str, Any] | None = None, *, read_quests: bool = True) -> None:
             """Влить правки игрока, сделанные за время стрима: продолжение
             дописывается в СВЕЖУЮ версию последней реплики (срез сообщений из
             /turn здесь неприменим — новое сообщение не создаётся, а срез по
             базе затирал бы только что дописанный текст)."""
-            fresh = storage.load(game_id)
+            fresh = _load_for_merge(game, memory)
             if not fresh:
                 return
             fchar = fresh.get("character") or {}
             for key in ("inventory", "stat_points", "level", "max_hp", "equipment", "pending_loot"):
                 if key in fchar:
                     game["character"][key] = fchar[key]
-            game["quests"] = fresh.get("quests") or game["quests"]
+            if read_quests:
+                _merge_quests(game, fresh, state)
             if fresh.get("authors_note") is not None:
                 game["authors_note"] = fresh["authors_note"]
             for key in ("companion", "favorite", "status", "taboos", "memory_prompt", "chapter_size"):
@@ -1101,7 +1167,7 @@ async def continue_turn(game_id: str) -> StreamingResponse:
         try:
             fail: str | None = None   # сбой стрима; написанное до него — в сейве
             try:
-                await maybe_summarize(game)
+                memory = await maybe_summarize(game)
                 history = _history(game)  # заканчивается сообщением мастера
                 budget = max(200, LENGTH_TOKENS.get(game.get("length", "normal"), 650) // 2)
                 async for chunk in llm.chat_stream(history, max_tokens=budget, report=creport, role="narrator"):
@@ -1121,7 +1187,6 @@ async def continue_turn(game_id: str) -> StreamingResponse:
                     yield _sse("error", {"detail": fail})   # мастер не ответил вовсе: ничего не меняется
                 return
             if not text:
-                storage.save(game)
                 yield _sse("state", _public_state(game))
                 cap_event = _cap_notice_sse(creport)
                 if cap_event:
@@ -1129,7 +1194,7 @@ async def continue_turn(game_id: str) -> StreamingResponse:
                 yield _sse("done", {"continued": True})
                 return
 
-            merge_fresh()
+            merge_fresh(read_quests=False)  # исходные квесты нужны для сравнения после итогов
             base = game["messages"][-1]
             if base.get("interrupted"):
                 # оборванный ответ дописан: пометка снимается, а состояние (урон,
@@ -1137,7 +1202,7 @@ async def continue_turn(game_id: str) -> StreamingResponse:
                 # вместе с дописанным: из обрывка до сих пор ничего не применено
                 full = base["content"].rstrip() + _cut_separator(base["content"]) + text
                 state = await extract_state(full)
-                merge_fresh()   # извлечение шло долго: правки игрока за это окно не затираем
+                merge_fresh(state)
                 last = game["messages"][-1]
                 last["content"] = last["content"].rstrip() + _cut_separator(last["content"]) + text
                 _set_interrupted(last, False)
@@ -1245,6 +1310,7 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
     if not game.get("character"):
         raise HTTPException(400, "сначала создайте героя — им будет играть ИИ")
     scene = req.scene.strip()
+    swipe_quests = game["quests"] if _swipe_mode else None
     old_swipes: list[str] | None = None
     old_cuts: list[int] = []   # оборванные варианты заменяемой реплики
     if _swipe_mode:
@@ -1262,12 +1328,11 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
         raise HTTPException(400, "пустая сцена")
     base_len = len(game["messages"])  # для влива правок, сделанных во время генерации
 
-    def _merge_fresh(g: dict[str, Any]) -> None:
+    def _merge_fresh(g: dict[str, Any], state: dict[str, Any] | None = None) -> None:
         """Влить прямые правки игрока (находки/квесты/заметка/лор), сделанные,
         пока герой думал — ход их не затирает (паттерн одиночного /turn).
-        В swipe-режиме состояние с диска не вливаем: его откатил _rollback_state,
-        иначе регенерации реплики фармили бы находки/снаряжение/квесты."""
-        fresh = storage.load(game_id)
+        При смене варианта лист уже восстановлен. В квесты переносим только ручные правки."""
+        fresh = _load_for_merge(g, None)
         if not fresh:
             return
         if not _swipe_mode:
@@ -1275,7 +1340,7 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
             for key in ("inventory", "stat_points", "level", "max_hp", "equipment", "pending_loot"):
                 if key in fchar:
                     g["character"][key] = fchar[key]
-            g["quests"] = fresh.get("quests") or g["quests"]
+        _merge_quests(g, fresh, state, swipe_base=swipe_quests)
         if fresh.get("authors_note") is not None:
             g["authors_note"] = fresh["authors_note"]
         for key in ("companion", "favorite", "status"):
@@ -1364,7 +1429,7 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
                 scene_text = next((x["content"] for x in reversed(game["messages"])
                                    if x.get("role") == "user" and x.get("who") == "Мастер"), "")
             state = await extract_state(scene_text + "\n" + action)
-            _merge_fresh(game)
+            _merge_fresh(game, state)
             hero_msg["state_before"] = _state_snapshot(game)
             died, leveled_to = _apply_state_changes(game, state)
             new_npc_titles = _apply_npc_lore(game, state)

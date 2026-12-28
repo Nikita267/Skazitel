@@ -21,7 +21,8 @@ from .gm import (ai_player_action, companion_action, decide_check,
 from .llm import LLMError, llm
 from .turn import (LENGTH_TOKENS, _apply_codex, _apply_npc_lore, _apply_state_changes,
                    _bg, _ch_id, _check_achievements, _check_roll, _ctx_usage,
-                   _history, _maybe_new_chapter, _merge_messages, _norm_hero_sheet,
+                   _history, _load_for_merge, _maybe_new_chapter, _merge_messages,
+                   _merge_quests, _norm_hero_sheet,
                    _npc_portrait, _now, _public_state, _set_provider, _sse,
                    _state_snapshot, maybe_summarize)
 
@@ -473,7 +474,7 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
             mode = game.get("mode", "classic")
             base_len = len(game["messages"])  # для влива правок, сделанных во время рассказа
             _mp_publish(game_id, "phase", {"phase": "memory"})
-            await maybe_summarize(game)
+            memory = await maybe_summarize(game)
 
             # действия в порядке сидов (кто раньше занял место — тем раньше ход)
             by_id = {p["player_id"]: p for p in mp.get("players", [])}
@@ -541,14 +542,18 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
 
             new_msg = {"role": "assistant", "content": narrative, "ts": _now()}
             _set_provider(new_msg, report.get("provider"))
-            # рассказ шёл долго: влить правки, сделанные участниками в это время
-            fresh = storage.load(game_id)
+            _mp_publish(game_id, "phase", {"phase": "settle"})
+            state = await extract_state(narrative)
+            choices = (await generate_choices(narrative, mode, game["setting"].get("name", ""))
+                       if mode == "novel" else [])
+            # Учитываем изменения состава и правки за весь раунд, включая ожидание итогов.
+            fresh = _load_for_merge(game, memory)
             if fresh:
                 fchar = fresh.get("character") or {}
                 for key in ("inventory", "stat_points", "level", "max_hp", "equipment", "pending_loot"):
                     if key in fchar:
                         game["character"][key] = fchar[key]
-                game["quests"] = fresh.get("quests") or game["quests"]
+                _merge_quests(game, fresh, state)
                 if fresh.get("authors_note") is not None:
                     game["authors_note"] = fresh["authors_note"]
                 for key in ("companion", "favorite", "status"):
@@ -573,29 +578,11 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
             game["messages"].append(new_msg)
             new_msg["state_before"] = _state_snapshot(game)
 
-            _mp_publish(game_id, "phase", {"phase": "settle"})
-            state = await extract_state(narrative)
             died, leveled_to = _apply_state_changes(game, state)
             new_npc_titles = _apply_npc_lore(game, state)
             _apply_codex(game, state)
             ctx = _ctx_usage(game)
-            choices = (await generate_choices(narrative, mode, game["setting"].get("name", ""))
-                       if mode == "novel" else [])
             _maybe_new_chapter(game, narrative)
-            # settle раунда тоже долгий: правки/откаты сообщений и свежий состав
-            # за это окно вливаем последним шагом (квесты/лист не трогаем — их
-            # только что переписал settle)
-            fresh2 = storage.load(game_id)
-            if fresh2:
-                game["messages"] = _merge_messages(fresh2, base_len, game["messages"])
-                if fresh2.get("authors_note") is not None:
-                    game["authors_note"] = fresh2["authors_note"]
-                for key in ("companion", "taboos", "memory_prompt", "chapter_size"):
-                    if key in fresh2:
-                        game[key] = fresh2[key]
-                fmp = fresh2.get("mp") or {}
-                if fmp:
-                    mp["players"] = fmp.get("players", mp["players"])
             mp["pending"] = []
             mp["round"] = int(mp.get("round", 0)) + 1
             storage.save(game)

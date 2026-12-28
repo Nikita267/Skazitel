@@ -192,6 +192,10 @@ def t7_domain_code() -> None:
     new = turn._apply_npc_lore(g, {"npc_updates": [{"name": "Кай", "note": "Гость-маг."}, {"name": "Лариса", "note": "Инженер."}]})
     check("знания мира: герой соседа по мультиплееру не заводит запись НПС, повторно встреченный НПС — не дублируется",
           new == [] and len(g["lore"]) == lore_before + 1, f"{new} {g['lore'][-3:]}")
+    new = turn._apply_npc_lore(g, {"npc_updates": [{"name": " кАй" + sep + "маг "}
+                                                   for sep in (", ", " — ", " - ", " · ")]})
+    check("герой гостя с ролью не дублируется при любом разделителе и регистре",
+          new == [] and len(g["lore"]) == lore_before + 1, str(new))
     new = turn._apply_codex(g, {"locations": ["Насосная станция"], "items": []})
     check("кодекс: локация из нарратива дописывается",
           len(new) == 1 and g["codex"][-1]["kind"] == "location", str(new))
