@@ -161,5 +161,38 @@ def run() -> None:
     check("пустой сценарий: мастер отвечает заготовкой", not any(e == "error" for e, _ in ev), str(ev)[:200])
 
 
+    # Настоящий API, две сцены мастерской и развилка с разным исходом.
+    from test_workshop import STORY
+    created = tc.post("/api/workshop/launch", json=STORY)
+    check("запуск приключения", created.status_code == 200, created.text[:160])
+    base = "/api/games/" + created.json()["id"]
+    tc.post("/_e2e/script", json={"steps": [{"text": "Дверь открыта."}, {"text": "Свет зажёгся."}]})
+    ev = sse(tc.post(base + "/turn", json={"action": "Открываю дверь"}))
+    first = tc.get(base).json()
+    check("последствия первой сцены записаны один раз",
+          ev[-1][0] == "done" and first["character"]["gold"] == 11 and
+          first["character"]["inventory"] == ["Лампа"] and first["scenario_progress"]["events"] == ["Дверь"])
+    point = tc.post(base + "/fates", json={"title": "У двери"}).json()
+    tc.post(base + "/turn", json={"action": "Зажигаю огонь"})
+    second = tc.get(base).json()
+    check("событие второго хода открыло квест и изменило погоду",
+          second["world"]["weather"] == "туман" and len(second["quests"]) == 2
+          and second["scenario_progress"]["events"] == ["Дверь", "Караул"])
+    fork = tc.post(base + "/fates/" + point["id"] + "/branch", json={"title": "Тропа"}).json()
+    other = tc.get("/api/games/" + fork["id"]).json()
+    check("особый мир ветки сохранил ход, инвентарь и время",
+          other["id"] != second["id"] and other["world"] == first["world"]
+          and other["character"] == first["character"] and other["scenario_progress"] == first["scenario_progress"])
+    tc.post(base + "/rewind/0")
+    previous = tc.get(base).json()
+    check("откат до вступления вернул ключ и снял последствия",
+          previous["character"]["inventory"] == ["Ключ"] and not previous.get("scenario_progress")
+          and previous["character"]["gold"] == 3 and previous["quests"][0]["status"] == "active")
+    tc.post(base + "/turn", json={"action": "Обхожу башню"})
+    check("другой выбор после отката не забрал предмет",
+          tc.get(base).json()["character"]["inventory"] == ["Ключ"]
+          and tc.get("/api/games/" + fork["id"]).json()["character"]["inventory"] == ["Лампа"])
+
+
 if __name__ == "__main__":
     sys.exit(main())

@@ -45,5 +45,21 @@ async def helper():
     with patch.object(config.config,"service_port",5578), patch.object(httpx.AsyncHTTPTransport,"handle_async_request",side_effect=respond):
         assert (await llm.chat_json([{"role":"user","content":"Тест"}],role="judge",reasoning=False))["ok"]==1
         assert calls==["http://127.0.0.1:5578/v1/chat/completions"]
+    # Отказ от параметра на втором сервере не должен менять основной.
+    bodies = []
+    def old_server(r):
+        import json
+        body = json.loads(r.content)
+        bodies.append((r.url.port, body.get("reasoning_effort")))
+        if r.url.port == 5578 and len(bodies) == 1:
+            return httpx.Response(400, text="unknown reasoning_effort")
+        if r.url.port == 5578:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok":1}'}}]})
+    with patch.object(config.config, "service_port", 5578), patch.object(
+            httpx.AsyncHTTPTransport, "handle_async_request", side_effect=old_server):
+        assert (await llm.chat_json([{"role":"user","content":"Тест"}], role="judge", reasoning=False))["ok"] == 1
+        assert bodies == [(5578,"none"), (5578,None), (config.config.engine_port,"none")], bodies
+        assert not llm._effort_off
 asyncio.run(helper())
 print("Замеры, профили, бюджет и локальный помощник — ok")

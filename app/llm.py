@@ -247,6 +247,7 @@ class LLMClient:
         # Локальный движок не знает поля reasoning_effort (старый KoboldCpp ответил 400,
         # назвав его) — до перезапуска короткие ответы уходят без него, как раньше
         self._effort_off: bool = False
+        self._helper_no_effort: int | None = None
         self.last_provider: str | None = None  # кто ответил последним (для диагностики)
 
     # --- сессии ---
@@ -706,7 +707,9 @@ class LLMClient:
                     payload.update(extra)
                     requests += 1
                     sent_effort = False            # в этой попытке локальной ноге ушло reasoning_effort
-                    if not reasoning and prov == "local" and not self._effort_off:
+                    unsupported = (self._helper_no_effort == helper.base_url.port
+                                   if helper is not None else self._effort_off)
+                    if not reasoning and prov == "local" and not unsupported:
                         payload["reasoning_effort"] = "none"   # движок обрывает рассуждения — см. chat_stream
                         sent_effort = True
                     billed = False                 # сервер принял запрос: промпт уже оплачен
@@ -758,7 +761,10 @@ class LLMClient:
                         # локальный движок не знает reasoning_effort (старый KoboldCpp):
                         # тот же запрос без поля, и больше его не шлём
                         if sent_effort and _rejects_field(exc.response, "reasoning_effort"):
-                            self._effort_off = True
+                            if helper is None:
+                                self._effort_off = True
+                            else:
+                                self._helper_no_effort = helper.base_url.port
                             continue
                         # 4xx при отправленном параметре — могли отвергнуть его:
                         # пробуем следующий; оба отвергнуты — забываем параметр.
@@ -769,7 +775,7 @@ class LLMClient:
                                 continue
                             self._reasoning_off = None
                         break  # прочие статусы — эта ветка не справилась, фолбэк
-                    except (httpx.HTTPError, httpx.InvalidURL, KeyError, IndexError, ValueError) as exc:
+                    except (httpx.HTTPError, httpx.InvalidURL, KeyError, IndexError, ValueError, TypeError, AttributeError) as exc:
                         last_error = exc
                         if strict:
                             break  # повтор уже был — эта ветка не справилась, фолбэк
