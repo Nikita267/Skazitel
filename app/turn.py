@@ -827,15 +827,22 @@ def _apply_npc_lore(game: dict[str, Any], state: dict[str, Any]) -> list[str]:
     hero_name = (game.get("character") or {}).get("name", "").lower()
     guest_names = {(p.get("hero") or {}).get("name", "").lower()
                    for p in (game.get("mp") or {}).get("players", [])}
+    # спутник уже описан у мастера и имеет свой якорь; запись знаний на него заводила
+    # второй, чужой якорь — на картинке оказывались двое «Берт» (Nemotron писал спутницу
+    # в npc_updates каждый ход)
+    companion_name = (game.get("companion") or {}).get("name", "").lower()
+    own_names = {x for x in (hero_name, companion_name) if x}   # герой и спутник — не новые НПС
     for npc in state.get("npc_updates", []) or []:
         name = str(npc.get("name", "")).strip()[:60]
         note = str(npc.get("note", "")).strip()[:300]
-        if not name or name.lower() in {hero_name} | guest_names:
+        if not name or name.lower() in own_names | guest_names:
             continue
         lore = game["lore"]
         # модель часто пишет «Имя, роль»: заголовком оставляем только имя,
         # роль уходит в описание, а ключами становятся и имя, и роль по словам
         title, role = _split_npc_title(name)
+        if title.lower() in own_names:
+            continue
         if note and role and role.lower() not in note.lower():
             note = (role[:1].upper() + role[1:] + ". " + note).strip()[:400]
         found = next((e for e in lore if e["title"].lower() == title.lower()), None)
