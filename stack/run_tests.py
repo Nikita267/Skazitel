@@ -146,6 +146,8 @@ COMMANDS = [
     ("Погружение на клиенте", ["node", "stack/test_immersion.js"]),
     ("Отряд", [sys.executable, "stack/test_team.py"]),
     ("Отряд на клиенте", ["node", "stack/test_team.js"]),
+    ("Мастерская", [sys.executable, "stack/test_workshop.py"]),
+    ("Мастерская на клиенте", ["node", "stack/test_workshop.js"]),
     ("самопроверка тестов (портит и чинит статику)", ["node", "stack/test_static_selfcheck.js"]),
 ]
 

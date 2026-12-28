@@ -1974,6 +1974,7 @@ const ui = {
     const body = $(".body", el);
     if (!isIntro && m.role === "assistant") {
       this.renderRich(body, m.content);
+      this.renderWorkshopEvents?.(m, el);
       if (idx === lastAi && (m.swipes || []).length > 1) {
         const cur = m.swipe_id ?? m.swipes.length - 1;
         const bar = document.createElement("div");
@@ -4779,6 +4780,7 @@ Object.assign(ui, atlasScreen);
 Object.assign(ui, fatesScreen);
 Object.assign(ui, immersionScreen);
 Object.assign(ui, teamScreen);
+Object.assign(ui, workshopScreen);
 Object.assign(ui, campaignScreen);
 
 // ================= делегирование событий =================

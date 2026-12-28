@@ -102,4 +102,7 @@ app.include_router(fates_domain.router)
 from . import team as team_domain  # noqa: E402
 app.include_router(team_domain.router)
 
+from . import workshop as workshop_domain  # noqa: E402
+app.include_router(workshop_domain.router)
+
 app.mount("/", StaticFiles(directory="app/static", html=True), name="static")

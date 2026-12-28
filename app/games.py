@@ -304,6 +304,7 @@ async def get_game(game_id: str, request: Request, response: Response) -> dict[s
     game["ctx"] = _ctx_usage(game)
     if game.get("mp"):
         game.pop("realm", None)
+        game.pop("scenario", None)
         for msg in game["messages"]:
             msg.pop("state_before", None)
     return game
@@ -335,6 +336,8 @@ async def set_character(game_id: str, req: CharacterReq) -> dict[str, Any]:
         if game is None:
             raise HTTPException(404, "партию удалили, пока мастер придумывал героя")
     game["character"] = char
+    from .workshop import prepare_character
+    prepare_character(game)
     storage.save(game)
     return char
 

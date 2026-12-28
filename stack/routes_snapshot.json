@@ -135,5 +135,13 @@
  "POST /api/games/{game_id}/team/message",
  "POST /api/games/{game_id}/team/poll",
  "POST /api/games/{game_id}/team/vote",
- "POST /api/games/{game_id}/team/close"
+ "POST /api/games/{game_id}/team/close",
+ "GET /api/workshop",
+ "POST /api/workshop",
+ "POST /api/workshop/check",
+ "GET /api/workshop/{key}",
+ "PUT /api/workshop/{key}",
+ "DELETE /api/workshop/{key}",
+ "POST /api/workshop/launch",
+ "GET /api/games/{game_id}/workshop"
 ]

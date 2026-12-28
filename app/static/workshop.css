@@ -1,0 +1,7 @@
+.work-page { display:grid; gap:14px; padding:6px 0 18px; border-bottom:1px solid var(--border) }
+.work-page textarea { resize:vertical; min-height:86px; line-height:1.55 }
+.work-page input, .work-page textarea, .work-page select { font:inherit; background:var(--panel); color:var(--text); border:1px solid var(--border-strong); border-radius:8px; padding:9px }
+.work-page h4 { margin:18px 0 8px; color:var(--gold-leaf) }
+.work-operation { display:grid; align-items:end; grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr)); gap:8px; margin-bottom:12px }
+.work-event { margin:10px 0 4px; padding:8px 14px; border-left:3px solid var(--gold-dim); color:var(--text); background:var(--gold-soft); white-space:pre-wrap; overflow-wrap:anywhere }
+#book-body [data-onclick="workTab"][aria-pressed="true"] { border-color:var(--gold); background:var(--gold-soft); color:var(--gold) }
