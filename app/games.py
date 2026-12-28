@@ -290,6 +290,10 @@ async def get_game(game_id: str) -> dict[str, Any]:
     for p in (game.get("mp") or {}).get("players", []):
         p.pop("secret", None)
     game["ctx"] = _ctx_usage(game)
+    if game.get("mp"):
+        game.pop("realm", None)
+        for msg in game["messages"]:
+            ((msg.get("state_before") or {}).get("adventure") or {}).pop("realm", None)
     return game
 
 

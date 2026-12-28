@@ -857,6 +857,7 @@ const ui = {
       this.scrollChat();
     } else if (event === "state") {
       if (p.character) this.game.character = p.character;
+      if ("companion" in p) this.game.companion = p.companion;
       if (p.quests) this.game.quests = p.quests;
       if (p.xp !== undefined) this.game.xp = p.xp;
       if (p.lore) this.game.lore = p.lore;
@@ -2841,7 +2842,8 @@ const ui = {
         } else if (event === "state") {
           if (this.game === null) return;   // вышли в меню — стрим догоняет вхолостую
           if (p.character) this.game.character = p.character;
-          if (p.quests) this.game.quests = p.quests;
+          if ("companion" in p) this.game.companion = p.companion;
+      if (p.quests) this.game.quests = p.quests;
           if (p.xp !== undefined) this.game.xp = p.xp;
           if (p.lore) this.game.lore = p.lore;
           this.updateCtx(p.ctx);
@@ -4751,6 +4753,7 @@ const ui = {
 // экран кампании — отдельный объект в campaign.js (загружен раньше): приобщаем к ui
 Object.assign(ui, paceScreen);
 Object.assign(ui, journalScreen);
+Object.assign(ui, realmScreen);
 Object.assign(ui, campaignScreen);
 
 // ================= делегирование событий =================

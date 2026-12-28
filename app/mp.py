@@ -14,7 +14,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from . import adventure, pace, storage
+from . import adventure, realm, pace, storage
 from .config import config
 from .gm import (ai_player_action, companion_action, decide_check,
                  extract_state, generate_character, generate_choices)
@@ -524,7 +524,7 @@ async def _mp_resolve_round(game_id: str) -> dict[str, Any]:
             if companion:
                 publish("phase", {"phase": "companion"})
                 recent = "\n".join(m["content"][:400] for m in game["messages"][-4:])
-                act = await companion_action(recent, companion)
+                act = realm.reaction(game) or await companion_action(realm.brief(game, recent), companion)
                 if act:
                     game["messages"].append({"role": "companion", "content": act,
                                              "ts": _now(), "name": companion["name"]})

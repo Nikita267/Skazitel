@@ -86,4 +86,7 @@ app.include_router(pace_domain.router)
 from . import journal as journal_domain  # noqa: E402
 app.include_router(journal_domain.router)
 
+from . import realm as realm_domain  # noqa: E402
+app.include_router(realm_domain.router)
+
 app.mount("/", StaticFiles(directory="app/static", html=True), name="static")

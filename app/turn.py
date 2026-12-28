@@ -25,7 +25,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from . import adventure, anchors, campaign, images, pace, storage
+from . import adventure, realm, anchors, campaign, images, pace, storage
 from .achievements import evaluate as evaluate_achievements
 from .config import config
 from .gm import (DICE_MODES, STAT_RU, WordIndex, build_system_prompt, chapter_title as gm_chapter_title,
@@ -627,7 +627,7 @@ async def turn(game_id: str, req: TurnReq, _swipe_mode: bool = False) -> Streami
             if companion and not _swipe_mode:
                 yield emit("phase", {"phase": "companion"})
                 recent = "\n".join(m["content"][:400] for m in game["messages"][-4:])
-                act = await companion_action(recent, companion)
+                act = realm.reaction(game) or await companion_action(realm.brief(game, recent), companion)
                 if act:
                     game["messages"].append({"role": "companion", "content": act,
                                              "ts": _now(), "name": companion["name"]})
@@ -987,7 +987,7 @@ def _public_state(game: dict[str, Any], scene_en: str = "", ctx: dict | None = N
                    new_lore: list[str] | None = None) -> dict[str, Any]:
     return {
         "character": game["character"], "quests": game.get("quests", []),
-        "xp": game.get("xp", 0), "scene_en": scene_en,
+        "xp": game.get("xp", 0), "scene_en": scene_en, "companion": game.get("companion"),
         "ctx": ctx or _ctx_usage(game), "lore": game.get("lore", []), "new_lore": new_lore or [],
     }
 
@@ -1453,7 +1453,7 @@ async def master_turn(game_id: str, req: MasterTurnReq, _swipe_mode: bool = Fals
             if companion and not _swipe_mode:
                 yield emit("phase", {"phase": "companion"})
                 comp_recent = "\n".join(m["content"][:400] for m in game["messages"][-4:])
-                comp_act = await companion_action(comp_recent, companion)
+                comp_act = realm.reaction(game) or await companion_action(realm.brief(game, comp_recent), companion)
                 if comp_act:
                     game["messages"].append({"role": "companion", "content": comp_act,
                                              "ts": _now(), "name": companion["name"]})
