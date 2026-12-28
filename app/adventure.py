@@ -1,10 +1,10 @@
 """События игры, общие для одиночных ходов и раундов."""
 from copy import deepcopy
-from . import journal, realm
+from . import journal, world, realm
 
-MODULES = (journal, realm,)
-LIVE = ("journal", "profiles", "realm",)
-REWIND = ("realm", "companion")
+MODULES = (journal, realm, world,)
+LIVE = ("journal", "profiles", "realm", "world",)
+REWIND = ("realm", "companion", "world",)
 
 
 def background(game, recent):

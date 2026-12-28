@@ -4754,6 +4754,7 @@ const ui = {
 Object.assign(ui, paceScreen);
 Object.assign(ui, journalScreen);
 Object.assign(ui, realmScreen);
+Object.assign(ui, worldScreen);
 Object.assign(ui, campaignScreen);
 
 // ================= делегирование событий =================

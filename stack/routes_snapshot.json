@@ -115,5 +115,7 @@
  "DELETE /api/games/{game_id}/journal/{entry_id}",
  "PATCH /api/games/{game_id}/journal/{entry_id}",
  "GET /api/games/{game_id}/realm",
- "PUT /api/games/{game_id}/realm"
+ "PUT /api/games/{game_id}/realm",
+ "GET /api/games/{game_id}/world",
+ "POST /api/games/{game_id}/world"
 ]
