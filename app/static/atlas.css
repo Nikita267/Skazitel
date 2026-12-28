@@ -1,0 +1,40 @@
+.atlas-meta {
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
+  gap: .5em; margin-bottom: 12px; color: var(--muted);
+}
+.atlas-meta strong { color: var(--gold); font: bold 20px/1.3 var(--serif); }
+.atlas-scroll {
+  overflow: auto; max-height: min(390px,45dvh); border: 1px solid var(--border-strong);
+  border-radius: var(--radius); background-color: var(--bg2);
+}
+.atlas-chart {
+  position: relative; isolation: isolate;
+  background-image: radial-gradient(var(--border-strong) .85px, transparent .9px); background-size: 15px 15px;
+}
+.atlas-art, .atlas-paths { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.atlas-art { opacity: .57; object-fit: cover; }
+.atlas-paths path { fill: none; stroke: var(--muted); stroke-width: 2; stroke-dasharray: 4 5; }
+.atlas-paths path[data-active=true] { stroke: var(--gold); stroke-width: 3; stroke-dasharray: none; }
+button.atlas-node {
+  position: absolute; transform: translate(-50%, -50%); flex-direction: column; white-space: normal;
+  padding: 9px 5px; font: bold 15px/1.2 var(--serif); letter-spacing: normal; gap: 5px;
+}
+button.atlas-node:active:not(:disabled) { transform: translate(-50%, -48%); }
+.atlas-node[data-here=true] { color: var(--gold); border-color: var(--gold); }
+.atlas-node[aria-pressed=true] { outline: 2px solid var(--gold-leaf); outline-offset: 3px; }
+.atlas-node span {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  overflow: hidden; overflow-wrap: anywhere; max-width: 100%;
+}
+.atlas-node small { font: 13px/1.2 var(--sans); color: var(--muted); }
+.atlas-node small svg { vertical-align: text-bottom; color: var(--gold); }
+.atlas-panel button, .atlas-form button {
+  text-align: left; white-space: normal; line-height: 1.3; overflow-wrap: anywhere; max-width: 100%;
+}
+.atlas-panel .book-field, .atlas-form .book-field { flex: 1 1 185px; }
+.atlas-form { border-top: 1px solid var(--border); padding-block: .7em; margin-top: .35em; }
+.atlas-form summary { cursor: pointer; color: var(--gold); }
+@media (max-width: 470px) {
+  button.atlas-node { font-size: 13.5px; }
+  .atlas-node small { font-size: 12px; }
+}

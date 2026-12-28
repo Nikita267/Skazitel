@@ -92,4 +92,7 @@ app.include_router(realm_domain.router)
 from . import world as world_domain  # noqa: E402
 app.include_router(world_domain.router)
 
+from . import atlas as atlas_domain  # noqa: E402
+app.include_router(atlas_domain.router)
+
 app.mount("/", StaticFiles(directory="app/static", html=True), name="static")

@@ -139,6 +139,8 @@ COMMANDS = [
     ("Персонажи на клиенте", ["node", "stack/test_realm.js"]),
     ("Время и фракции", [sys.executable, "stack/test_world.py"]),
     ("Время и фракции на клиенте", ["node", "stack/test_world.js"]),
+    ("Карта земель", [sys.executable, "stack/test_atlas.py"]),
+    ("Карта земель на клиенте", ["node", "stack/test_atlas.js"]),
     ("самопроверка тестов (портит и чинит статику)", ["node", "stack/test_static_selfcheck.js"]),
 ]
 

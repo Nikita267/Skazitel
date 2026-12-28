@@ -619,7 +619,7 @@ async def extract_state(narrative: str) -> dict[str, Any]:
                                   reasoning=False)
         res.setdefault("scene_en", "")
         state = {**empty, **{k: res[k] for k in empty if k in res}}
-        for key in ("elapsed_minutes", "weather", "faction_updates"):
+        for key in ("elapsed_minutes", "weather", "faction_updates", "current_location"):
             if key in res:
                 state[key] = res[key]
         # локации/предметы кодекса: короткие русские строки, брак отсеиваем
