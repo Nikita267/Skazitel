@@ -1,0 +1,25 @@
+/* Другие судьбы — карточка сохранения и фрагмент выбранного хода. */
+.fates-save, .fates-choose {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.fates-save, .fates-warning { margin-bottom: 16px; }
+.fates-save .muted, .fates-choose .muted { font-size: 13px; }
+.fates-warning { padding: 8px 12px; color: var(--gold); background: var(--gold-soft); }
+.fates-scene {
+  border-inline-start: 2px solid var(--gold);
+  padding: 8px 14px;
+  overflow-wrap: anywhere;
+  background: var(--panel2);
+}
+.fates-scene strong { color: var(--gold); }
+.fates-scene p:not(:empty) { margin-top: 6px; }
+#fates-excerpt { font: 16px/1.5 var(--serif); white-space: pre-line; }
+.fates-choose select { max-width: 100%; text-overflow: ellipsis; }
+@media (max-width: 540px) {
+  .fates-save .book-actions button, .fates-choose .book-actions button {
+    flex: 1 1 150px;
+    min-height: 40px;
+  }
+}

@@ -2243,6 +2243,13 @@ const ui = {
       await api.req("POST", `/api/games/${this.game.id}/swipe/${n}`);
       this.game = await api.req("GET", `/api/games/${this.game.id}`);
       this.rebuildChat();
+      this.renderSheet();
+      this.renderLore();
+      this.renderCodex();
+      this.renderGallery();
+      this.renderChronicle();
+      this.renderChapters();
+      this.setBusy(false);
       this.scrollChat("jump");
     } catch (e) { this.toast(e.message, "err"); }
   },
@@ -2286,7 +2293,13 @@ const ui = {
       this.game = await api.req("GET", `/api/games/${this.game.id}`);
       this.rebuildChat();
       this.renderSheet();
+      this.renderLore();
+      this.renderCodex();
+      this.renderGallery();
+      this.renderChronicle();
+      this.renderChapters();
       this.setBusy(false);
+      this.scrollChat("jump");
     } catch (e) { this.toast(e.message, "err"); }
   },
 
@@ -4756,6 +4769,7 @@ Object.assign(ui, journalScreen);
 Object.assign(ui, realmScreen);
 Object.assign(ui, worldScreen);
 Object.assign(ui, atlasScreen);
+Object.assign(ui, fatesScreen);
 Object.assign(ui, campaignScreen);
 
 // ================= делегирование событий =================

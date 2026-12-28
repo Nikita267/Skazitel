@@ -182,6 +182,8 @@ def save(game: dict[str, Any]) -> None:
     tmp = p.with_name(p.name + ".tmp")
     tmp.write_text(json.dumps(game, ensure_ascii=False, indent=1), encoding="utf-8")
     os.replace(tmp, p)
+    from .fates import record
+    record(game)
 
 
 def load(game_id: str) -> dict[str, Any] | None:

@@ -119,5 +119,10 @@
  "GET /api/games/{game_id}/world",
  "POST /api/games/{game_id}/world",
  "GET /api/games/{game_id}/atlas",
- "POST /api/games/{game_id}/atlas"
+ "POST /api/games/{game_id}/atlas",
+ "GET /api/games/{game_id}/fates",
+ "POST /api/games/{game_id}/fates",
+ "POST /api/games/{game_id}/fates/{point_id}/branch",
+ "POST /api/games/{game_id}/fates/{point_id}/restore",
+ "DELETE /api/games/{game_id}/fates/{point_id}"
 ]

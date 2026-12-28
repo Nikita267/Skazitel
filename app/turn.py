@@ -1097,6 +1097,9 @@ async def swipe(game_id: str, n: int) -> dict[str, Any]:
     if not (0 <= n < len(swipes)):
         raise HTTPException(404, f"вариант {n} из {len(swipes)} не существует")
     marks = _provider_variants(last)   # кто написал каждый вариант — до переключения
+    from .fates import select_variant
+    select_variant(game, n)
+    last = game["messages"][-1]
     last["content"] = swipes[n]
     last["swipe_id"] = n
     # обрывок — один из вариантов: вместе с ним возвращается и пометка

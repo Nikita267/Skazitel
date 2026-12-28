@@ -823,14 +823,16 @@ async def rewind_to(game_id: str, idx: int) -> dict[str, Any]:
     if not game:
         raise HTTPException(404, "партия не найдена")
     _get_msg(game, idx)
-    dropped = game["messages"][idx + 1:]
-    game["messages"] = game["messages"][:idx + 1]
-    # вернуть состояние (xp/лист/квесты) к моменту до эффектов первого
-    # отброшенного ответа мастера — реплей событий не начислит их повторно
-    for m in dropped:
-        if m.get("role") == "assistant" and m.get("state_before"):
-            _rollback_state(game, m)
-            break
+    from .fates import rewind
+    if not rewind(game, idx + 1):
+        dropped = game["messages"][idx + 1:]
+        game["messages"] = game["messages"][:idx + 1]
+        # вернуть состояние (xp/лист/квесты) к моменту до эффектов первого
+        # отброшенного ответа мастера — реплей событий не начислит их повторно
+        for m in dropped:
+            if m.get("role") == "assistant" and m.get("state_before"):
+                _rollback_state(game, m)
+                break
     storage.save(game)
     return {"messages": len(game["messages"])}
 
@@ -855,14 +857,16 @@ async def rewind_chapter(game_id: str, chapter_id: str) -> dict[str, Any]:
     if idx is None:
         raise HTTPException(404, "глава не найдена")
     start = chapters[idx]["start"]
-    dropped = game["messages"][start:]
-    game["messages"] = game["messages"][:start]
-    for m in dropped:
-        if m.get("role") == "assistant" and m.get("state_before"):
-            _rollback_state(game, m)
-            break
-    # сама глава исчезает вместе со своими ходами: предыдущая становится активной
-    game["chapters"] = chapters[:idx]
+    from .fates import rewind
+    if not rewind(game, start):
+        dropped = game["messages"][start:]
+        game["messages"] = game["messages"][:start]
+        for m in dropped:
+            if m.get("role") == "assistant" and m.get("state_before"):
+                _rollback_state(game, m)
+                break
+        # сама глава исчезает вместе со своими ходами: предыдущая становится активной
+        game["chapters"] = chapters[:idx]
     storage.save(game)
     return {"messages": len(game["messages"]), "chapters": len(game["chapters"])}
 
