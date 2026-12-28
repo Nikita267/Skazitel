@@ -123,8 +123,10 @@ def build_system_prompt(game: dict[str, Any]) -> str:
         sheet += (
             "\nДРУГИЕ ИГРОКИ (ими управляют люди; НИКОГДА не решай и не пиши за них):\n"
             + "\n".join(lines) + "\n"
-            "Числовой лист ведётся только у главного героя — состояние остальных игроков "
-            "описывай словами. Действия игроков приходят с именем автора — отыгрывай всех.\n"
+            + ("У каждого героя свой лист. Указывай явно, кто пострадал и кто получил награду.\n"
+               if game["mp"].get("separate_checks") else
+               "Числовой лист ведётся только у главного героя — состояние остальных игроков "
+               "описывай словами. Действия игроков приходят с именем автора — отыгрывай всех.\n")
         )
     ai_members = [p for p in (game.get("mp") or {}).get("players", [])
                   if p.get("ai") and p.get("hero")]
@@ -619,6 +621,9 @@ async def extract_state(narrative: str) -> dict[str, Any]:
                                   reasoning=False)
         res.setdefault("scene_en", "")
         state = {**empty, **{k: res[k] for k in empty if k in res}}
+        for key in ("elapsed_minutes", "weather", "faction_updates", "current_location"):
+            if key in res:
+                state[key] = res[key]
         # локации/предметы кодекса: короткие русские строки, брак отсеиваем
         for key in ("locations", "items"):
             vals = []

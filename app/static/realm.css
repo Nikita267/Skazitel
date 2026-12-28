@@ -1,0 +1,10 @@
+button.realm-entry {
+  align-items: flex-start; flex-direction: column; white-space: normal; text-align: left;
+  min-width: 0; font: 15px/1.35 var(--serif); letter-spacing: normal; overflow-wrap: anywhere;
+}
+.realm-entry strong { font-size: 19px; color: var(--gold); }
+.realm-entry small { color: var(--muted); margin-top: auto; }
+.realm-entry svg { color: var(--gold-leaf); vertical-align: text-bottom; }
+.realm-memory { list-style: none; line-height: 1.5; overflow-wrap: anywhere; }
+.realm-memory li { padding: .5em .9em; border-left: 2px solid var(--border-strong); }
+.realm-memory small { color: var(--gold); margin-right: .55em; white-space: nowrap; }

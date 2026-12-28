@@ -9,6 +9,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -167,12 +168,48 @@ def t4_memory() -> None:
             games_mod.summarize_chunk = orig
 
 
+def t5_volume_edits() -> None:
+    """Пока летописец работает, ручной том не должен затирать живую партию."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+    tc = TestClient(app)
+    for changed in (False, True):
+        g = _new_game()
+        g["messages"] = [{"role": "user", "content": f"Сцена {i} " + "я" * 400} for i in range(40)]
+        storage.save(g)
+        sent = []
+
+        async def edit(prev, chunk, hint):
+            sent.extend(chunk.splitlines())
+            fresh = storage.load(g["id"])
+            fresh["authors_note"] = "Наступает зима"
+            if changed:
+                fresh["messages"].pop(0)
+            storage.save(fresh)
+            return "Сводка"
+
+        with patch.object(games_mod, "summarize_chunk", edit):
+            r = tc.post(f"/api/games/{g['id']}/memory/volume")
+        saved = storage.load(g["id"])
+        check("том не затёр заметку", saved.get("authors_note") == "Наступает зима")
+        if changed:
+            check("отрывок удалён во время сжатия: старый том и сдвинутые отметки не записаны",
+                  r.status_code == 409 and len(saved["messages"]) == 39 and not saved["volumes"]
+                  and not saved.get("chronicle") and not any(m.get("archived") for m in saved["messages"]))
+        else:
+            check("диапазон тома и пометки точно соответствуют отправленным выдержкам",
+                  r.status_code == 200 and 0 < len(sent) < 32 and r.json()["archived"] == len(sent)
+                  and saved["volumes"][0]["turns"] == [0, len(sent) - 1]
+                  and [i for i, m in enumerate(saved["messages"]) if m.get("archived")] == list(range(len(sent))))
+
+
 def main() -> int:
     try:
         t1_fields()
         t2_maybe_new_chapter()
         t3_rewind_chapter()
         t4_memory()
+        t5_volume_edits()
     finally:
         config.config.saves_dir = _SNAP["saves_dir"]
         shutil.rmtree(TMP, ignore_errors=True)

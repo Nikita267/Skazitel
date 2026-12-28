@@ -8,7 +8,7 @@ const path = require("path");
 const vm = require("vm");
 
 const root = path.join(__dirname, "..");
-const V = 76;   // текущий кэш-бастер статики (index.html)
+const V = 86;   // текущий кэш-бастер статики (index.html)
 const src = fs.readFileSync(path.join(root, "app", "static", "app.js"), "utf8");
 const campSrc = fs.readFileSync(path.join(root, "app", "static", "campaign.js"), "utf8");
 const html = fs.readFileSync(path.join(root, "app", "static", "index.html"), "utf8");
@@ -119,7 +119,9 @@ const CONTRIBUTION = { id: "c1", title: "Тихая гавань", lore_added: 1
     html.indexOf('id="master-pick"') < html.indexOf('id="campaign-on"') && /<h3 class="section-title">Кампания<\/h3>/.test(html), null);
   check("в меню партии, в группе «Мир», есть кнопка «Начать кампанию»",
     /<button id="btn-campaign" data-onclick="campaignStart"><span data-ic="book"><\/span>Начать кампанию<\/button>/.test(html), null);
-  check("кэш-бастер статики поднят во всех четырёх местах", !/\?v=(69|7[0-4])\b/.test(html) && (html.match(new RegExp(`\\?v=${V}\\b`, "g")) || []).length === 4, null);
+  const files = fs.readdirSync(path.join(root,"app","static")).filter(f => /\.(js|css)$/.test(f));
+  check("кэш-бастер поднят для всех скриптов и стилей",
+    files.length >= 4 && files.every(f => html.split('"/'+f+'?v='+V+'"').length === 2), files);
 
   // ---------- мастер: флажок уходит в запрос ----------
   reset();

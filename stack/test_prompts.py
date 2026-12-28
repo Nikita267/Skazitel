@@ -68,6 +68,9 @@ try:
           gm.check_decision_messages([{"role": "user", "content": "привет"}],
                                      "прыгнуть через пропасть") == GOLD["judge"])
     check("state посимвольно", gm.state_extraction_messages("Мастер описал сцену.") == GOLD["state"])
+    check("промпт состояния требует JSON одной строкой — отступы и переносы стоили половину токенов ответа",
+          "Весь JSON — одной строкой" in prompts.ROLES["state"]["parts"]["system"],
+          prompts.ROLES["state"]["parts"]["system"][-120:])
     check("translator посимвольно", gm.translate_prompt_messages("лес ночью") == GOLD["translator"])
     check("anchor посимвольно",
           anchors_mod.anchor_messages({"kind": "hero", "name": "Ария", "race": "эльф", "class": "следопыт",

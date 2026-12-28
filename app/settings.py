@@ -363,8 +363,10 @@ async def diag_llm() -> dict[str, Any]:
     chain = provider_chain("text")
     try:
         parts: list[str] = []
+        # просьба назвать конкретное слово, а не вопрос модели: на «связь есть?»
+        # Nemotron-3.5-Bolt отвечал «Нет» — под зелёной галочкой интерфейса (замер 25.12.2026)
         async for tok in llm.chat_stream(
-                [{"role": "user", "content": "Ответь одним словом: связь есть?"}],
+                [{"role": "user", "content": "Это проверка связи. Ответь одним словом: Да"}],
                 temperature=0.1, max_tokens=48, role="diag", reasoning=False):   # пробник не думает: живой замер — без поля 3 из 9 пусты
             parts.append(tok)
             if sum(len(x) for x in parts) > 60:

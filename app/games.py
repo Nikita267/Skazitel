@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
@@ -30,7 +30,7 @@ from .turn import (CHRONICLE_KEEP, _achv_public, _check_achievements, _ensure_ch
                      _inventory_cap, _level_for_xp, _lore_keywords, _merge_messages,
                      _norm_hero_sheet, _now, _now_ts, _public_state, _rollback_state,
                      _roll_d20, _set_interrupted, _state_snapshot, _split_npc_title,
-                     maybe_summarize, summarize_chunk)
+                     _prepare_chronicle, summarize_chunk)
 from .usage import usage
 router = APIRouter()
 
@@ -282,14 +282,31 @@ async def list_games() -> list[dict[str, Any]]:
 
 
 @router.get("/api/games/{game_id}")
-async def get_game(game_id: str) -> dict[str, Any]:
+async def get_game(game_id: str, request: Request, response: Response) -> dict[str, Any]:
     game = storage.load(game_id)
     if not game:
         raise HTTPException(404, "партия не найдена")
+    if game.get("mp"):
+        from .mp import _mp_player
+        party = game["mp"]
+        me = _mp_player(party, request.headers.get("x-mp-secret", "")) or {}
+        response.headers["Cache-Control"] = "private, no-store"
+        if not me.get("is_host"):
+            party.pop("invite_token", None)
+        party.pop("offers", None)
+        party.pop("poll", None)
+        for act in party.get("pending", []):
+            if act.get("player_id") != me.get("player_id"):
+                act.pop("action", None)
     # секреты участников не покидают сервер: свой секрет клиент получает один раз при входе
     for p in (game.get("mp") or {}).get("players", []):
         p.pop("secret", None)
     game["ctx"] = _ctx_usage(game)
+    if game.get("mp"):
+        game.pop("realm", None)
+        game.pop("scenario", None)
+        for msg in game["messages"]:
+            msg.pop("state_before", None)
     return game
 
 
@@ -319,6 +336,8 @@ async def set_character(game_id: str, req: CharacterReq) -> dict[str, Any]:
         if game is None:
             raise HTTPException(404, "партию удалили, пока мастер придумывал героя")
     game["character"] = char
+    from .workshop import prepare_character
+    prepare_character(game)
     storage.save(game)
     return char
 
@@ -819,14 +838,16 @@ async def rewind_to(game_id: str, idx: int) -> dict[str, Any]:
     if not game:
         raise HTTPException(404, "партия не найдена")
     _get_msg(game, idx)
-    dropped = game["messages"][idx + 1:]
-    game["messages"] = game["messages"][:idx + 1]
-    # вернуть состояние (xp/лист/квесты) к моменту до эффектов первого
-    # отброшенного ответа мастера — реплей событий не начислит их повторно
-    for m in dropped:
-        if m.get("role") == "assistant" and m.get("state_before"):
-            _rollback_state(game, m)
-            break
+    from .fates import rewind
+    if not rewind(game, idx + 1):
+        dropped = game["messages"][idx + 1:]
+        game["messages"] = game["messages"][:idx + 1]
+        # вернуть состояние (xp/лист/квесты) к моменту до эффектов первого
+        # отброшенного ответа мастера — реплей событий не начислит их повторно
+        for m in dropped:
+            if m.get("role") == "assistant" and m.get("state_before"):
+                _rollback_state(game, m)
+                break
     storage.save(game)
     return {"messages": len(game["messages"])}
 
@@ -851,14 +872,16 @@ async def rewind_chapter(game_id: str, chapter_id: str) -> dict[str, Any]:
     if idx is None:
         raise HTTPException(404, "глава не найдена")
     start = chapters[idx]["start"]
-    dropped = game["messages"][start:]
-    game["messages"] = game["messages"][:start]
-    for m in dropped:
-        if m.get("role") == "assistant" and m.get("state_before"):
-            _rollback_state(game, m)
-            break
-    # сама глава исчезает вместе со своими ходами: предыдущая становится активной
-    game["chapters"] = chapters[:idx]
+    from .fates import rewind
+    if not rewind(game, start):
+        dropped = game["messages"][start:]
+        game["messages"] = game["messages"][:start]
+        for m in dropped:
+            if m.get("role") == "assistant" and m.get("state_before"):
+                _rollback_state(game, m)
+                break
+        # сама глава исчезает вместе со своими ходами: предыдущая становится активной
+        game["chapters"] = chapters[:idx]
     storage.save(game)
     return {"messages": len(game["messages"]), "chapters": len(game["chapters"])}
 
@@ -884,35 +907,23 @@ async def create_volume(game_id: str) -> dict[str, Any]:
     game = storage.load(game_id)
     if not game:
         raise HTTPException(404, "партия не найдена")
-    fresh = [m for m in game["messages"] if not m.get("archived")]
-    if len(fresh) <= CHRONICLE_KEEP:
+    if sum(not m.get("archived") for m in game["messages"]) <= CHRONICLE_KEEP:
         raise HTTPException(400, "свежих событий ещё мало — сжимать нечего")
 
-    def _who(m: dict) -> str:
-        if m["role"] == "user":
-            return "Герой"
-        if m["role"] == "assistant":
-            return "Мастер"
-        if m["role"] == "companion":
-            return m.get("name") or "Спутник"
-        return "Кости"
-
-    from_idx = len(game["messages"]) - len(fresh)
-    to_archive = fresh[:-CHRONICLE_KEEP]
-    chunk = "\n".join(f"{_who(m)}: {m['content'][:400]}" for m in to_archive)[:6000]
-    new_chronicle = await summarize_chunk(game.get("chronicle", ""), chunk,
-                                          game.get("memory_prompt", ""))
-    if not new_chronicle:
+    update = await _prepare_chronicle(game, summarize_chunk, CHRONICLE_KEEP)
+    if not update:
         raise HTTPException(502, "летописец не ответил — том не создан, сообщения не архивированы; попробуйте ещё раз")
-    game["chronicle"] = new_chronicle
-    for m in to_archive:
-        m["archived"] = True
+    game = storage.load(game_id)
+    if not game:
+        raise HTTPException(404, "партия не найдена")
+    if not update.apply(game):
+        raise HTTPException(409, "история или настройки памяти изменились — создайте том ещё раз")
     volume = {"id": _ch_id(), "ts": _now_ts(),
-              "turns": [from_idx, from_idx + len(to_archive) - 1],
+              "turns": [update.source[0][0], update.source[-1][0]],
               "prompt": game.get("memory_prompt", "")}
     game["volumes"].append(volume)
     storage.save(game)
-    return {"volume": volume, "archived": len(to_archive)}
+    return {"volume": volume, "archived": len(update.source)}
 
 
 # ---------- Знания мира (лорбук) ----------

@@ -1,0 +1,43 @@
+"use strict";
+const vm = require("node:vm"), fs = require("node:fs"), assert = require("node:assert/strict");
+let doc, launched;
+const body = {scrollTop:0}, calls=[];
+const api = {async req(method, url, data, headers) {
+  calls.push({url,method,headers});
+  if (method === "GET") return {items:[]};
+  doc = JSON.parse(JSON.stringify(data));
+  return {id:"story",revision:"rev",scenario:doc};
+}};
+const ui=vm.runInNewContext(fs.readFileSync("app/static/workshop.js","utf8")+"\nworkshopScreen",
+  {api, $:()=>body, $$:()=>[], document:{createElement(){return {};}}});
+ui.openBook=(title,html)=>{body.innerHTML=html;return body;};
+ui.closeBook=()=>{};
+ui.toast=(msg,level)=>{if(level==="err")throw Error(msg);};
+ui.esc=s=>String(s).replaceAll("<","&lt;").replaceAll('"',"&quot;");
+ui.openGame=async id=>{launched=id;};
+(async()=>{
+  await ui.openWorkshop();
+  ui.workNew("example");
+  assert.ok(ui._work.story.events.length);
+  ui._work.story.title='<img src=x onerror="x">';
+  ui.workTab("world");
+  assert.ok(!body.innerHTML.includes("<img src"));
+  ui.workTab("events");
+  ui.workAdd("events");
+  const count=ui._work.story.events.length;
+  ui.workAdd("events.0.then");
+  assert.ok(ui._work.story.events[0].then.length>1);
+  ui.workRemove("events."+(count-1));
+  assert.equal(ui._work.story.events.length,count-1);
+  await ui.workSave();
+  assert.equal(calls.at(-1).method,"POST");
+  await ui.workSave();
+  assert.equal(calls.at(-1).headers["If-Match"],"rev");
+  await ui.workLaunch();
+  assert.equal(calls.at(-1).url,"/api/workshop/launch");
+  assert.equal(launched,"story");
+  let card;
+  ui.renderWorkshopEvents({scenario_events:["<script>"]},{appendChild(e){card=e;}});
+  assert.equal(card.textContent,"<script>");
+  console.log("Мастерская: редактор, сохранение, запуск и вывод событий проверены.");
+})().catch(err=>{console.error(err);process.exitCode=1;});

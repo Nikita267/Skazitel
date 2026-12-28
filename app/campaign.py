@@ -174,6 +174,8 @@ def start_from_game(game: dict[str, Any], title: str = "") -> dict[str, Any]:
     game["campaign_id"] = campaign["id"]
     add_member(campaign, game)
     storage.save(game)
+    from . import atlas
+    atlas.contribute(campaign, game)
     storage.save_campaign(campaign)
     return campaign
 
@@ -237,6 +239,8 @@ def seed_party(campaign: dict[str, Any], title: str = "", mode: str = "", length
             entry["portrait"] = ""
     game["lore"] = lore
     game["codex"] = canon_codex(campaign.get("codex"), CANON_CODEX)
+    from . import atlas
+    atlas.seed(campaign, game)
     storage.save(game)
     add_member(campaign, game)
     storage.save_campaign(campaign)
@@ -443,7 +447,7 @@ def _merge_lore(campaign: dict[str, Any], entries: Any) -> tuple[int, int]:
         if key in index:
             cur = canon[index[key]]
             changed = False
-            if len(e["content"]) > len(str(cur.get("content") or "")):
+            if key.casefold() not in campaign.get("fact_sources", {}) and len(e["content"]) > len(str(cur.get("content") or "")):
                 cur["content"] = e["content"]
                 changed = True
             for field in ("portrait", "anchor"):   # портрет и якорь у канона появляются, только если их не было
@@ -492,6 +496,9 @@ async def contribute(game: dict[str, Any]) -> dict[str, Any] | None:
         return None   # кампанию удалили, пока мастер подводил итог
     lore_added, lore_updated = _merge_lore(campaign, game.get("lore"))
     codex_added, codex_updated = _merge_codex(campaign, game.get("codex"))
+    from . import atlas, journal
+    atlas.contribute(campaign, game)
+    journal.contribute(campaign, game)
     if done["legacy"]:
         _replace_or_append(campaign.setdefault("legacy", []), done["legacy"])
     if done["entry"]:

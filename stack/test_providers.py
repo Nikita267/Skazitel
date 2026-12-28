@@ -685,10 +685,36 @@ async def main():
               (isinstance(res, dict), calls["local"], ["reasoning_effort" in b for b in effort_bodies]), (True, 1, [False]))
         llm._effort_off = False
 
+        # пустой блок размышлений и конец: модель получила «не рассуждать», но выдала только
+        # пустой <think> (живой замер 25.12.2026 на Qwen: спутник — 17 токенов, реплика пропущена).
+        # Один строгий повтор на той же ветке — лишь когда флаг уходил: без него «только
+        # рассуждения» значат, что лимит сгорел на думанье, и повтор сожгл бы его ещё раз
+        def local_json_empty_think(request):
+            body = json.loads(request.content)
+            calls["local"] += 1
+            effort_bodies.append(body)
+            strict = any(m.get("role") == "system" and "ОТВЕТ" in str(m.get("content", "")) for m in body["messages"])
+            if strict:
+                return httpx.Response(200, json=json_ok)
+            return httpx.Response(200, json={"choices": [{"message": {"content": "", "reasoning_content": "<think>\n\n</think>"}}]})
+
+        llm._local_session = lambda: fake_client(local_json_empty_think)
+        calls.update(local=0)
+        effort_bodies.clear()
+        res = await json_try(reasoning=False, role="companion")
+        check("пустой блок размышлений после флага: один строгий повтор — ответ получен",
+              (isinstance(res, dict) and res.get("needs_check"), calls["local"],
+               ["reasoning_effort" in b for b in effort_bodies]), (False, 2, [True, True]))
+        calls.update(local=0)
+        res = await json_try()
+        check("только рассуждения без флага (лимит сгорел на думанье): повтора нет — ошибка сразу",
+              (isinstance(res, str) and res.startswith("LLMError"), calls["local"]), (True, 1))
+
         # ---------- 3d. короткие роли просят ответ без рассуждений ----------
         from app import gm, settings as settings_mod
         seen: list[tuple] = []
         streams: list[tuple] = []
+        diag_prompts: list[str] = []
 
         async def fake_json(messages, **kw):
             seen.append((kw.get("role"), kw.get("reasoning")))
@@ -698,6 +724,8 @@ async def main():
 
         async def fake_stream(messages, **kw):
             streams.append((kw.get("role"), kw.get("reasoning")))
+            if kw.get("role") == "diag":
+                diag_prompts.append(str(messages[-1].get("content", "")))
             yield "связь есть"
 
         saved_json, saved_stream = llm.chat_json, llm.chat_stream
@@ -719,6 +747,10 @@ async def main():
                      ("ai_player", False), ("choices", False)])
         check("летописец сжатия и пробный запрос диагностики — тоже без рассуждений (и диагностика при этом отвечает)",
               (streams, diag.get("ok"), diag.get("reply")), ([("chronicle", False), ("diag", False)], True, "связь есть"))
+        # пробник просит конкретное слово, а не спрашивает у модели: на вопрос «связь есть?»
+        # Nemotron-3.5-Bolt отвечал «Нет» 3 из 3 — и интерфейс показывал галочку рядом с «Нет»
+        check("пробник диагностики велит ответить «Да», а не спрашивает, есть ли связь",
+              diag_prompts[-1:] or [""], ["Это проверка связи. Ответь одним словом: Да"])
 
         # страж по исходникам: вызов модели без флага обязан принадлежать роли из списка рассуждающих —
         # новый вызов без флага краснеет, пока его не снабдят флагом или осознанно не внесут в список.

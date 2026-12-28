@@ -1,0 +1,19 @@
+.world-dial {
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
+  padding: 14px; gap: .6em; background: var(--gold-soft); border-block: 1px solid var(--border-strong);
+}
+.world-dial strong { font: 600 21px/1.3 var(--serif); color: var(--gold); }
+.world-dial span { font-size: 17px; }
+.world-time { align-items: end; }
+.world-time input { max-width: 10em; }
+.world-fold { padding: .65em; border-left: 2px solid var(--gold-leaf); background: var(--panel2); }
+.world-fold summary { cursor: pointer; color: var(--gold); }
+.world-fold .book-grid { margin-block: .65em; }
+.world-options button {
+  white-space: normal; text-align: left; letter-spacing: normal; line-height: 1.4;
+  font-variant: normal; overflow-wrap: anywhere;
+}
+.world-event { overflow-wrap: anywhere; display: grid; justify-items: start; gap: .35em; }
+.world-event small, .world-log small { color: var(--gold); white-space: nowrap; }
+.world-log { list-style: none; line-height: 1.45; overflow-wrap: anywhere; }
+.world-log li { border-top: 1px solid var(--border); padding-block: .4em; }

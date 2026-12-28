@@ -177,6 +177,25 @@ def t7_domain_code() -> None:
           len(chapters) == 1 and chapters[0]["title"] == "Глава 1" and g["chapters"] is chapters, str(chapters))
     new = turn._apply_npc_lore(g, {"npc_updates": [{"name": "Лариса, старшая инженер", "note": "Следит за насосами."}]})
     check("знания мира: НПС из нарратива дописывается", new == ["Лариса"] and g["lore"][-1]["title"] == "Лариса", str(new))
+    # спутник — не новый НПС: он уже описан у мастера со своим якорем, а запись знаний заводила
+    # ему второй, чужой якорь (Nemotron-3.5-Bolt писал спутницу в npc_updates каждый ход)
+    g["companion"] = {"name": "Берта", "appearance": "старая лучница", "personality": "ворчливая"}
+    lore_before = len(g["lore"])
+    new = turn._apply_npc_lore(g, {"npc_updates": [{"name": "Берта", "note": "Настороженный спутник героя"},
+                                                   {"name": "Берта, спутница", "note": "ворчит"},
+                                                   {"name": "Грид", "note": "Хозяин склада."}]})
+    check("знания мира: спутник не заводит запись НПС (и второй якорь) — ни именем, ни «Имя, роль»",
+          new == ["Грид"] and len(g["lore"]) == lore_before + 1 and g["lore"][-1]["title"] == "Грид",
+          f"{new} {g['lore'][-3:]}")
+    # герой соседа в мультиплеере — тоже не новый НПС (его лист у мастера и так есть)
+    g["mp"] = {"players": [{"name": "Гость", "hero": {"name": "Кай"}}]}
+    new = turn._apply_npc_lore(g, {"npc_updates": [{"name": "Кай", "note": "Гость-маг."}, {"name": "Лариса", "note": "Инженер."}]})
+    check("знания мира: герой соседа по мультиплееру не заводит запись НПС, повторно встреченный НПС — не дублируется",
+          new == [] and len(g["lore"]) == lore_before + 1, f"{new} {g['lore'][-3:]}")
+    new = turn._apply_npc_lore(g, {"npc_updates": [{"name": " кАй" + sep + "маг "}
+                                                   for sep in (", ", " — ", " - ", " · ")]})
+    check("герой гостя с ролью не дублируется при любом разделителе и регистре",
+          new == [] and len(g["lore"]) == lore_before + 1, str(new))
     new = turn._apply_codex(g, {"locations": ["Насосная станция"], "items": []})
     check("кодекс: локация из нарратива дописывается",
           len(new) == 1 and g["codex"][-1]["kind"] == "location", str(new))

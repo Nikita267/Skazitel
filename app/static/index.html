@@ -5,7 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Сказитель</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<link rel="stylesheet" href="/style.css?v=76">
+<link rel="stylesheet" href="/style.css?v=86">
+<link rel="stylesheet" href="/pace.css?v=86">
+<link rel="stylesheet" href="/realm.css?v=86">
+<link rel="stylesheet" href="/world.css?v=86">
+<link rel="stylesheet" href="/atlas.css?v=86">
+<link rel="stylesheet" href="/fates.css?v=86">
+<link rel="stylesheet" href="/immersion.css?v=86">
+<link rel="stylesheet" href="/team.css?v=86">
+<link rel="stylesheet" href="/workshop.css?v=86">
 </head>
 <body>
 
@@ -28,6 +36,7 @@
     <div id="game-list" class="game-list"></div>
     <div class="menu-actions">
       <button class="primary" data-onclick="showSetup"><span data-ic="sword"></span>Новая партия</button>
+      <button data-onclick="openWorkshop"><span data-ic="book"></span>Мастерская</button>
       <button data-onclick="openAchievements"><span data-ic="trophy"></span>Достижения</button>
       <button data-onclick="importCard"><span data-ic="book"></span>Импорт карточки</button>
       <button class="mini" data-onclick="importCardPick"><span data-ic="upload"></span>Карточка из файла</button>
@@ -213,6 +222,21 @@
     </div>
 
     <aside class="sidepanel">
+      <section class="side-sec">
+        <h3>Книга партии</h3>
+        <div id="book-tools">
+          <button class="mini" data-onclick="openPace">Скорость хода</button>
+          <button class="mini" data-onclick="openJournal">Дневник</button>
+          <button class="mini" data-onclick="openRealm">Персонажи</button>
+          <button class="mini" data-onclick="openWorld">Время и фракции</button>
+          <button class="mini" data-onclick="openAtlas">Карта земель</button>
+          <button class="mini" data-onclick="openFates">Другие судьбы</button>
+          <button class="mini" data-onclick="openImmersion">Погружение</button>
+          <button class="mini" data-onclick="openTeam">Отряд</button>
+          <button class="mini" data-onclick="openWorkshop">Мастерская</button>
+          <!-- book-buttons -->
+        </div>
+      </section>
       <section class="side-sec" id="mp-sec" hidden>
         <h3><span data-ic="users"></span>Игроки <span id="mp-round" class="mp-round"></span></h3>
         <div id="mp-roster" class="mproster"></div>
@@ -336,7 +360,7 @@
   <div class="modal-box" role="dialog" aria-modal="true">
     <header class="modal-head">
       <h2><span data-ic="download"></span>История книгой</h2>
-      <button class="icon-btn" data-onclick="closeBook" title="Закрыть"><span data-ic="close"></span></button>
+      <button class="icon-btn" data-onclick="closeExportBook" title="Закрыть"><span data-ic="close"></span></button>
     </header>
     <p class="muted">Одним самодостаточным файлом с иллюстрациями — в какой переплёт?</p>
     <div class="sidebtns">
@@ -770,6 +794,24 @@
 <div id="vn-overlay" class="vn" hidden>
   <div class="vn-bg" id="vn-bg"><div class="vn-layer" id="vn-bg-a"></div><div class="vn-layer" id="vn-bg-b"></div></div>
   <button class="icon-btn vn-close" data-onclick="closeVN" title="Выйти"><span data-ic="close"></span></button>
+  <div id="im-panel" hidden>
+    <img id="im-face" alt="" hidden>
+    <div>
+      <strong id="im-speaker"></strong>
+      <div class="book-actions">
+        <button class="mini" id="im-back" data-onclick="immersionStep" data-arg="-1">Назад</button>
+        <span id="im-count"></span>
+        <button class="mini" id="im-next" data-onclick="immersionStep" data-arg="1">Далее</button>
+        <label><input id="im-auto" type="checkbox" data-onchange="immersionAuto"> Авто</label>
+        <label><input id="im-voice" type="checkbox" data-onchange="immersionVoice"> Голоса</label>
+        <select id="im-sound" aria-label="Звуки окружения" data-onchange="immersionSound">
+          <option value="">Тишина</option><option value="rain">Дождь</option>
+          <option value="forest">Лес</option><option value="inn">Таверна</option><option value="battle">Бой</option>
+        </select>
+        <button class="mini" data-onclick="immersionFull">Во весь экран</button>
+      </div>
+    </div>
+  </div>
   <div class="vn-text" id="vn-text"></div>
   <div class="vn-nav" id="vn-nav" hidden>
     <button type="button" id="vn-prev" data-onclick="vnPrev" title="Предыдущий ход" aria-label="Предыдущий ход"><span data-ic="chevronLeft"></span></button>
@@ -793,8 +835,23 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="/icons.js?v=76"></script>
-<script src="/campaign.js?v=76"></script>
-<script src="/app.js?v=76"></script>
+<div id="book-layer" hidden role="dialog" aria-modal="true" aria-labelledby="book-title">
+  <article>
+    <header><h2 id="book-title"></h2><button id="book-close" data-onclick="closeBook">Закрыть</button></header>
+    <div id="book-body"></div>
+  </article>
+</div>
+<script src="/icons.js?v=86"></script>
+<script src="/campaign.js?v=86"></script>
+<script src="/pace.js?v=86"></script>
+<script src="/journal.js?v=86"></script>
+<script src="/realm.js?v=86"></script>
+<script src="/world.js?v=86"></script>
+<script src="/atlas.js?v=86"></script>
+<script src="/fates.js?v=86"></script>
+<script src="/immersion.js?v=86"></script>
+<script src="/team.js?v=86"></script>
+<script src="/workshop.js?v=86"></script>
+<script src="/app.js?v=86"></script>
 </body>
 </html>

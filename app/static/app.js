@@ -25,6 +25,11 @@ function readableError(status, detail) {
 const api = {
   async req(method, url, body, headers) {
     const opt = { method, headers: { "Content-Type": "application/json", ...(headers || {}) } };
+    const part = url.match(/^\/api\/games\/([a-f0-9]{12})(?:\/|$)/);
+    if (part && !opt.headers["X-Mp-Secret"]) {
+      const creds = ui._mpCredsFor(part[1]);
+      if (creds?.secret) opt.headers["X-Mp-Secret"] = creds.secret;
+    }
     if (body !== undefined) opt.body = JSON.stringify(body);
     let r;
     try {
@@ -155,6 +160,8 @@ const ui = {
 
   // ================= навигация =================
   show(id) {
+    if (!$("#vn-overlay").hidden) this.closeVN();
+    if (!$("#book-layer").hidden) this.closeBook();
     $$(".screen").forEach((s) => s.classList.toggle("active", s.id === "screen-" + id));
     $(".screen.active").scrollTop = 0;
   },
@@ -590,7 +597,7 @@ const ui = {
     // мультиплеер: одиночные инструменты хода и приглашение меняют смысл
     $("#btn-invite").hidden = true;
     sec.hidden = false;
-    const isHost = this._mpSelf()?.is_host || !this.mp;
+    const isHost = !!this._mpSelf()?.is_host;
     const watching = !!this.mp?.spectator;
     $("#btn-mp-start").hidden = !isHost;
     $("#btn-mp-leave").hidden = isHost;
@@ -630,7 +637,7 @@ const ui = {
     const roster = this._mpRoster || this._rosterFromGame();
     this._mpRoster = roster;
     const meId = this.mp?.player_id;
-    const iAmHost = !!this.mp?.is_host;
+    const iAmHost = !!this._mpSelf()?.is_host;
     const box = $("#mp-roster");
     box.innerHTML = "";
     for (const p of roster) {
@@ -785,6 +792,7 @@ const ui = {
   },
 
   _mpStop() {
+    this.resetTeam?.();
     if (this._mpAbort) { this._mpAbort.abort(); this._mpAbort = null; }
     clearTimeout(this._mpReconn);
     this._mpReconn = null;
@@ -797,6 +805,8 @@ const ui = {
   },
 
   _mpEvent(event, p) {
+    if (event === "team") { this.teamChanged(p); return; }
+    if (event === "roster" || event === "done") this.teamChanged?.({kind:event});
     const chat = $("#chat");
     if (event === "hello" || event === "roster") {
       if (event === "hello") {
@@ -851,6 +861,7 @@ const ui = {
       this.scrollChat();
     } else if (event === "state") {
       if (p.character) this.game.character = p.character;
+      if ("companion" in p) this.game.companion = p.companion;
       if (p.quests) this.game.quests = p.quests;
       if (p.xp !== undefined) this.game.xp = p.xp;
       if (p.lore) this.game.lore = p.lore;
@@ -1895,6 +1906,7 @@ const ui = {
   },
 
   setBusy(on) {
+    if (on) this.pauseImmersion?.();
     this.busy = on;
     $("#btn-send").disabled = on || !!this.mp?.spectator;   // наблюдателю отправлять нечего
     $("#btn-regen").disabled = on;
@@ -1952,6 +1964,7 @@ const ui = {
     const lastAi = this.game.messages.map((x) => x.role).lastIndexOf("assistant");
     const tools = isIntro ? "" : `
       <div class="msgtools">
+        <button type="button" title="Закладка" aria-label="Закладка" data-onclick="journalMark" data-arg="${idx}">${ic("flag", 14)}</button>
         ${m.role === "assistant" ? `<button type="button" title="Озвучить" aria-label="Озвучить" data-onclick="speakMsg" data-arg="${idx}">${ic("volume", 14)}</button>` : ""}
         <button type="button" title="Редактировать" aria-label="Редактировать" data-onclick="editMsg" data-arg="${idx}">${ic("pencil", 14)}</button>
         <button type="button" title="Удалить" aria-label="Удалить" data-onclick="delMsg" data-arg="${idx}">${ic("trash", 14)}</button>
@@ -1961,6 +1974,7 @@ const ui = {
     const body = $(".body", el);
     if (!isIntro && m.role === "assistant") {
       this.renderRich(body, m.content);
+      this.renderWorkshopEvents?.(m, el);
       if (idx === lastAi && (m.swipes || []).length > 1) {
         const cur = m.swipe_id ?? m.swipes.length - 1;
         const bar = document.createElement("div");
@@ -2235,6 +2249,13 @@ const ui = {
       await api.req("POST", `/api/games/${this.game.id}/swipe/${n}`);
       this.game = await api.req("GET", `/api/games/${this.game.id}`);
       this.rebuildChat();
+      this.renderSheet();
+      this.renderLore();
+      this.renderCodex();
+      this.renderGallery();
+      this.renderChronicle();
+      this.renderChapters();
+      this.setBusy(false);
       this.scrollChat("jump");
     } catch (e) { this.toast(e.message, "err"); }
   },
@@ -2278,7 +2299,13 @@ const ui = {
       this.game = await api.req("GET", `/api/games/${this.game.id}`);
       this.rebuildChat();
       this.renderSheet();
+      this.renderLore();
+      this.renderCodex();
+      this.renderGallery();
+      this.renderChronicle();
+      this.renderChapters();
       this.setBusy(false);
+      this.scrollChat("jump");
     } catch (e) { this.toast(e.message, "err"); }
   },
 
@@ -2332,7 +2359,8 @@ const ui = {
     const abil = (c.abilities || []).map((a) => `<div>${this.esc(a)}</div>`).join("");
     const hpPct = Math.max(0, Math.round(100 * c.hp / c.max_hp));
     // уровень и опыт (источник истины — сервер; формула только для полосы)
-    const li = this.levelInfo(this.game.xp || 0);
+    const xp = (isGuest && mine?.hero ? mine.xp : this.game.xp) || 0;
+    const li = this.levelInfo(xp);
     const lvl = Math.max(1, parseInt(c.level || li.level, 10) || 1);
     const pts = parseInt(c.stat_points || 0, 10) || 0;
     const xpPct = Math.max(0, Math.min(100, Math.round(100 * li.cur / li.need)));
@@ -2376,7 +2404,7 @@ const ui = {
         <div class="hptext">
           <span class="res">${ic("heart", 14)}<b>${c.hp}/${c.max_hp}</b>${stepper("hp")}</span>
           <span class="res">${ic("coin", 14)}<b>${c.gold}</b>${stepper("gold")}</span>
-          <span class="res" title="Опыт">${ic("spark", 14)}<b>${this.game.xp || 0}</b></span>
+          <span class="res" title="Опыт">${ic("spark", 14)}<b>${xp}</b></span>
         </div>
         <div class="xpline" title="Опыт до следующего уровня"><i style="width:${xpPct}%"></i></div>
         <div class="xpnum">${li.cur} / ${li.need} опыта до уровня ${lvl + 1}</div>
@@ -2528,7 +2556,7 @@ const ui = {
 
   // ---------- ИИ-игроки ----------
   async addAiPlayer() {
-    if (!this.mp?.is_host) return;
+    if (!this._mpSelf()?.is_host) return;
     if (this._mpNarrating) { this.toast("мастер рассказывает — дождитесь конца сцены", "err"); return; }
     const hint = await this.dialog({ title: "ИИ-сопартиец",
       text: "Опиши героя одним абзацем — или оставь поле пустым, и он родится сам.",
@@ -2547,7 +2575,7 @@ const ui = {
   },
 
   async removeAiPlayer(pid) {
-    if (!this.mp?.is_host) return;
+    if (!this._mpSelf()?.is_host) return;
     if (this._mpNarrating) { this.toast("мастер рассказывает — дождитесь конца сцены", "err"); return; }
     const ok = await this.dialog({ title: "Убрать ИИ-игрока?",
       text: "Его герой покинет партию, история останется.", ok: "Убрать", danger: true });
@@ -2768,7 +2796,7 @@ const ui = {
 
   async runTurn(url, body, userText) {
     this.setBusy(true);
-    speechSynthesis?.cancel?.();
+    window.speechSynthesis?.cancel?.();
     const chat = $("#chat");
     //choices больше не актуальны
     $$(".choices", chat).forEach((c) => c.remove());
@@ -2834,7 +2862,8 @@ const ui = {
         } else if (event === "state") {
           if (this.game === null) return;   // вышли в меню — стрим догоняет вхолостую
           if (p.character) this.game.character = p.character;
-          if (p.quests) this.game.quests = p.quests;
+          if ("companion" in p) this.game.companion = p.companion;
+      if (p.quests) this.game.quests = p.quests;
           if (p.xp !== undefined) this.game.xp = p.xp;
           if (p.lore) this.game.lore = p.lore;
           this.updateCtx(p.ctx);
@@ -2900,7 +2929,7 @@ const ui = {
     if (narrative && (url.endsWith("/turn") || url.endsWith("/master-turn") || url.endsWith("/regenerate"))) {
       this.renderChoices(this._pendingChoices || []);
       this._pendingChoices = null;
-      if (this.tts) this._speakSmart(narrative);
+      if (this.tts && !this.immersionVoices?.()) this._speakSmart(narrative);
     }
     this.renderChronicle();
     this.setBusy(false);
@@ -3255,7 +3284,7 @@ const ui = {
     $("#vn-overlay").hidden = false;
     this.updateVN();
   },
-  closeVN() { $("#vn-overlay").hidden = true; },
+  closeVN() { this.stopImmersion?.(); $("#vn-overlay").hidden = true; },
 
   _vnTurns() {
     // ходы новеллы — реплики мастера (в режиме «вы ведёте» и в мультиплеере это реплики героя)
@@ -3309,6 +3338,7 @@ const ui = {
       }
     }
     this._vnNav(turns.length);
+    this.immersionFrame?.(msg);
   },
 
   _vnBackground(turns, at) {
@@ -3439,7 +3469,7 @@ const ui = {
   rollText(p) {
     const how = p.mode ? `, ${this.rollMode(p.mode)}` : "";
     const pair = (p.dice || []).length > 1 ? ` (${p.dice[0]} и ${p.dice[1]})` : "";
-    return `Проверка: ${p.stat}, сложность ${p.dc}${how} — d20: ${p.die}${pair} ${p.mod >= 0 ? "+" : ""}${p.mod} = ${p.total}, ${this.rollVerdict(p)}`;
+    return (p.who ? p.who+" · " : "") + `Проверка: ${p.stat}, сложность ${p.dc}${how} — d20: ${p.die}${pair} ${p.mod >= 0 ? "+" : ""}${p.mod} = ${p.total}, ${this.rollVerdict(p)}`;
   },
 
   async roll(expr, mode = "") {
@@ -3690,7 +3720,7 @@ const ui = {
     $("#book-modal").hidden = false;
   },
 
-  closeBook() { $("#book-modal").hidden = true; },
+  closeExportBook() { $("#book-modal").hidden = true; },
 
   exportBookTheme(theme) {
     $("#book-modal").hidden = true;
@@ -3826,7 +3856,7 @@ const ui = {
 
   _stopAudio() {
     if (this._audio) { try { this._audio.pause(); } catch (e) {} this._audio = null; }
-    try { speechSynthesis?.cancel?.(); } catch (e) {}
+    try { window.speechSynthesis?.cancel?.(); } catch (e) {}
   },
 
   // ---------- голосовой ввод (Whisper через движок) ----------
@@ -4742,6 +4772,15 @@ const ui = {
   },
 };
 // экран кампании — отдельный объект в campaign.js (загружен раньше): приобщаем к ui
+Object.assign(ui, paceScreen);
+Object.assign(ui, journalScreen);
+Object.assign(ui, realmScreen);
+Object.assign(ui, worldScreen);
+Object.assign(ui, atlasScreen);
+Object.assign(ui, fatesScreen);
+Object.assign(ui, immersionScreen);
+Object.assign(ui, teamScreen);
+Object.assign(ui, workshopScreen);
 Object.assign(ui, campaignScreen);
 
 // ================= делегирование событий =================
@@ -4838,6 +4877,8 @@ document.addEventListener("keydown", (e) => {
   // открыт диалог подтверждения/ввода — Esc принадлежит ему, подлежащий слой не трогаем
   if (!$("#dialog").hidden) return;
   if (!$("#lightbox").hidden) { ui.closeLightbox(); return; }
+  if (!$("#book-modal").hidden) { ui.closeExportBook(); return; }
+  if (!$("#book-layer").hidden) { ui.closeBook(); return; }
   if (!$("#vn-overlay").hidden) { ui.closeVN(); return; }
   if (!$("#settings-modal").hidden) { ui.closeSettings(); return; }
   if (!$("#achv-modal").hidden) { ui.closeAchv(); return; }

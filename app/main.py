@@ -14,7 +14,7 @@ import re
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -57,14 +57,15 @@ app.include_router(mp_domain.router)
 from . import games as games_domain, prompts_routes, settings as settings_domain  # noqa: E402
 app.include_router(settings_domain.router)
 app.include_router(prompts_routes.router)
-app.include_router(games_domain.router)
+from .access import shared_edit  # noqa: E402
+app.include_router(games_domain.router, dependencies=[Depends(shared_edit)])
 
 from . import archive as archive_domain  # noqa: E402
 from . import campaign as campaign_domain  # noqa: E402
 from . import stcard as stcard_domain  # noqa: E402
 app.include_router(archive_domain.router)
 app.include_router(campaign_domain.router)
-app.include_router(stcard_domain.router)
+app.include_router(stcard_domain.router, dependencies=[Depends(shared_edit)])
 
 # ссылка-приглашение отдаёт тот же SPA — он сам покажет экран входа;
 # ДО app.mount, иначе статика перекроет (правило #1).
@@ -79,5 +80,29 @@ async def join_page(invite_token: str) -> FileResponse:
         raise HTTPException(404, "нет такой страницы приглашения")
     return FileResponse("app/static/index.html")
 
+
+from . import pace as pace_domain  # noqa: E402
+app.include_router(pace_domain.router)
+
+from . import journal as journal_domain  # noqa: E402
+app.include_router(journal_domain.router)
+
+from . import realm as realm_domain  # noqa: E402
+app.include_router(realm_domain.router)
+
+from . import world as world_domain  # noqa: E402
+app.include_router(world_domain.router)
+
+from . import atlas as atlas_domain  # noqa: E402
+app.include_router(atlas_domain.router)
+
+from . import fates as fates_domain  # noqa: E402
+app.include_router(fates_domain.router)
+
+from . import team as team_domain  # noqa: E402
+app.include_router(team_domain.router)
+
+from . import workshop as workshop_domain  # noqa: E402
+app.include_router(workshop_domain.router)
 
 app.mount("/", StaticFiles(directory="app/static", html=True), name="static")

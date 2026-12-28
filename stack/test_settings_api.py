@@ -881,6 +881,8 @@ try:
     r = client.get(f"/api/games/{gidm}").json()
     check("секреты игроков не выдаются GET'ом партии",
           all("secret" not in p for p in r["mp"]["players"]) is True, "")
+    check("без ключа ведущего приглашение скрыто", "invite_token" not in r["mp"], "")
+    r = client.get(f"/api/games/{gidm}", headers={"X-Mp-Secret":host["secret"]}).json()
     check("токен приглашения остаётся ведущему для ссылки",
           r["mp"].get("invite_token") == token, "")
 

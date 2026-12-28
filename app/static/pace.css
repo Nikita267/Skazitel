@@ -1,0 +1,23 @@
+/* Разворот инструментов партии. */
+#book-layer {
+  position:fixed; inset:0; z-index:75; display:grid; place-items:center;
+  padding:clamp(8px,3vw,34px); background:rgba(20,14,9,.56);
+}
+#book-layer[hidden] {display:none}
+#book-layer > article {
+  display:flex; flex-direction:column; width:min(850px,100%); max-height:90dvh; min-width:0;
+  background:var(--panel); border:1px solid var(--border-strong); border-radius:var(--radius);
+  box-shadow:0 12px 58px #160c0944; color:var(--text);
+}
+#book-layer header {display:flex; align-items:center; gap:16px; justify-content:space-between; padding:14px 20px; border-bottom:1px solid var(--border)}
+#book-title {margin:0; font: bold 1.38rem var(--serif)}
+#book-body {padding:clamp(12px,3vw,24px); overflow:auto; overflow-wrap:anywhere; overscroll-behavior:contain}
+#book-body :is(h3,p) {margin:6px 0 12px}
+#book-body input:not([type=checkbox],[type=radio]), #book-body textarea, #book-body select {width:100%; min-width:0}
+.book-grid {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(224px,100%),1fr)); gap:12px}
+.book-card {padding:14px; min-width:0; background:var(--panel2); border:1px solid var(--border); border-radius:var(--radius)}
+.book-field {display:grid; gap:5px; min-width:0; font-size:.94rem}
+.book-actions {display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:12px 0}
+#book-tools {display:grid; grid-template-columns:repeat(auto-fit,minmax(104px,1fr)); gap:5px}
+#book-tools button {text-align:left; white-space:normal; line-height:1.2; padding:9px 8px; height:auto}
+@media (max-width:560px) { #book-layer > article {max-height:96dvh} #book-layer header{padding:10px 12px} }
