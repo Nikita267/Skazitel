@@ -617,7 +617,7 @@ def _long_game(n=23):
 
 
 def _round(g):
-    g["mp"] = {"players": [{"player_id": "p1", "is_host": True, "name": "Ведущий"},
+    g["mp"] = {"players": [{"player_id": "p1", "is_host": True, "name": "Ведущий", "secret": "host-key"},
                            {"player_id": "p2", "hero": {**_hero(), "name": "Кай"}, "name": "Гость"}],
                "pending": [{"player_id": "p1", "action": "стучу"}, {"player_id": "p2", "action": "жду"}],
                "round": 0}
@@ -725,7 +725,8 @@ def t_live_edits():
         gid = g["id"]
 
         def clear():
-            r = tc.put(f"/api/games/{gid}/quests", json={"quests": []})
+            headers = {"X-Mp-Secret": "host-key"} if route == "mp" else {}
+            r = tc.put(f"/api/games/{gid}/quests", json={"quests": []}, headers=headers)
             assert r.status_code == 200 and r.json() == []
 
         async def late_edit(text):
