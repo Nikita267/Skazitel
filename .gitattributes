@@ -7,3 +7,5 @@
 *.exe binary
 *.gguf binary
 *.safetensors binary
+# в релизный zip (git archive) файлы автоматизации не попадают
+.github export-ignore
